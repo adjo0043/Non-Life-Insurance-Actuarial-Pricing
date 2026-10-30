@@ -1,0 +1,454 @@
+"""Collection de polices d'assurance (``PolicyDataset``)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+import operator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Final, Literal, Optional, Union
+
+import numpy as np
+
+from .exceptions import DataQualityError, EmptyDatasetError
+from .policy import DEFAULT_CORRUPTED_AMOUNT_CAP, REQUIRED_COLUMNS, PolicyRecord
+
+__all__ = ["PolicyDataset"]
+
+_NAN: Final = math.nan
+_Kind = Literal["int", "float", "str"]
+
+
+def _opt(x: Optional[float]) -> float:
+    return _NAN if x is None else float(x)
+
+
+def _claim(attr: str) -> Callable[[PolicyRecord], float]:
+    def get(r: PolicyRecord) -> float:
+        return _NAN if r.outcome is None else float(getattr(r.outcome, attr))
+
+    return get
+
+
+# Variables explicatives inspectées par PolicyDataset.degenerate_columns.
+_EXPLANATORY_FEATURES: Final[tuple[str, ...]] = (
+    "driv_m_age",
+    "driv_y_age",
+    "driv_y_add_flg",
+    "veh_age",
+    "veh_power",
+    "veh_value",
+    "veh_weight",
+    "veh_seats",
+    "veh_fuel",
+    "veh_make",
+    "veh_type",
+    "veh_use",
+    "cont_seniority",
+    "veh_years_claim_free",
+    "geo_postcode_2digits",
+)
+
+# Registre des colonnes : nom -> (fonction d'extraction, type).
+_COLUMNS: Final[Mapping[str, tuple[Callable[[PolicyRecord], Any], _Kind]]] = {
+    # identifiant, échantillon et exposition
+    "id": (lambda r: r.policy_id, "int"),
+    "purpose": (lambda r: r.purpose, "str"),
+    "admi_risk_year": (lambda r: r.admi_risk_year, "int"),
+    "admi_risk_exposure": (lambda r: r.admi_risk_exposure, "float"),
+    "cont_seniority": (lambda r: r.cont_seniority, "int"),
+    # véhicule
+    "veh_age": (lambda r: r.vehicle.veh_age, "int"),
+    "veh_power": (lambda r: r.vehicle.veh_power, "float"),
+    "veh_value": (lambda r: r.vehicle.veh_value, "float"),
+    "veh_weight": (lambda r: r.vehicle.veh_weight, "float"),
+    "veh_seats": (lambda r: r.vehicle.veh_seats, "int"),
+    "veh_fuel": (lambda r: r.vehicle.veh_fuel, "str"),
+    "veh_make": (lambda r: r.vehicle.veh_make, "str"),
+    "veh_type": (lambda r: r.vehicle.veh_type, "str"),
+    "veh_use": (lambda r: r.vehicle.veh_use, "str"),
+    "veh_years_claim_free": (lambda r: _opt(r.vehicle.veh_years_claim_free), "float"),
+    # conducteur
+    "driv_m_age": (lambda r: r.driver.driv_m_age, "int"),
+    "driv_y_age": (lambda r: _opt(r.driver.driv_y_age), "float"),
+    "driv_y_add_flg": (lambda r: _opt(r.driver.driv_y_add_flg), "float"),  # 1.0 / 0.0 / NaN
+    # indicateurs de plafonnement aux bornes et de valeurs manquantes
+    "flg_driv_m_age": (lambda r: 1.0 if (r.driver.driv_m_age <= 18 or r.driver.driv_m_age >= 80) else 0.0, "float"),
+    "flg_veh_age": (lambda r: 1.0 if r.vehicle.veh_age >= 20 else 0.0, "float"),
+    "flg_missing_ycf": (lambda r: 1.0 if r.vehicle.veh_years_claim_free is None else 0.0, "float"),
+    # géographie (zone postale à 2 chiffres)
+    "geo_postcode_2digits": (lambda r: r.geo_postcode_2digits, "int"),
+    # sinistres (NaN si inconnu)
+    "claim_number": (_claim("claim_number"), "float"),
+    "claim_amount": (_claim("claim_amount"), "float"),
+}
+_COLUMN_ALIASES: Final[Mapping[str, str]] = {
+    "policy_id": "id",
+    "claim_nb_tpl_md": "claim_number",
+    "claim_amt_cut_tpl_md": "claim_amount",
+}
+
+
+def _freeze(a: np.ndarray) -> np.ndarray:
+    """Rend le tableau NumPy en lecture seule."""
+    a.flags.writeable = False
+    return a
+
+
+def _readonly_view(a: np.ndarray) -> np.ndarray:
+    view = a.view()
+    view.flags.writeable = False
+    return view
+
+
+class PolicyDataset:
+    """Collection ordonnée de polices d'assurance (``PolicyRecord``) avec identifiants uniques."""
+
+    __slots__ = ("_records", "_id_set", "_positive_claim_indices", "_col_cache", "_mod_count")
+
+    _records: list[PolicyRecord]
+    _id_set: set[int]
+    _positive_claim_indices: Optional[np.ndarray]
+    _col_cache: dict[str, np.ndarray]
+    _mod_count: int
+
+    def __init__(self, records: Iterable[PolicyRecord] = ()) -> None:
+        """Crée un jeu de données à partir d'une séquence de polices.
+
+        Args:
+            records: Polices à insérer dans l'ordre.
+
+        Raises:
+            TypeError: Si un élément n'est pas un PolicyRecord.
+            DataQualityError: Si deux polices ont le même identifiant.
+        """
+        self._records = []
+        self._id_set = set()
+        self._mod_count = 0
+        self._invalidate_caches()
+        self.extend(records)
+        assert self._rep_ok()
+
+    @classmethod
+    def _from_trusted(cls, records: list[PolicyRecord]) -> "PolicyDataset":
+        """Construit directement un jeu de données à partir d'une liste déjà validée."""
+        ds = cls.__new__(cls)
+        ds._records = records
+        ds._id_set = {r.policy_id for r in records}
+        ds._mod_count = 0
+        ds._invalidate_caches()
+        assert ds._rep_ok()
+        return ds
+
+    @classmethod
+    def from_csv_file(
+        cls,
+        path: Union[Path, str],
+        delimiter: str = ";",
+        *,
+        encoding: str = "utf-8",
+        amount_cap: float = DEFAULT_CORRUPTED_AMOUNT_CAP,
+    ) -> "PolicyDataset":
+        """Charge un jeu de données depuis un fichier CSV.
+
+        Args:
+            path: Chemin vers le fichier CSV.
+            delimiter: Caractère séparateur de colonnes (par défaut ``;``).
+            amount_cap: Plafond pour normaliser les montants de sinistres corrompus.
+
+        Returns:
+            Jeu de données validé.
+
+        Raises:
+            FileNotFoundError: Si le fichier n'existe pas.
+            EmptyDatasetError: Si le fichier ne contient aucune ligne de données.
+            DataQualityError: Si une colonne est manquante, une ligne mal formée ou un identifiant dupliqué.
+        """
+        path = Path(path)
+        with path.open("r", encoding=encoding, newline="") as fh:
+            return cls._from_lines(fh, delimiter, source=str(path), amount_cap=amount_cap)
+
+    @classmethod
+    def from_csv_text(
+        cls,
+        text: str,
+        delimiter: str = ";",
+        *,
+        amount_cap: float = DEFAULT_CORRUPTED_AMOUNT_CAP,
+    ) -> "PolicyDataset":
+        """Charge un jeu de données depuis une chaîne de caractères au format CSV.
+
+        Args:
+            text: Contenu CSV complet avec ligne d'en-tête.
+            delimiter: Séparateur de colonnes.
+            amount_cap: Plafond pour normaliser les montants de sinistres corrompus.
+
+        Returns:
+            Jeu de données validé.
+
+        Raises:
+            EmptyDatasetError: Si le texte ne contient aucune ligne de données.
+            DataQualityError: Si les données sont invalides.
+        """
+        return cls._from_lines(
+            io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter, source="<text>", amount_cap=amount_cap
+        )
+
+    @classmethod
+    def _from_lines(
+        cls,
+        lines: Iterable[str],
+        delimiter: str,
+        *,
+        source: str,
+        amount_cap: float,
+    ) -> "PolicyDataset":
+        if not (isinstance(amount_cap, (int, float)) and not isinstance(amount_cap, bool) and amount_cap > 0):
+            raise ValueError(f"amount_cap must be > 0, got {amount_cap!r}")
+        reader = csv.DictReader(lines, delimiter=delimiter)
+        if reader.fieldnames is not None:
+            reader.fieldnames = [c.lstrip("\ufeff") for c in reader.fieldnames]
+        header = reader.fieldnames
+        if header is None:
+            raise EmptyDatasetError(f"{source}: no header row")
+        absent = [c for c in REQUIRED_COLUMNS if c not in header]
+        if absent:
+            raise DataQualityError(f"{source}: missing required columns {absent}")
+
+        records: list[PolicyRecord] = []
+        seen: dict[int, int] = {}
+        for row in reader:
+            line = reader.line_num
+            if None in row or any(v is None for v in row.values()):
+                raise DataQualityError(f"{source}:{line}: expected {len(header)} fields")
+            try:
+                rec = PolicyRecord.from_csv_row(row, amount_cap=float(amount_cap))
+            except DataQualityError as exc:
+                raise type(exc)(f"{source}:{line}: {exc}") from exc
+            first = seen.setdefault(rec.policy_id, line)
+            if first != line:
+                raise DataQualityError(f"{source}:{line}: duplicate policy id {rec.policy_id} (first at line {first})")
+            records.append(rec)
+        if not records:
+            raise EmptyDatasetError(f"{source}: no data rows")
+        return cls._from_trusted(records)
+
+    def add(self, record: PolicyRecord) -> None:
+        """Ajoute une police à la fin du jeu de données.
+
+        Args:
+            record: Police à ajouter.
+
+        Raises:
+            TypeError: Si record n'est pas un PolicyRecord.
+            DataQualityError: Si l'identifiant existe déjà.
+        """
+        self.extend((record,))
+
+    def extend(self, records: Iterable[PolicyRecord]) -> None:
+        """Ajoute plusieurs polices au jeu de données.
+
+        Args:
+            records: Polices à ajouter.
+
+        Raises:
+            TypeError: Si un élément n'est pas un PolicyRecord.
+            DataQualityError: Si un identifiant est en doublon.
+        """
+        batch = list(records)
+        new_ids: set[int] = set()
+        for r in batch:
+            if not isinstance(r, PolicyRecord):
+                raise TypeError(f"expected PolicyRecord, got {type(r).__name__}")
+            if r.policy_id in self._id_set or r.policy_id in new_ids:
+                raise DataQualityError(f"duplicate policy id {r.policy_id}")
+            new_ids.add(r.policy_id)
+        if not batch:
+            return
+        self._records.extend(batch)
+        self._id_set |= new_ids
+        self._mod_count += 1
+        self._invalidate_caches()
+
+    def copy(self) -> "PolicyDataset":
+        """Renvoie une copie indépendante du jeu de données."""
+        ds = PolicyDataset._from_trusted(list(self._records))
+        ds._positive_claim_indices = self._positive_claim_indices
+        ds._col_cache = dict(self._col_cache)
+        return ds
+
+    def split_by_purpose(self) -> tuple["PolicyDataset", "PolicyDataset"]:
+        """Sépare le jeu de données en deux sous-ensembles ``(train, game)``."""
+        train_idx = [i for i, r in enumerate(self._records) if r.purpose == "train"]
+        game_idx = [i for i, r in enumerate(self._records) if r.purpose == "game"]
+        train_ds = PolicyDataset._from_trusted([self._records[i] for i in train_idx])
+        game_ds = PolicyDataset._from_trusted([self._records[i] for i in game_idx])
+        if "flg_missing_ycf" in self._col_cache:
+            base_flg = self._col_cache["flg_missing_ycf"]
+            train_ds._col_cache["flg_missing_ycf"] = _freeze(np.asarray(base_flg[train_idx], dtype=np.float64))
+            game_ds._col_cache["flg_missing_ycf"] = _freeze(np.asarray(base_flg[game_idx], dtype=np.float64))
+        return train_ds, game_ds
+
+    def filter_positive_claims(self) -> "PolicyDataset":
+        """Renvoie le sous-ensemble des polices ayant au moins un sinistre (nb_sinistres >= 1)."""
+        idx = self._get_positive_claim_indices()
+        idx_list = idx.tolist()
+        ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
+        if "flg_missing_ycf" in self._col_cache:
+            ds._col_cache["flg_missing_ycf"] = _freeze(
+                np.asarray(self._col_cache["flg_missing_ycf"][idx_list], dtype=np.float64)
+            )
+        return ds
+
+    def subset_by_indices(self, indices: Sequence[int]) -> "PolicyDataset":
+        """Extrait un sous-ensemble de polices selon les indices demandés.
+
+        Args:
+            indices: Séquence d'indices entiers uniques.
+
+        Returns:
+            Nouveau PolicyDataset contenant les polices sélectionnées.
+
+        Raises:
+            TypeError: Si les indices ne sont pas des entiers.
+            IndexError: Si un indice est hors bornes.
+            ValueError: Si des indices sont dupliqués.
+        """
+        if isinstance(indices, np.ndarray):
+            if indices.dtype.kind not in "iu":
+                raise TypeError(f"indices must be integers, got dtype {indices.dtype}")
+            idx_list = indices.ravel().tolist()
+        else:
+            idx_list = []
+            for i in indices:
+                if isinstance(i, (bool, np.bool_)):
+                    raise TypeError("boolean indices are not supported")
+                idx_list.append(operator.index(i))
+        n = len(self._records)
+        bad = [i for i in idx_list if not 0 <= i < n]
+        if bad:
+            raise IndexError(f"indices out of range [0, {n}): {bad[:5]}")
+        if len(set(idx_list)) != len(idx_list):
+            raise ValueError("indices must be unique")
+        ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
+        if "flg_missing_ycf" in self._col_cache:
+            ds._col_cache["flg_missing_ycf"] = _freeze(
+                np.asarray(self._col_cache["flg_missing_ycf"][idx_list], dtype=np.float64)
+            )
+        return ds
+
+    def size(self) -> int:
+        """Renvoie le nombre de polices dans le jeu de données."""
+        return len(self._records)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __iter__(self) -> Iterator[PolicyRecord]:
+        """Parcourt les polices dans l'ordre."""
+        expected = self._mod_count
+        for r in self._records:
+            if self._mod_count != expected:
+                raise RuntimeError("PolicyDataset mutated during iteration")
+            yield r
+
+    def __getitem__(self, index: int) -> PolicyRecord:
+        """Renvoie la police située à la position ``index``."""
+        return self._records[operator.index(index)]
+
+    def __contains__(self, policy_id: object) -> bool:
+        """Renvoie True si l'identifiant ``policy_id`` est présent dans le jeu de données."""
+        return policy_id in self._id_set
+
+    def __repr__(self) -> str:
+        n_train = sum(1 for r in self._records if r.purpose == "train")
+        return f"PolicyDataset(n={len(self)}, train={n_train}, game={len(self) - n_train})"
+
+    @staticmethod
+    def available_columns() -> tuple[str, ...]:
+        """Renvoie les noms de colonnes disponibles pour ``column_array``."""
+        return tuple(_COLUMNS)
+
+    def column_array(self, col_name: str) -> np.ndarray:
+        """Extrait la colonne ``col_name`` sous forme de tableau NumPy en lecture seule.
+
+        Args:
+            col_name: Nom de la colonne souhaitée.
+
+        Returns:
+            Tableau NumPy non modifiable contenant les valeurs de la colonne.
+
+        Raises:
+            KeyError: Si le nom de colonne est inconnu.
+        """
+        name = _COLUMN_ALIASES.get(col_name, col_name)
+        cached = self._col_cache.get(name)
+        if cached is None:
+            try:
+                extractor, kind = _COLUMNS[name]
+            except KeyError:
+                raise KeyError(f"unknown column {col_name!r}; available: {', '.join(_COLUMNS)}") from None
+            cached = _freeze(self._build_column(extractor, kind))
+            self._col_cache[name] = cached
+        return _readonly_view(cached)
+
+    def positive_claim_indices(self) -> np.ndarray:
+        """Renvoie les indices des polices ayant au moins un sinistre (nb_sinistres >= 1)."""
+        return _readonly_view(self._get_positive_claim_indices())
+
+    def degenerate_columns(self) -> frozenset[str]:
+        """Identifie les variables explicatives dégénérées (toutes à 0, NA ou constantes)."""
+        if len(self._records) == 0:
+            return frozenset(_EXPLANATORY_FEATURES)
+        deg: set[str] = set()
+        n = len(self._records)
+        for col in _EXPLANATORY_FEATURES:
+            arr = self.column_array(col)
+            if arr.dtype.kind == "U":
+                tokens = {str(v).strip() for v in arr.tolist()}
+                if tokens <= {"", "NA", "0", "False"}:
+                    deg.add(col)
+            else:
+                f_arr = arr.astype(np.float64)
+                nan_mask = np.isnan(f_arr)
+                valid = f_arr[~nan_mask]
+                if valid.size == 0 or bool(np.all(valid == 0.0)):
+                    deg.add(col)
+                elif n >= 2 and not nan_mask.any() and float(np.ptp(valid)) == 0.0:
+                    deg.add(col)
+        return frozenset(deg)
+
+    def _build_column(self, extractor: Callable[[PolicyRecord], Any], kind: _Kind) -> np.ndarray:
+        n = len(self._records)
+        if kind == "str":
+            return np.array([extractor(r) for r in self._records], dtype=np.str_)
+        dtype = np.int64 if kind == "int" else np.float64
+        return np.fromiter((extractor(r) for r in self._records), dtype=dtype, count=n)
+
+    def _get_positive_claim_indices(self) -> np.ndarray:
+        if self._positive_claim_indices is None:
+            pos = [
+                i
+                for i, r in enumerate(self._records)
+                if r.outcome is not None and r.outcome.claim_number >= 1
+            ]
+            self._positive_claim_indices = _freeze(np.asarray(pos, dtype=np.int64))
+        return self._positive_claim_indices
+
+    def _invalidate_caches(self) -> None:
+        self._positive_claim_indices = None
+        self._col_cache = {}
+
+    def _rep_ok(self) -> bool:
+        """Vérifie la cohérence interne du jeu de données et de ses caches."""
+        n = len(self._records)
+        if not all(isinstance(r, PolicyRecord) for r in self._records):
+            return False
+        if len(self._id_set) != n or self._id_set != {r.policy_id for r in self._records}:
+            return False
+        arr = self._positive_claim_indices
+        if arr is not None and (arr.flags.writeable or (arr.size and (arr.min() < 0 or arr.max() >= n))):
+            return False
+        return all(not a.flags.writeable and len(a) == n for a in self._col_cache.values())

@@ -1,0 +1,395 @@
+"""Analyses de dépendance et de colinéarité entre variables explicatives.
+
+Ce module fournit le calcul de la matrice de corrélation des rangs de Spearman,
+du V de Cramér pour les variables catégorielles ou discrétisées, ainsi qu'une
+analyse en composantes principales (ACP) pour diagnostiquer la colinéarité.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+
+import numpy as np
+from scipy.stats import rankdata
+
+from actuarial_pricing.domain.dataset import PolicyDataset
+from actuarial_pricing.domain.exceptions import EmptyDatasetError
+from actuarial_pricing.modeling.base import CATEGORICAL_FEATURES
+
+__all__ = [
+    "CorrelationMatrixResult",
+    "compute_cramers_v_matrix",
+    "compute_spearman_matrix",
+    "run_pca_diagnostics",
+]
+
+
+def _is_clean_str(x: object) -> bool:
+    """Renvoie True si x est une chaîne non vide sans espaces superflus aux extrémités."""
+    return isinstance(x, str) and bool(x) and x == x.strip()
+
+
+@dataclass(frozen=True)
+class CorrelationMatrixResult:
+    """Résultat d'un calcul de matrice de corrélation ou d'association entre variables.
+
+    Args:
+        feature_names: Noms des variables correspondant aux lignes et colonnes.
+        matrix: Matrice carrée symétrique (k, k) à valeurs dans [-1.0, 1.0].
+    """
+
+    feature_names: tuple[str, ...]
+    matrix: np.ndarray
+
+    def __post_init__(self) -> None:
+        """Stocke une copie en lecture seule de la matrice."""
+        if isinstance(self.matrix, np.ndarray):
+            arr = np.array(self.matrix, copy=True)
+            arr.flags.writeable = False
+            object.__setattr__(self, "matrix", arr)
+
+    def _rep_ok(self) -> bool:
+        """Vérifie que les noms de variables sont uniques et que la matrice est carrée et symétrique."""
+        if not isinstance(self.feature_names, tuple) or len(self.feature_names) == 0:
+            return False
+        if not all(_is_clean_str(name) for name in self.feature_names):
+            return False
+        if len(set(self.feature_names)) != len(self.feature_names):
+            return False
+        if not isinstance(self.matrix, np.ndarray) or self.matrix.ndim != 2:
+            return False
+        if not np.issubdtype(self.matrix.dtype, np.number) or np.issubdtype(self.matrix.dtype, np.bool_):
+            return False
+        n = len(self.feature_names)
+        if self.matrix.shape != (n, n):
+            return False
+        if not bool(np.all(np.isfinite(self.matrix))):
+            return False
+        if not bool(np.all((self.matrix >= -1.0) & (self.matrix <= 1.0))):
+            return False
+        if not bool(np.allclose(self.matrix, self.matrix.T, rtol=1e-12, atol=1e-12)):
+            return False
+        return True
+
+
+def _validate_col_names(cols: Sequence[str], param_name: str) -> tuple[str, ...]:
+    if isinstance(cols, (str, bytes)) or not isinstance(cols, Sequence):
+        raise TypeError(f"{param_name} must be a sequence of column names, not {type(cols).__name__}")
+    resolved = tuple(cols)
+    if not resolved:
+        raise ValueError(f"{param_name} must be a non-empty sequence of column names.")
+    if not all(_is_clean_str(c) for c in resolved):
+        raise ValueError(f"{param_name} must contain non-empty, whitespace-stripped string column names.")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"{param_name} contains duplicate column names: {resolved}")
+    return resolved
+
+
+def _freeze_array(arr: np.ndarray) -> np.ndarray:
+    out = np.array(arr, dtype=np.float64, copy=True)
+    out.flags.writeable = False
+    return out
+
+
+def compute_spearman_matrix(
+    dataset: PolicyDataset,
+    numerical_cols: Sequence[str] = (),
+    *,
+    columns: Sequence[str] | None = None,
+) -> CorrelationMatrixResult:
+    """Calcule la matrice de corrélation des rangs de Spearman sur les colonnes numériques choisies.
+
+    Args:
+        dataset: Jeu de données non vide.
+        numerical_cols: Noms des colonnes numériques à analyser.
+        columns: Alias optionnel pour ``numerical_cols``.
+
+    Returns:
+        Objet CorrelationMatrixResult contenant la matrice symétrique de Spearman.
+
+    Raises:
+        TypeError: Si les arguments n'ont pas le type attendu.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si la liste de colonnes est vide, contient des doublons ou cible une colonne texte.
+        KeyError: Si une colonne demandée n'existe pas dans le jeu de données.
+    """
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot compute Spearman correlation on an empty PolicyDataset.")
+    target_cols = columns if columns is not None else numerical_cols
+    col_names = _validate_col_names(target_cols, "numerical_cols")
+
+    raw_arrays: list[np.ndarray] = []
+    for name in col_names:
+        arr = dataset.column_array(name)  # lève KeyError si la colonne est inconnue
+        if arr.dtype.kind == "U":
+            raise ValueError(f"Column {name!r} is categorical/string and cannot be ranked for Spearman correlation.")
+        raw_arrays.append(arr.astype(np.float64))
+
+    k = len(col_names)
+    mat = np.eye(k, dtype=np.float64)
+    for i in range(k):
+        xi = raw_arrays[i]
+        for j in range(i + 1, k):
+            xj = raw_arrays[j]
+            valid = ~(np.isnan(xi) | np.isnan(xj))
+            if int(valid.sum()) < 2:
+                rho = 0.0
+            else:
+                ri = rankdata(xi[valid], method="average")
+                rj = rankdata(xj[valid], method="average")
+                ri_c = ri - ri.mean()
+                rj_c = rj - rj.mean()
+                denom = float(np.sqrt(np.dot(ri_c, ri_c) * np.dot(rj_c, rj_c)))
+                if denom <= 1e-15:
+                    rho = 0.0
+                else:
+                    rho = float(np.clip(np.dot(ri_c, rj_c) / denom, -1.0, 1.0))
+            mat[i, j] = rho
+            mat[j, i] = rho
+
+    res = CorrelationMatrixResult(feature_names=col_names, matrix=mat)
+    assert res._rep_ok()
+    return res
+
+
+def _discretize_column_for_cramers_v(
+    arr: np.ndarray,
+    col_name: str,
+    n_bins: int,
+    explicit_edges: Sequence[float] | None = None,
+) -> np.ndarray:
+    """Convertit une colonne en codes entiers pour construire la table de contingence du V de Cramér."""
+    if explicit_edges is not None:
+        if isinstance(explicit_edges, (str, bytes)) or not isinstance(explicit_edges, Sequence):
+            raise TypeError(f"Bin edges for {col_name!r} must be a sequence of floats.")
+        edges = [float(e) for e in explicit_edges]
+        if len(edges) < 2 or not all(np.isfinite(edges)):
+            raise ValueError(f"Bin edges for {col_name!r} must contain at least 2 finite values.")
+        if any(edges[i] >= edges[i + 1] for i in range(len(edges) - 1)):
+            raise ValueError(f"Bin edges for {col_name!r} must be strictly increasing.")
+        if arr.dtype.kind == "U":
+            raise ValueError(f"Cannot discretize string column {col_name!r} with numeric bin edges.")
+        f_arr = arr.astype(np.float64)
+        nan_mask = np.isnan(f_arr)
+        codes = np.zeros(len(f_arr), dtype=np.int64)
+        if (~nan_mask).any():
+            codes[~nan_mask] = np.digitize(f_arr[~nan_mask], bins=edges[1:-1], right=False) + 1
+        return codes
+
+    if arr.dtype.kind == "U" or col_name in CATEGORICAL_FEATURES or col_name == "admi_risk_year":
+        if arr.dtype.kind == "U":
+            _, inv = np.unique(arr, return_inverse=True)
+            return inv.astype(np.int64)
+        f_arr = arr.astype(np.float64)
+        tokens = np.where(np.isnan(f_arr), "_NA_", np.char.mod("%.6g", np.nan_to_num(f_arr)))
+        _, inv = np.unique(tokens, return_inverse=True)
+        return inv.astype(np.int64)
+
+    # Colonne numérique continue -> discrétisation automatique par quantiles en n_bins classes
+    f_arr = arr.astype(np.float64)
+    nan_mask = np.isnan(f_arr)
+    valid = f_arr[~nan_mask]
+    codes = np.zeros(len(f_arr), dtype=np.int64)
+    if valid.size == 0:
+        return codes
+    quantiles = np.quantile(valid, np.linspace(0.0, 1.0, n_bins + 1))
+    internal_edges = np.unique(quantiles)[1:-1]
+    if internal_edges.size == 0:
+        _, inv = np.unique(valid, return_inverse=True)
+        codes[~nan_mask] = inv + 1
+    else:
+        codes[~nan_mask] = np.digitize(valid, bins=internal_edges, right=True) + 1
+    return codes
+
+
+def _pairwise_cramers_v(codes_a: np.ndarray, codes_b: np.ndarray) -> float:
+    """Calcule le V de Cramér = sqrt((chi2 / n) / min(k1 - 1, k2 - 1)) dans [0, 1]."""
+    n = len(codes_a)
+    if n == 0:
+        return 0.0
+    _, a_idx = np.unique(codes_a, return_inverse=True)
+    _, b_idx = np.unique(codes_b, return_inverse=True)
+    k1 = int(a_idx.max()) + 1 if a_idx.size else 0
+    k2 = int(b_idx.max()) + 1 if b_idx.size else 0
+    denom_df = min(k1 - 1, k2 - 1)
+    if denom_df <= 0:
+        return 0.0
+    obs = np.zeros((k1, k2), dtype=np.float64)
+    np.add.at(obs, (a_idx, b_idx), 1.0)
+    row_sums = obs.sum(axis=1, keepdims=True)
+    col_sums = obs.sum(axis=0, keepdims=True)
+    expected = (row_sums * col_sums) / float(n)
+    nonzero = expected > 0.0
+    chi2 = float(np.sum(((obs[nonzero] - expected[nonzero]) ** 2) / expected[nonzero]))
+    v = float(np.sqrt(max(0.0, (chi2 / float(n)) / float(denom_df))))
+    return float(np.clip(v, 0.0, 1.0))
+
+
+def compute_cramers_v_matrix(
+    dataset: PolicyDataset,
+    categorical_cols: Sequence[str] = (),
+    discretized_num_cols: Mapping[str, Sequence[float]] | int | None = None,
+    *,
+    n_bins: int = 5,
+    columns: Sequence[str] | None = None,
+) -> CorrelationMatrixResult:
+    """Calcule la matrice d'association du V de Cramér (valeurs dans [0, 1]) entre variables.
+
+    Formule utilisée : ``V = sqrt((chi2 / n) / min(k1 - 1, k2 - 1))``. Les colonnes
+    numériques continues sont automatiquement découpées en ``n_bins`` tranches quantiles.
+
+    Args:
+        dataset: Jeu de données non vide.
+        categorical_cols: Noms des colonnes catégorielles ou numériques à inclure.
+        discretized_num_cols: Bornes de discrétisation explicites par colonne, ou nombre de classes.
+        n_bins: Nombre de classes quantiles pour les variables numériques (>= 2).
+        columns: Alias optionnel pour ``categorical_cols``.
+
+    Returns:
+        Objet CorrelationMatrixResult contenant les coefficients V de Cramér dans [0.0, 1.0].
+
+    Raises:
+        TypeError: Si ``dataset`` ou ``n_bins`` n'a pas le bon type.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si aucune colonne n'est fournie, en cas de doublon ou si ``n_bins < 2``.
+        KeyError: Si une colonne demandée est absente du jeu de données.
+    """
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot compute Cramér's V matrix on an empty PolicyDataset.")
+
+    explicit_bins_map: Mapping[str, Sequence[float]] | None = None
+    if isinstance(discretized_num_cols, int) and not isinstance(discretized_num_cols, bool):
+        n_bins = discretized_num_cols
+    elif isinstance(discretized_num_cols, bool):
+        raise TypeError("n_bins / discretized_num_cols must not be a bool.")
+    elif discretized_num_cols is not None:
+        if not isinstance(discretized_num_cols, Mapping):
+            raise TypeError("discretized_num_cols must be a Mapping[str, Sequence[float]] or int n_bins.")
+        explicit_bins_map = discretized_num_cols
+
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int):
+        raise TypeError(f"n_bins must be an int, got {type(n_bins).__name__}")
+    if n_bins < 2:
+        raise ValueError(f"n_bins must be >= 2, got {n_bins}.")
+
+    base_cols = list(columns if columns is not None else categorical_cols)
+    extra_cols = [c for c in (explicit_bins_map or {}) if c not in base_cols]
+    all_cols_seq = base_cols + extra_cols
+    if not all_cols_seq:
+        raise ValueError("At least one categorical or discretized numerical column must be provided.")
+    col_names = _validate_col_names(all_cols_seq, "columns")
+
+    coded_cols: list[np.ndarray] = []
+    for name in col_names:
+        arr = dataset.column_array(name)  # lève KeyError si la colonne est inconnue
+        edges = explicit_bins_map.get(name) if explicit_bins_map is not None else None
+        coded_cols.append(_discretize_column_for_cramers_v(arr, name, n_bins=n_bins, explicit_edges=edges))
+
+    k = len(col_names)
+    mat = np.eye(k, dtype=np.float64)
+    for i in range(k):
+        for j in range(i + 1, k):
+            v = _pairwise_cramers_v(coded_cols[i], coded_cols[j])
+            mat[i, j] = v
+            mat[j, i] = v
+
+    res = CorrelationMatrixResult(feature_names=col_names, matrix=mat)
+    assert res._rep_ok()
+    return res
+
+
+def run_pca_diagnostics(
+    dataset: PolicyDataset,
+    numerical_cols: Sequence[str] = (),
+    n_components: int | None = None,
+    *,
+    columns: Sequence[str] | None = None,
+) -> Mapping[str, np.ndarray]:
+    """Réalise une Analyse en Composantes Principales (ACP) sur les variables numériques centrées-réduites.
+
+    Args:
+        dataset: Jeu de données non vide.
+        numerical_cols: Noms des colonnes numériques à inclure.
+        n_components: Nombre de composantes principales à retenir (par défaut toutes).
+        columns: Alias optionnel pour ``numerical_cols``.
+
+    Returns:
+        Dictionnaire en lecture seule contenant ``eigenvalues``, ``explained_variance_ratio``,
+        ``cumulative_variance_ratio``, ``loadings`` et ``condition_indices``.
+
+    Raises:
+        TypeError: Si ``dataset`` ou ``n_components`` n'a pas le bon type.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si les colonnes ou ``n_components`` sont invalides.
+        KeyError: Si une colonne est inconnue.
+    """
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if n_components is not None and (isinstance(n_components, bool) or not isinstance(n_components, int)):
+        raise TypeError(f"n_components must be an int, got {type(n_components).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot run PCA diagnostics on an empty PolicyDataset.")
+
+    target_cols = columns if columns is not None else numerical_cols
+    col_names = _validate_col_names(target_cols, "numerical_cols")
+    p = len(col_names)
+
+    if n_components is None:
+        k = p
+    else:
+        if n_components < 1 or n_components > p:
+            raise ValueError(f"n_components must be in [1, {p}], got {n_components}.")
+        k = n_components
+
+    n = dataset.size()
+    z_mat = np.zeros((n, p), dtype=np.float64)
+    for j, name in enumerate(col_names):
+        arr = dataset.column_array(name)  # lève KeyError si la colonne est inconnue
+        if arr.dtype.kind == "U":
+            raise ValueError(f"Column {name!r} is string-typed and cannot be standardized for PCA.")
+        col_f = arr.astype(np.float64, copy=True)
+        nan_mask = np.isnan(col_f)
+        if nan_mask.any():
+            valid = col_f[~nan_mask]
+            med = float(np.median(valid)) if valid.size > 0 else 0.0
+            col_f[nan_mask] = med
+        mean_j = float(col_f.mean())
+        std_j = float(col_f.std(ddof=0))
+        if std_j > 1e-15:
+            z_mat[:, j] = (col_f - mean_j) / std_j
+        else:
+            z_mat[:, j] = 0.0
+
+    # Matrice de corrélation / covariance standardisée de taille (p, p)
+    cov = (z_mat.T @ z_mat) / float(max(n, 1))
+    cov = 0.5 * (cov + cov.T)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    order = np.argsort(eigvals)[::-1]
+    eigvals = np.maximum(eigvals[order], 0.0)
+    eigvecs = eigvecs[:, order]
+
+    total_var = float(eigvals.sum())
+    if total_var > 1e-15:
+        explained_ratio_full = eigvals / total_var
+    else:
+        explained_ratio_full = np.full(p, 1.0 / float(p), dtype=np.float64)
+    cumulative_ratio_full = np.clip(np.cumsum(explained_ratio_full), 0.0, 1.0)
+
+    lambda_max = max(float(eigvals[0]), 1e-15)
+    condition_indices_full = np.sqrt(lambda_max / np.maximum(eigvals, 1e-15))
+
+    return MappingProxyType(
+        {
+            "eigenvalues": _freeze_array(eigvals[:k]),
+            "explained_variance_ratio": _freeze_array(explained_ratio_full[:k]),
+            "cumulative_variance_ratio": _freeze_array(cumulative_ratio_full[:k]),
+            "loadings": _freeze_array(eigvecs[:, :k]),
+            "condition_indices": _freeze_array(condition_indices_full[:k]),
+        }
+    )

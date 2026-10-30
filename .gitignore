@@ -1,0 +1,44 @@
+# Environnements virtuels
+.venv/
+venv/
+env/
+ENV/
+
+# Fichiers compilés et caches Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Empaquetage et installation locale
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# Tests, couverture et outils d'analyse
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Notebooks Jupyter
+.ipynb_checkpoints/
+
+# Données brutes volumineuses (conserve le dossier Data/ vide dans Git)
+Data/*.csv
+!Data/.gitkeep
+
+# Variables d'environnement
+.env
+.env.*
+
+# Éditeurs et fichiers système
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
