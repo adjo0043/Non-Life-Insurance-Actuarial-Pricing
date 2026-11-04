@@ -11,8 +11,10 @@ from .exceptions import DataQualityError
 
 __all__ = [
     "ClaimOutcome",
+    "DRIVER_AGE_CAPPING_BOUNDS",
     "DriverProfile",
     "POSTCODE_2DIGITS_RANGE",
+    "VEHICLE_AGE_CAP",
     "VehicleSpec",
     "normalize_postcode_2digits",
 ]
@@ -21,6 +23,12 @@ __all__ = [
 POSTCODE_2DIGITS_RANGE: tuple[int, int] = (10, 99)
 # Plage d'âge plausible des conducteurs (conduite accompagnée dès 16 ans).
 DRIVER_AGE_RANGE: tuple[int, int] = (16, 110)
+# Bornes tarifaires d'écrêtement de l'âge du conducteur principal : un âge strictement
+# hors de [18, 80] (< 18 ou > 80) est plafonné et signalé par ``flg_driv_m_age``.
+DRIVER_AGE_CAPPING_BOUNDS: tuple[int, int] = (18, 80)
+# Borne supérieure tarifaire de l'âge du véhicule : un âge strictement supérieur à 25 ans
+# (hors de [0, 25]) est signalé par ``flg_veh_age``.
+VEHICLE_AGE_CAP: int = 25
 
 
 def _is_int(x: object) -> bool:

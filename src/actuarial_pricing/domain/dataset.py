@@ -14,10 +14,12 @@ import numpy as np
 
 from .exceptions import DataQualityError, EmptyDatasetError
 from .policy import DEFAULT_CORRUPTED_AMOUNT_CAP, REQUIRED_COLUMNS, PolicyRecord
+from .primitives import DRIVER_AGE_CAPPING_BOUNDS, VEHICLE_AGE_CAP
 
 __all__ = ["PolicyDataset"]
 
 _NAN: Final = math.nan
+_MIN_CAP_AGE, _MAX_CAP_AGE = DRIVER_AGE_CAPPING_BOUNDS
 _Kind = Literal["int", "float", "str"]
 
 
@@ -74,9 +76,13 @@ _COLUMNS: Final[Mapping[str, tuple[Callable[[PolicyRecord], Any], _Kind]]] = {
     "driv_m_age": (lambda r: r.driver.driv_m_age, "int"),
     "driv_y_age": (lambda r: _opt(r.driver.driv_y_age), "float"),
     "driv_y_add_flg": (lambda r: _opt(r.driver.driv_y_add_flg), "float"),  # 1.0 / 0.0 / NaN
-    # indicateurs de plafonnement aux bornes et de valeurs manquantes
-    "flg_driv_m_age": (lambda r: 1.0 if (r.driver.driv_m_age <= 18 or r.driver.driv_m_age >= 80) else 0.0, "float"),
-    "flg_veh_age": (lambda r: 1.0 if r.vehicle.veh_age >= 20 else 0.0, "float"),
+    # indicateurs de plafonnement aux bornes (strictement hors de [18, 80] et de [0, 25])
+    # et de valeurs manquantes
+    "flg_driv_m_age": (
+        lambda r: 1.0 if (r.driver.driv_m_age < _MIN_CAP_AGE or r.driver.driv_m_age > _MAX_CAP_AGE) else 0.0,
+        "float",
+    ),
+    "flg_veh_age": (lambda r: 1.0 if r.vehicle.veh_age > VEHICLE_AGE_CAP else 0.0, "float"),
     "flg_missing_ycf": (lambda r: 1.0 if r.vehicle.veh_years_claim_free is None else 0.0, "float"),
     # géographie (zone postale à 2 chiffres)
     "geo_postcode_2digits": (lambda r: r.geo_postcode_2digits, "int"),
@@ -285,10 +291,11 @@ class PolicyDataset:
         game_idx = [i for i, r in enumerate(self._records) if r.purpose == "game"]
         train_ds = PolicyDataset._from_trusted([self._records[i] for i in train_idx])
         game_ds = PolicyDataset._from_trusted([self._records[i] for i in game_idx])
-        if "flg_missing_ycf" in self._col_cache:
-            base_flg = self._col_cache["flg_missing_ycf"]
-            train_ds._col_cache["flg_missing_ycf"] = _freeze(np.asarray(base_flg[train_idx], dtype=np.float64))
-            game_ds._col_cache["flg_missing_ycf"] = _freeze(np.asarray(base_flg[game_idx], dtype=np.float64))
+        for flg_col in ("flg_missing_ycf", "flg_driv_m_age"):
+            if flg_col in self._col_cache:
+                base_flg = self._col_cache[flg_col]
+                train_ds._col_cache[flg_col] = _freeze(np.asarray(base_flg[train_idx], dtype=np.float64))
+                game_ds._col_cache[flg_col] = _freeze(np.asarray(base_flg[game_idx], dtype=np.float64))
         return train_ds, game_ds
 
     def filter_positive_claims(self) -> "PolicyDataset":
@@ -296,10 +303,11 @@ class PolicyDataset:
         idx = self._get_positive_claim_indices()
         idx_list = idx.tolist()
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
-        if "flg_missing_ycf" in self._col_cache:
-            ds._col_cache["flg_missing_ycf"] = _freeze(
-                np.asarray(self._col_cache["flg_missing_ycf"][idx_list], dtype=np.float64)
-            )
+        for flg_col in ("flg_missing_ycf", "flg_driv_m_age"):
+            if flg_col in self._col_cache:
+                ds._col_cache[flg_col] = _freeze(
+                    np.asarray(self._col_cache[flg_col][idx_list], dtype=np.float64)
+                )
         return ds
 
     def subset_by_indices(self, indices: Sequence[int]) -> "PolicyDataset":
@@ -333,10 +341,11 @@ class PolicyDataset:
         if len(set(idx_list)) != len(idx_list):
             raise ValueError("indices must be unique")
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
-        if "flg_missing_ycf" in self._col_cache:
-            ds._col_cache["flg_missing_ycf"] = _freeze(
-                np.asarray(self._col_cache["flg_missing_ycf"][idx_list], dtype=np.float64)
-            )
+        for flg_col in ("flg_missing_ycf", "flg_driv_m_age"):
+            if flg_col in self._col_cache:
+                ds._col_cache[flg_col] = _freeze(
+                    np.asarray(self._col_cache[flg_col][idx_list], dtype=np.float64)
+                )
         return ds
 
     def size(self) -> int:

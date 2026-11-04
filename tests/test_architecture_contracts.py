@@ -13,8 +13,8 @@ import pytest
 
 from actuarial_pricing.analytics import (
     compute_cramers_v_matrix,
+    compute_pca_diagnostics,
     compute_spearman_matrix,
-    run_pca_diagnostics,
     select_extreme_claim_threshold,
 )
 from actuarial_pricing.domain import (
@@ -285,7 +285,7 @@ def test_modeling_fit_predict_and_skeletons() -> None:
 
     corr_res = compute_spearman_matrix(train_ds, ["veh_age", "veh_power"])
     cramers_res = compute_cramers_v_matrix(train_ds, ["veh_make", "veh_fuel", "veh_age"], n_bins=3)
-    pca_res = run_pca_diagnostics(train_ds, ["veh_age", "veh_power"], n_components=2)
+    pca_res = compute_pca_diagnostics(train_ds, ["veh_age", "veh_power"], n_components=2)
     evt_res = select_extreme_claim_threshold(train_ds, [500.0, 900.0])
     cv_res = cross_validate_model(
         unfitted_baseline,
@@ -303,6 +303,7 @@ def test_modeling_fit_predict_and_skeletons() -> None:
         "explained_variance_ratio",
         "cumulative_variance_ratio",
         "loadings",
+        "cos2",
         "condition_indices",
     }
     assert all(not arr.flags.writeable for arr in pca_res.values())

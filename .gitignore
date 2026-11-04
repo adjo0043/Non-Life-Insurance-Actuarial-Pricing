@@ -42,3 +42,6 @@ Data/*.csv
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Dossiers de sortie et artefacts générés
+outputs/

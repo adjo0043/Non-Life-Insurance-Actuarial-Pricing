@@ -1,8 +1,7 @@
-"""Validation croisée hors échantillon, métriques de concentration et stabilité temporelle.
+"""Validation croisée hors échantillon et stabilité temporelle.
 
-Ce module fournit le calcul des courbes de concentration et de Lorenz (ICC, ILC, ABC, Gini),
-la courbe de Lorenz ordonnée pour comparer deux tarifs, ainsi que la validation croisée
-(K-fold stratifié ou temporel) et l'analyse de stabilité par année de souscription.
+Ce module fournit la validation croisée (K-fold stratifié ou temporel)
+ainsi que l'analyse de stabilité par année de souscription.
 """
 
 from __future__ import annotations
@@ -23,10 +22,6 @@ from .base import ActuarialModel, FrequencyModel, SeverityModel
 
 __all__ = [
     "CrossValidationReport",
-    "LiftMetricsResult",
-    "OrderedLorenzResult",
-    "compute_lift_metrics",
-    "compute_ordered_lorenz_curve",
     "cross_validate_model",
     "evaluate_temporal_stability",
 ]
@@ -42,18 +37,6 @@ def _is_int(x: object) -> bool:
 def _is_finite_real(x: object) -> bool:
     """Renvoie True si x est un nombre réel fini (hors booléen)."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-
-
-def _is_readonly_1d_float_array(arr: object, min_len: int = 2) -> bool:
-    """Renvoie True si arr est un tableau 1D float64 fini et en lecture seule."""
-    return (
-        isinstance(arr, np.ndarray)
-        and arr.ndim == 1
-        and len(arr) >= min_len
-        and arr.dtype == np.float64
-        and not arr.flags.writeable
-        and bool(np.all(np.isfinite(arr)))
-    )
 
 
 def _poisson_deviance(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -75,100 +58,6 @@ def _gamma_deviance(y_true: np.ndarray, y_pred: np.ndarray, weights: np.ndarray)
     return max(0.0, float(np.sum(weights * dev)) / w_sum)
 
 
-@dataclass(frozen=True, slots=True)
-class LiftMetricsResult:
-    """Résultats des courbes de concentration et de Lorenz d'un modèle tarifaire.
-
-    Args:
-        alpha_grid: Grille d'exposition cumulée dans [0, 1] (de 0.0 à 1.0).
-        concentration_curve: Courbe de concentration empirique dans [0, 1].
-        lorenz_curve: Courbe de Lorenz empirique dans [0, 1].
-        icc: Aire sous la courbe de concentration (Integrated Concentration Curve).
-        ilc: Aire sous la courbe de Lorenz (Integrated Lorenz Curve).
-        abc: Aire entre les deux courbes ``abc = icc - ilc >= 0`` (Area Between the Curves).
-        gini: Indice de Gini associé dans [-1, 1].
-    """
-
-    alpha_grid: np.ndarray
-    concentration_curve: np.ndarray
-    lorenz_curve: np.ndarray
-    icc: float
-    ilc: float
-    abc: float
-    gini: float
-
-    def _rep_ok(self) -> bool:
-        """Vérifie la cohérence des courbes et des aires calculées."""
-        if not (
-            _is_readonly_1d_float_array(self.alpha_grid, 2)
-            and _is_readonly_1d_float_array(self.concentration_curve, 2)
-            and _is_readonly_1d_float_array(self.lorenz_curve, 2)
-        ):
-            return False
-        n = len(self.alpha_grid)
-        if len(self.concentration_curve) != n or len(self.lorenz_curve) != n:
-            return False
-        if not (
-            math.isclose(float(self.alpha_grid[0]), 0.0, abs_tol=1e-9)
-            and math.isclose(float(self.alpha_grid[-1]), 1.0, abs_tol=1e-9)
-        ):
-            return False
-        if not (
-            _is_finite_real(self.icc)
-            and 0.0 <= float(self.icc) <= 1.0
-            and _is_finite_real(self.ilc)
-            and 0.0 <= float(self.ilc) <= 1.0
-            and _is_finite_real(self.abc)
-            and float(self.abc) >= -1e-12
-            and _is_finite_real(self.gini)
-            and -1.0 <= float(self.gini) <= 1.0
-        ):
-            return False
-        if not math.isclose(float(self.abc), float(self.icc) - float(self.ilc), rel_tol=1e-6, abs_tol=1e-6):
-            return False
-        return True
-
-
-@dataclass(frozen=True, slots=True)
-class OrderedLorenzResult:
-    """Résultat de la courbe de Lorenz ordonnée pour comparer un tarif existant et un nouveau tarif.
-
-    Args:
-        relativities: Relativités triées par ordre croissant ``pred_new / pred_old``.
-        cum_premium_share: Part cumulée de la prime de référence dans [0, 1].
-        cum_loss_share: Part cumulée de la charge de sinistres observée dans [0, 1].
-        gini: Indice de Gini de la courbe de Lorenz ordonnée dans [-1, 1].
-        area_under_curve: Aire sous la courbe de Lorenz ordonnée dans [0, 1].
-    """
-
-    relativities: np.ndarray
-    cum_premium_share: np.ndarray
-    cum_loss_share: np.ndarray
-    gini: float
-    area_under_curve: float
-
-    def _rep_ok(self) -> bool:
-        """Vérifie la validité des tableaux et indicateurs de la courbe de Lorenz ordonnée."""
-        if not (
-            _is_readonly_1d_float_array(self.relativities, 1)
-            and _is_readonly_1d_float_array(self.cum_premium_share, 2)
-            and _is_readonly_1d_float_array(self.cum_loss_share, 2)
-        ):
-            return False
-        if len(self.cum_premium_share) != len(self.cum_loss_share):
-            return False
-        if len(self.cum_premium_share) != len(self.relativities) + 1:
-            return False
-        if not (
-            _is_finite_real(self.gini)
-            and -1.0 <= float(self.gini) <= 1.0
-            and _is_finite_real(self.area_under_curve)
-            and 0.0 <= float(self.area_under_curve) <= 1.0
-        ):
-            return False
-        return True
-
-
 @dataclass(frozen=True)
 class CrossValidationReport:
     """Rapport de validation croisée d'un modèle actuariel.
@@ -177,24 +66,16 @@ class CrossValidationReport:
         fold_scores: Scores de déviance hors échantillon sur chaque pli.
         mean_score: Moyenne arithmétique des scores de déviance.
         std_score: Écart-type des scores sur l'ensemble des plis (>= 0).
-        fold_icc: Scores ICC par pli.
-        fold_abc: Scores ABC par pli.
-        mean_icc: Moyenne des scores ICC.
-        mean_abc: Moyenne des scores ABC.
         strategy: Stratégie de découpage utilisée (``"stratified_kfold"`` ou ``"forward_temporal"``).
     """
 
     fold_scores: tuple[float, ...]
     mean_score: float
     std_score: float
-    fold_icc: tuple[float, ...] = ()
-    fold_abc: tuple[float, ...] = ()
-    mean_icc: float = 0.0
-    mean_abc: float = 0.0
     strategy: str = "stratified_kfold"
 
     def _rep_ok(self) -> bool:
-        """Vérifie la cohérence des scores par pli et de leurs moyennes."""
+        """Vérifie la cohérence des scores par pli et de leur moyenne."""
         if not isinstance(self.fold_scores, tuple) or len(self.fold_scores) == 0:
             return False
         if not all(_is_finite_real(score) for score in self.fold_scores):
@@ -210,211 +91,9 @@ class CrossValidationReport:
             float(self.std_score), 0.0, abs_tol=1e-12
         ):
             return False
-        if not (isinstance(self.fold_icc, tuple) and isinstance(self.fold_abc, tuple)):
-            return False
-        if self.fold_icc:
-            if len(self.fold_icc) != len(self.fold_scores):
-                return False
-            if not all(_is_finite_real(v) and 0.0 <= float(v) <= 1.0 for v in self.fold_icc):
-                return False
-            exp_icc = math.fsum(float(v) for v in self.fold_icc) / len(self.fold_icc)
-            if not (_is_finite_real(self.mean_icc) and math.isclose(float(self.mean_icc), exp_icc, rel_tol=1e-5, abs_tol=1e-5)):
-                return False
-        if self.fold_abc:
-            if len(self.fold_abc) != len(self.fold_scores):
-                return False
-            if not all(_is_finite_real(v) and float(v) >= -1e-12 for v in self.fold_abc):
-                return False
-            exp_abc = math.fsum(float(v) for v in self.fold_abc) / len(self.fold_abc)
-            if not (_is_finite_real(self.mean_abc) and math.isclose(float(self.mean_abc), exp_abc, rel_tol=1e-5, abs_tol=1e-5)):
-                return False
         if self.strategy not in _VALID_CV_STRATEGIES:
             return False
         return True
-
-
-def compute_lift_metrics(
-    y_true: Sequence[float] | np.ndarray,
-    y_pred: Sequence[float] | np.ndarray,
-    weights: Optional[Sequence[float] | np.ndarray] = None,
-) -> LiftMetricsResult:
-    """Calcule les courbes de concentration et de Lorenz ainsi que les indices ICC, ILC, ABC et Gini.
-
-    Args:
-        y_true: Valeurs observées (>= 0).
-        y_pred: Valeurs prédites par le modèle (>= 0, de somme strictement positive).
-        weights: Poids optionnels d'exposition ou de nombre de sinistres (> 0).
-
-    Returns:
-        Objet LiftMetricsResult contenant les courbes et les indicateurs résumés.
-
-    Raises:
-        TypeError: Si les entrées ne sont pas des séquences numériques.
-        ValueError: Si les tableaux sont vides, de tailles différentes ou contiennent des valeurs invalides.
-    """
-    if isinstance(y_true, (str, bytes)) or isinstance(y_pred, (str, bytes)):
-        raise TypeError("y_true and y_pred must be numeric arrays or sequences.")
-    y_arr = np.asarray(y_true, dtype=np.float64)
-    p_arr = np.asarray(y_pred, dtype=np.float64)
-    if y_arr.ndim != 1 or p_arr.ndim != 1 or len(y_arr) == 0 or len(y_arr) != len(p_arr):
-        raise ValueError("y_true and y_pred must be non-empty 1D arrays of equal length.")
-    if not (np.all(np.isfinite(y_arr)) and np.all(np.isfinite(p_arr))):
-        raise ValueError("y_true and y_pred must contain finite real values.")
-    if np.any(y_arr < 0.0) or np.any(p_arr < 0.0) or float(np.sum(p_arr)) <= 0.0:
-        raise ValueError("y_true must be >= 0 and y_pred must be >= 0 with positive sum.")
-
-    if weights is None:
-        w_arr = np.ones_like(y_arr, dtype=np.float64)
-    else:
-        w_arr = np.asarray(weights, dtype=np.float64)
-        if w_arr.ndim != 1 or len(w_arr) != len(y_arr) or not np.all(np.isfinite(w_arr)) or np.any(w_arr <= 0.0):
-            raise ValueError("weights must be a 1D array of strictly positive finite reals matching y_true.")
-
-    order = np.argsort(p_arr, kind="mergesort")
-    w_s = w_arr[order]
-    y_s = y_arr[order]
-    p_s = p_arr[order]
-
-    w_total = float(np.sum(w_s))
-    alpha_grid = np.concatenate([[0.0], np.cumsum(w_s) / w_total]).astype(np.float64)
-    alpha_grid[0] = 0.0
-    alpha_grid[-1] = 1.0
-
-    wy_total = float(np.sum(w_s * y_s))
-    if wy_total > 0.0:
-        cc_asc = np.concatenate([[0.0], np.cumsum(w_s * y_s) / wy_total]).astype(np.float64)
-        cc_asc[0] = 0.0
-        cc_asc[-1] = 1.0
-    else:
-        cc_asc = alpha_grid.copy()
-
-    wp_total = float(np.sum(w_s * p_s))
-    lc_asc = np.concatenate([[0.0], np.cumsum(w_s * p_s) / wp_total]).astype(np.float64)
-    lc_asc[0] = 0.0
-    lc_asc[-1] = 1.0
-
-    d_alpha = np.diff(alpha_grid)
-    int_cc = float(np.clip(np.sum(0.5 * (cc_asc[:-1] + cc_asc[1:]) * d_alpha), 0.0, 1.0))
-    int_lc = float(np.clip(np.sum(0.5 * (lc_asc[:-1] + lc_asc[1:]) * d_alpha), 0.0, 1.0))
-    gini = float(np.clip(1.0 - 2.0 * int_cc, -1.0, 1.0))
-
-    if int_cc >= int_lc:
-        icc = int_cc
-        ilc = int_lc
-        cc_curve = cc_asc
-        lc_curve = lc_asc
-    else:
-        # Orientation en gain cumulé lorsque le prédicteur est moins dispersé que le bruit empirique
-        icc = 1.0 - int_cc
-        ilc = 1.0 - int_lc
-        cc_curve = np.clip(1.0 - cc_asc[::-1], 0.0, 1.0)
-        lc_curve = np.clip(1.0 - lc_asc[::-1], 0.0, 1.0)
-        alpha_grid = np.clip(1.0 - alpha_grid[::-1], 0.0, 1.0)
-        alpha_grid[0] = 0.0
-        alpha_grid[-1] = 1.0
-        cc_curve[0] = 0.0
-        cc_curve[-1] = 1.0
-        lc_curve[0] = 0.0
-        lc_curve[-1] = 1.0
-
-    abc = max(0.0, float(icc - ilc))
-    icc = float(ilc + abc)
-
-    alpha_grid.setflags(write=False)
-    cc_curve.setflags(write=False)
-    lc_curve.setflags(write=False)
-
-    res = LiftMetricsResult(
-        alpha_grid=alpha_grid,
-        concentration_curve=cc_curve,
-        lorenz_curve=lc_curve,
-        icc=icc,
-        ilc=ilc,
-        abc=abc,
-        gini=gini,
-    )
-    assert res._rep_ok(), "LiftMetricsResult violated representation invariant."
-    return res
-
-
-def compute_ordered_lorenz_curve(
-    y_true: Sequence[float] | np.ndarray,
-    pred_old: Sequence[float] | np.ndarray,
-    pred_new: Sequence[float] | np.ndarray,
-    weights: Optional[Sequence[float] | np.ndarray] = None,
-) -> OrderedLorenzResult:
-    """Calcule la courbe de Lorenz ordonnée selon la relativité ``pred_new / pred_old``.
-
-    Args:
-        y_true: Sinistralité observée (>= 0).
-        pred_old: Prédictions du tarif de référence (> 0).
-        pred_new: Prédictions du tarif candidat (> 0).
-        weights: Poids optionnels (> 0).
-
-    Returns:
-        Objet OrderedLorenzResult contenant les parts cumulées et l'indice de Gini.
-    """
-    y_arr = np.asarray(y_true, dtype=np.float64)
-    old_arr = np.asarray(pred_old, dtype=np.float64)
-    new_arr = np.asarray(pred_new, dtype=np.float64)
-    if (
-        y_arr.ndim != 1
-        or old_arr.ndim != 1
-        or new_arr.ndim != 1
-        or len(y_arr) == 0
-        or len(y_arr) != len(old_arr)
-        or len(y_arr) != len(new_arr)
-    ):
-        raise ValueError("y_true, pred_old, and pred_new must be non-empty 1D arrays of equal length.")
-    if not (np.all(np.isfinite(y_arr)) and np.all(np.isfinite(old_arr)) and np.all(np.isfinite(new_arr))):
-        raise ValueError("y_true, pred_old, and pred_new must contain finite real values.")
-    if np.any(y_arr < 0.0) or np.any(old_arr <= 0.0) or np.any(new_arr <= 0.0):
-        raise ValueError("y_true must be >= 0 and pred_old, pred_new must be strictly positive.")
-
-    if weights is None:
-        w_arr = np.ones_like(y_arr, dtype=np.float64)
-    else:
-        w_arr = np.asarray(weights, dtype=np.float64)
-        if w_arr.ndim != 1 or len(w_arr) != len(y_arr) or not np.all(np.isfinite(w_arr)) or np.any(w_arr <= 0.0):
-            raise ValueError("weights must be a 1D array of strictly positive finite reals.")
-
-    rel = new_arr / old_arr
-    order = np.argsort(rel, kind="mergesort")
-    rel_s = rel[order].astype(np.float64, copy=True)
-    w_s = w_arr[order]
-    old_s = old_arr[order]
-    y_s = y_arr[order]
-
-    prem_tot = float(np.sum(w_s * old_s))
-    cum_prem = np.concatenate([[0.0], np.cumsum(w_s * old_s) / prem_tot]).astype(np.float64)
-    cum_prem[0] = 0.0
-    cum_prem[-1] = 1.0
-
-    loss_tot = float(np.sum(w_s * y_s))
-    if loss_tot > 0.0:
-        cum_loss = np.concatenate([[0.0], np.cumsum(w_s * y_s) / loss_tot]).astype(np.float64)
-        cum_loss[0] = 0.0
-        cum_loss[-1] = 1.0
-    else:
-        cum_loss = cum_prem.copy()
-
-    d_prem = np.diff(cum_prem)
-    auc = float(np.clip(np.sum(0.5 * (cum_loss[:-1] + cum_loss[1:]) * d_prem), 0.0, 1.0))
-    gini = float(np.clip(1.0 - 2.0 * auc, -1.0, 1.0))
-
-    rel_s.setflags(write=False)
-    cum_prem.setflags(write=False)
-    cum_loss.setflags(write=False)
-
-    res = OrderedLorenzResult(
-        relativities=rel_s,
-        cum_premium_share=cum_prem,
-        cum_loss_share=cum_loss,
-        gini=gini,
-        area_under_curve=auc,
-    )
-    assert res._rep_ok(), "OrderedLorenzResult violated representation invariant."
-    return res
 
 
 def _build_stratified_folds(
@@ -511,7 +190,7 @@ def cross_validate_model(
         random_state: Graine aléatoire (>= 0 ou None).
 
     Returns:
-        Objet CrossValidationReport contenant les déviances et aires de concentration par pli.
+        Objet CrossValidationReport contenant les déviances par pli.
 
     Raises:
         TypeError: Si un argument n'a pas le type attendu.
@@ -552,8 +231,6 @@ def cross_validate_model(
     all_pos_idx = np.flatnonzero(all_counts > 0.0).tolist()
 
     fold_scores: list[float] = []
-    fold_iccs: list[float] = []
-    fold_abcs: list[float] = []
 
     for train_idx, val_idx in folds:
         # S'assure que chaque pli d'entraînement contient au moins un sinistre sur les très petits jeux
@@ -577,35 +254,22 @@ def cross_validate_model(
             y_obs = fitted_model._observed_average_severity(eval_ds)
             w_obs = fitted_model._severity_weights(eval_ds)
             dev_score = _gamma_deviance(y_obs, preds, w_obs)
-            lift = compute_lift_metrics(y_obs, preds, weights=w_obs)
         else:
             assert isinstance(fitted_model, FrequencyModel)
             preds = fitted_model.predict(val_fold)
             y_obs = fitted_model._claim_counts(val_fold)
-            w_obs = fitted_model._exposure(val_fold)
             dev_score = _poisson_deviance(y_obs, preds)
-            lift = compute_lift_metrics(y_obs / w_obs, preds / w_obs, weights=w_obs)
 
         fold_scores.append(float(dev_score))
-        fold_iccs.append(float(lift.icc))
-        fold_abcs.append(float(lift.abc))
 
     scores_tuple = tuple(fold_scores)
-    icc_tuple = tuple(fold_iccs)
-    abc_tuple = tuple(fold_abcs)
     mean_s = math.fsum(scores_tuple) / len(scores_tuple)
     std_s = 0.0 if len(set(scores_tuple)) == 1 else float(np.std(scores_tuple, ddof=0))
-    mean_i = math.fsum(icc_tuple) / len(icc_tuple)
-    mean_a = math.fsum(abc_tuple) / len(abc_tuple)
 
     report = CrossValidationReport(
         fold_scores=scores_tuple,
         mean_score=float(mean_s),
         std_score=float(std_s),
-        fold_icc=icc_tuple,
-        fold_abc=abc_tuple,
-        mean_icc=float(mean_i),
-        mean_abc=float(mean_a),
         strategy=strategy,
     )
     assert report._rep_ok(), "CrossValidationReport violated representation invariant."

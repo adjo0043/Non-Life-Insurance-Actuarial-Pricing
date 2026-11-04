@@ -18,11 +18,11 @@ Le pipeline de tarification suit cinq étapes successives :
    - Identification automatique des variables explicatives constantes ou entièrement manquantes via `degenerate_columns()`.
 3. **Prétraitement et analyse exploratoire (`preprocessing/` et `analytics/`)** :
    - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), regroupement des modalités catégorielles jamais vues à l'entraînement (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf`.
-   - Étude des dépendances entre variables (corrélation de Spearman, V de Cramér, ACP) et choix du seuil d'écrêtement des grands sinistres (`select_extreme_claim_threshold`).
+   - Étude des dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`, `select_extreme_claim_threshold`).
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
    - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)`.
    - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number`.
-   - Évaluation hors échantillon par validation croisée (`cross_validate_model`), courbes de concentration et de Lorenz (`compute_lift_metrics`, `compute_ordered_lorenz_curve`) et stabilité temporelle (`evaluate_temporal_stability`).
+   - Évaluation hors échantillon par validation croisée (`cross_validate_model`) et stabilité temporelle (`evaluate_temporal_stability`).
 5. **Calcul de la prime pure et de la prime technique (`pricing/tariff.py`)** :
    - Assemblage des prédictions de fréquence et de sévérité dans `TechnicalTariffEngine` selon la formule `prime_pure = frequence * severite` (avec prise en charge optionnelle d'une couche de grands sinistres et d'un facteur de calibration global).
 
@@ -41,12 +41,12 @@ src/actuarial_pricing/
 │   └── transformers.py      # DriverAgeCapper, CategoryHarmonizer, MissingValueImputer
 ├── analytics/               # Analyse exploratoire et valeurs extrêmes
 │   ├── __init__.py
-│   ├── correlation.py       # Spearman, V de Cramér et ACP
-│   └── extremes.py          # Seuil de grand sinistre (excès moyen, indice de Hill)
+│   ├── correlation.py       # Pearson, Spearman, V de Cramér, ACP et audit d'âge annuel
+│   └── extremes.py          # Excès moyen, indice de Hill, ratio coût/valeur et seuil u*
 ├── modeling/                # Modélisation de la fréquence et de la sévérité
 │   ├── __init__.py
 │   ├── base.py              # ActuarialModel, FrequencyModel, SeverityModel, phases
-│   ├── validation.py        # Validation croisée, courbes de Lorenz et stabilité
+│   ├── validation.py        # Validation croisée et stabilité temporelle
 │   ├── frequency/           # Dossier Étudiant 1 : Modèles de fréquence
 │   │   ├── __init__.py
 │   │   ├── baseline.py      # BaselineExposureFrequencyModel (fonctionnel)
@@ -75,7 +75,7 @@ src/actuarial_pricing/
 
 ### 2.1 Nettoyage CSV (`_parsing.py`)
 
-Certaines valeurs décimales de `Data/Database.csv` contiennent plusieurs points de séparation de milliers (par exemple `"10.020.533.881"` pour une exposition de `1.0020533881` ou `"444.860.264"` pour une longitude de `4.44860264`). Le module `_parsing.py` répare ces valeurs à l'aide de trois fonctions :
+Certaines valeurs décimales de `Data/Database.csv` contiennent plusieurs points de séparation de milliers (par exemple `"10.020.533.881"` pour une exposition de `1.0020533881`). Le module `_parsing.py` répare ces valeurs à l'aide de trois fonctions :
 
 - `to_num(val)` : convertit une chaîne en flottant ou renvoie `None` si la chaîne vaut `""`, `"NA"`, `"NaN"`, `"NULL"` ou comporte plusieurs points.
 - `no_dots(val)` : supprime tous les points de la chaîne puis appelle `to_num`.
@@ -118,18 +118,22 @@ La classe `PolicyDataset` stocke une collection ordonnée de `PolicyRecord` sans
 Les transformateurs héritent de `FeatureTransformer`. Ils s'ajustent uniquement sur les données d'entraînement via `fit(train_ds)` et produisent un nouveau `PolicyDataset` via `transform_dataset(dataset)` :
 
 - **`DriverAgeCapper(min_age=18, max_age=80)`** : ramène l'âge du conducteur principal (`driv_m_age`) et du jeune conducteur éventuel (`driv_y_age`) dans l'intervalle `[18, 80]`.
-- **`CategoryHarmonizer()`** : enregistre l'ensemble des modalités observées à l'entraînement pour `veh_make`, `veh_fuel`, `veh_type` et `veh_use`. Lors de la transformation d'un nouveau jeu (`game` ou pli de validation), toute modalité inconnue est remplacée par `"_OTHER_OR_UNSEEN_"`.
-- **`MissingValueImputer()`** : calcule sur l'échantillon d'entraînement la médiane des années sans sinistre (`veh_years_claim_free`) et de l'âge du jeune conducteur (`driv_y_age`), puis remplace les valeurs manquantes tout en conservant intact l'indicateur `flg_missing_ycf` calculé avant imputation.
-- **Indicateurs de plafonnement et de valeurs manquantes** : les fonctions `extract_flg_driv_m_age`, `extract_flg_veh_age`, `extract_flg_missing_ycf` et `extract_capping_and_missingness_indicators` fournissent les variables indicatrices binaires `0.0 / 1.0` associées aux valeurs extrêmes ou manquantes.
+- **`CategoryHarmonizer(min_exposure=0.0, min_frequency=0.0, min_count=1)`** : enregistre l'ensemble des modalités suffisamment fréquentes observées à l'entraînement pour `veh_make`, `veh_fuel`, `veh_type` et `veh_use`. Lors de la transformation, toute modalité rare ou inconnue est remplacée par `"_OTHER_OR_UNSEEN_"`.
+- **`MissingValueImputer()`** : calcule sur l'échantillon d'entraînement la médiane des années sans sinistre (`veh_years_claim_free`) et de l'âge du jeune conducteur (`driv_y_age` conditionnellement à `driv_y_add_flg == 1`), puis remplace les valeurs manquantes tout en conservant intact l'indicateur `flg_missing_ycf` calculé avant imputation.
+- **Indicateurs de plafonnement et de valeurs manquantes** : les fonctions `extract_flg_driv_m_age`, `extract_flg_veh_age`, `extract_flg_missing_ycf` et `extract_capping_and_missingness_indicators` fournissent les variables indicatrices binaires `0.0 / 1.0` associées aux valeurs extrêmes (`driv_m_age` hors `[18, 80]`, `veh_age > 25`) ou manquantes.
 
-### 3.2 Analyse Exploratoire et Seuils Extrêmes (`analytics/`)
+### 3.2 Analyse Exploratoire et Valeurs Extrêmes (`analytics/`)
 
-- **Corrélations et colinéarité (`analytics/correlation.py`)** :
-  - `compute_spearman_matrix(dataset, numerical_cols)` calcule la matrice de corrélation des rangs de Spearman entre variables numériques.
-  - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées par quantiles.
-  - `run_pca_diagnostics(dataset, numerical_cols, n_components)` effectue une Analyse en Composantes Principales sur les variables numériques centrées-réduites et renvoie les valeurs propres, parts de variance expliquée, contributions (`loadings`) et indices de conditionnement.
-- **Seuil d'écrêtement des grands sinistres (`analytics/extremes.py`)** :
-  - `select_extreme_claim_threshold(dataset, candidate_thresholds)` calcule l'excès moyen empirique et l'estimateur de Hill sur une grille croissante de seuils en euros et renvoie dans `ExtremeThresholdDiagnostics` le seuil présentant la meilleure stabilité de queue.
+- **Corrélations, colinéarité et audit démographique (`analytics/correlation.py`)** :
+  - `compute_correlation_matrix`, `compute_pearson_matrix` et `compute_spearman_matrix` calculent les matrices de corrélation linéaire (Pearson) et des rangs (Spearman) entre variables numériques dans `CorrelationMatrixResult`.
+  - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér corrigé du biais dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées.
+  - `compute_pca_diagnostics(dataset, numerical_cols, n_components)` effectue une Analyse en Composantes Principales normée et renvoie les valeurs propres, parts de variance expliquée, coordonnées du cercle des corrélations (`loadings`), qualités de représentation (`cos2`) et indices de conditionnement.
+  - `audit_driver_age_by_year(dataset, min_age=18, max_age=80)` détaille par année d'exercice (`admi_risk_year`) la distribution de `driv_m_age` et `driv_y_age`, les trois états de `driv_y_add_flg` et les taux d'écrêtement.
+- **Queues de sévérité, surdispersion et seuil d'écrêtement (`analytics/extremes.py`)** :
+  - `cameron_trivedi_test(dataset, mu_hat, form="linear")` exécute le test de surdispersion par régression auxiliaire de Cameron et Trivedi (1990) sous forme linéaire (NB1) ou quadratique (NB2) et renvoie un `CameronTrivediTestResult` (`alpha_hat`, `std_error`, `t_statistic`, `p_value_one_sided`, `p_value_two_sided`, `pearson_phi`, `var_mean_ratio`, `is_overdispersed`).
+  - `compute_mean_excess(dataset, thresholds, min_exceedances=30)` et `compute_hill_estimator(dataset, min_k=30, max_k=400)` calculent l'excès moyen empirique (avec IC à 95 %) et l'indice de queue de Hill sur les sinistres positifs.
+  - `audit_claim_to_value_ratio(dataset, ratio_threshold=1.0)` audite le ratio `average_severity / veh_value` et identifie les sinistrés dépassant la valeur assurée du véhicule.
+  - `select_extreme_claim_threshold(dataset, candidate_thresholds, min_exceedances=30)` renvoie dans `ExtremeThresholdDiagnostics` le seuil d'écrêtement recommandé `u*` présentant la meilleure stabilité de queue.
 
 ---
 
@@ -188,3 +192,35 @@ La classe immuable `TechnicalTariffEngine` combine un modèle de fréquence entr
   - `predict_technical_premium(dataset)` calcule `prime_technique = calibration_factor * frequence * (severite_base + propension * severite_exces)`.
 - **Recalibration** :
   - `with_recalibrated_factor(new_factor)` renvoie une nouvelle instance de `TechnicalTariffEngine` avec un facteur multiplicatif d'équilibre global mis à jour (`new_factor > 0.0`).
+
+---
+
+## 6. Validation Hors Échantillon et Stabilité Temporelle (`modeling/validation.py`)
+
+Le module `validation.py` formalise l'évaluation des modèles de fréquence et de sévérité :
+
+- **Déviances théoriques** :
+  - `_poisson_deviance` : déviance unitaire moyenne de Poisson sur le nombre de sinistres.
+  - `_gamma_deviance` : déviance unitaire moyenne Gamma pondérée par le nombre de sinistres sur le coût moyen.
+- **Validation croisée étanche (`cross_validate_model`)** :
+  - Prend en charge deux stratégies : K-fold stratifié par sinistre et année (`"stratified_kfold"`) ou découpage temporel séquentiel (`"forward_temporal"`).
+  - Ajuste les transformateurs (`FeatureTransformer`) **uniquement sur le pli d'entraînement** de chaque itération, garantissant l'absence totale de fuite d'information.
+  - Renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`).
+- **Stabilité temporelle (`evaluate_temporal_stability`)** :
+  - Ajuste le modèle sur une ou plusieurs années d'exercice de référence et mesure la dérive des prédictions et de la déviance sur chaque année `admi_risk_year`.
+
+---
+
+## 7. Scripts et Couverture des Tests (`scripts/` et `tests/`)
+
+- **Scripts opérationnels** :
+  - `scripts/generate_eda_figures.py` : charge la base complète `Data/Database.csv` et génère les 7 planches officielles d'analyse exploratoire sous `outputs/figures_eda/`.
+  - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
+- **Suite de tests automatisés (`tests/`)** :
+  - **71 tests automatisés** exécutés via `pytest`, tous passants.
+  - `test_domain.py` (32 tests) : parsing, nettoyage `reduce_to`, normalisation géographique `geo_postcode_2digits`, objets métier et chargement complet des 170 318 lignes.
+  - `test_preprocessing_analytics.py` (11 tests) : transformateurs anti-fuite, imputation conditionnelle, matrices de corrélation, ACP et seuil d'écrêtement.
+  - `test_modeling.py` (20 tests) : baselines de fréquence et de sévérité, conservation de la charge `sum(prime_pure) == sum(claim_amount)`, validation croisée sans fuite, et vérification que les 10 squelettes de modèles lèvent `NotImplementedError` sur `fit()` et `_predict_impl()`.
+  - `test_pricing.py` (4 tests) : assemblage dans `TechnicalTariffEngine`, validation des invariants, couche d'excès et recalibration.
+  - `test_architecture_contracts.py` (4 tests) : immuabilité des objets, protection en lecture seule de `column_array`, intégration tarifaire avec modalité inconnue (`"byd"`), et validation globale des 10 squelettes.
+

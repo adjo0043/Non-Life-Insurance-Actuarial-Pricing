@@ -19,8 +19,6 @@ __all__ = [
     "parse_exposure",
     "parse_float",
     "parse_int",
-    "parse_latitude",
-    "parse_longitude",
     "parse_optional_flag",
     "parse_optional_int",
     "parse_postcode_2digits",
@@ -118,22 +116,6 @@ def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> flo
     if exp_val is None or exp_val <= 0.0:
         raise DataQualityError(f"{field}: invalid exposure value ({raw!r})")
     return exp_val
-
-
-def parse_longitude(raw: Optional[str]) -> Optional[float]:
-    """Lit une longitude belge et la répare avec ``reduce_to(raw, 6.0)`` si nécessaire."""
-    if is_na(raw):
-        return None
-    val = to_num(raw)
-    return val if val is not None else reduce_to(raw, 6.0)
-
-
-def parse_latitude(raw: Optional[str]) -> Optional[float]:
-    """Lit une latitude belge et la répare avec ``reduce_to(raw, 52.0)`` si nécessaire."""
-    if is_na(raw):
-        return None
-    val = to_num(raw)
-    return val if val is not None else reduce_to(raw, 52.0)
 
 
 def parse_int(raw: Optional[str], field: str) -> int:

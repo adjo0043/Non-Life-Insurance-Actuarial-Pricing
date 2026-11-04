@@ -34,16 +34,12 @@ from actuarial_pricing.modeling import (
     GammaGLMSeverityModel,
     GBMFrequencyModel,
     GBMSeverityModel,
-    LiftMetricsResult,
     NeuralNetFrequencyModel,
     NeuralNetSeverityModel,
-    OrderedLorenzResult,
     PoissonGLMFrequencyModel,
     RandomForestFrequencyModel,
     RandomForestSeverityModel,
     SeverityModel,
-    compute_lift_metrics,
-    compute_ordered_lorenz_curve,
     cross_validate_model,
     cumulative_phase_features,
     evaluate_temporal_stability,
@@ -274,7 +270,7 @@ def test_degenerate_columns_automatically_filtered_in_fit(train_ds: PolicyDatase
     assert "driv_y_add_flg" not in baseline.features
 
 
-# ----------------------------------------------- Validation croisée, Lift et Stabilité --
+# ----------------------------------------------- Validation croisée et Stabilité --
 def test_cross_validation_report_rep_ok():
     report = CrossValidationReport(
         fold_scores=(0.20, 0.25, 0.30),
@@ -287,37 +283,6 @@ def test_cross_validation_report_rep_ok():
     assert not dataclasses.replace(report, std_score=-0.01)._rep_ok()
     assert not dataclasses.replace(report, mean_score=0.99)._rep_ok()
     assert not CrossValidationReport(fold_scores=(0.25, 0.25), mean_score=0.25, std_score=0.1)._rep_ok()
-
-
-def test_lift_metrics_and_ordered_lorenz_contracts():
-    y_true = np.array([0.0, 0.0, 1.0, 0.0, 2.0, 3.0], dtype=np.float64)
-    y_pred = np.array([0.05, 0.10, 0.40, 0.20, 1.50, 2.80], dtype=np.float64)
-    weights = np.array([1.0, 0.8, 0.5, 1.0, 0.9, 0.7], dtype=np.float64)
-
-    lift = compute_lift_metrics(y_true, y_pred, weights=weights)
-    assert isinstance(lift, LiftMetricsResult)
-    assert lift._rep_ok()
-    assert 0.0 <= lift.icc <= 1.0
-    assert 0.0 <= lift.ilc <= 1.0
-    assert lift.abc >= 0.0
-    assert math.isclose(lift.abc, lift.icc - lift.ilc, rel_tol=1e-9, abs_tol=1e-9)
-    assert not lift.alpha_grid.flags.writeable
-    assert not lift.concentration_curve.flags.writeable
-    assert not lift.lorenz_curve.flags.writeable
-
-    # Vérifie aussi qu'un prédicteur sous-dispersé respecte ABC >= 0 et ABC = ICC - ILC
-    lift_under = compute_lift_metrics(y_true, np.full_like(y_pred, 0.5) + 0.01 * y_pred, weights=weights)
-    assert lift_under._rep_ok()
-    assert lift_under.abc >= 0.0
-    assert math.isclose(lift_under.abc, lift_under.icc - lift_under.ilc, rel_tol=1e-9, abs_tol=1e-9)
-
-    # Courbe de Lorenz ordonnée pour comparer deux modèles
-    pred_old = np.full_like(y_pred, float(np.mean(y_pred)))
-    ordered = compute_ordered_lorenz_curve(y_true, pred_old, y_pred, weights=weights)
-    assert isinstance(ordered, OrderedLorenzResult)
-    assert ordered._rep_ok()
-    assert 0.0 <= ordered.area_under_curve <= 1.0
-    assert -1.0 <= ordered.gini <= 1.0
 
 
 def test_validation_with_leak_free_transformers(train_ds: PolicyDataset):
@@ -337,8 +302,6 @@ def test_validation_with_leak_free_transformers(train_ds: PolicyDataset):
     )
     assert cv_strat._rep_ok()
     assert len(cv_strat.fold_scores) == 2
-    assert len(cv_strat.fold_icc) == 2
-    assert len(cv_strat.fold_abc) == 2
     assert not capper.is_fitted and not harmonizer.is_fitted and not imputer.is_fitted
 
     cv_temp = cross_validate_model(

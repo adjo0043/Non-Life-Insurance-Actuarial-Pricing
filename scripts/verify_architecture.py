@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Script de vérification rapide de bout en bout pour le package ``actuarial_pricing``.
 
 Étapes vérifiées :

@@ -17,7 +17,9 @@ from .policy import (
     Purpose,
 )
 from .primitives import (
+    DRIVER_AGE_CAPPING_BOUNDS,
     POSTCODE_2DIGITS_RANGE,
+    VEHICLE_AGE_CAP,
     ClaimOutcome,
     DriverProfile,
     VehicleSpec,
@@ -41,10 +43,12 @@ __all__ = [
     "PolicyDataset",
     # constantes et utilitaires de nettoyage
     "DEFAULT_CORRUPTED_AMOUNT_CAP",
+    "DRIVER_AGE_CAPPING_BOUNDS",
     "EXPOSURE_UPPER_BOUND",
     "POSTCODE_2DIGITS_RANGE",
     "Purpose",
     "REQUIRED_COLUMNS",
+    "VEHICLE_AGE_CAP",
     "no_dots",
     "normalize_postcode_2digits",
     "reduce_to",

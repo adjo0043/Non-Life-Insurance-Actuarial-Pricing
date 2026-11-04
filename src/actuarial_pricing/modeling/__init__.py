@@ -32,10 +32,6 @@ from .families import (
 )
 from .validation import (
     CrossValidationReport,
-    LiftMetricsResult,
-    OrderedLorenzResult,
-    compute_lift_metrics,
-    compute_ordered_lorenz_curve,
     cross_validate_model,
     evaluate_temporal_stability,
 )
@@ -73,12 +69,8 @@ __all__ = [
     "PoissonGLMFrequencyModel",
     "RandomForestFrequencyModel",
     "RandomForestSeverityModel",
-    # validation et courbes de concentration
+    # validation croisée et stabilité temporelle
     "CrossValidationReport",
-    "LiftMetricsResult",
-    "OrderedLorenzResult",
-    "compute_lift_metrics",
-    "compute_ordered_lorenz_curve",
     "cross_validate_model",
     "evaluate_temporal_stability",
 ]
