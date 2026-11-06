@@ -11,7 +11,7 @@ L'objectif du projet est de prédire la **fréquence** (nombre attendu de sinist
 Le pipeline prend déjà en charge :
 - le nettoyage automatique du fichier CSV (`to_num`, `no_dots`, `reduce_to`), la normalisation des codes postaux sur 2 chiffres (`6000 -> 60`) et la protection du jeu d'évaluation (`outcome = None` sur `game`) ;
 - le prétraitement sans fuite de données (`DriverAgeCapper`, `CategoryHarmonizer`, `MissingValueImputer`) et l'analyse exploratoire (corrélations de Pearson et Spearman, V de Cramér, ACP, audit d'âge par année, excès moyen, indice de Hill, ratio coût/valeur et seuils de grands sinistres) ;
-- les modèles de référence fonctionnels (`BaselineExposureFrequencyModel` et `BaselineMeanSeverityModel`), la validation croisée et le moteur de tarification (`TechnicalTariffEngine`).
+- les modèles de référence fonctionnels (`BaselineExposureFrequencyModel` et `BaselineMeanSeverityModel`), le modèle GLM de fréquence (`PoissonGLMFrequencyModel`), la validation croisée et le moteur de tarification (`TechnicalTariffEngine`).
 
 ---
 
@@ -26,7 +26,8 @@ Le pipeline prend déjà en charge :
 ├── outputs/
 │   └── figures_eda/                 # 7 planches d'analyse exploratoire (EDA) générées
 ├── scripts/
-│   ├── generate_eda_figures.py      # Génération des 7 figures officielles d'analyse exploratoire (EDA)
+│   ├── generate_eda_figures.py      # Génération des figures d'analyse exploratoire (EDA)
+│   ├── run_frequency_glm_diagnostics.py # Sélection séquentielle et diagnostics du GLM de fréquence
 │   └── verify_architecture.py       # Script de vérification rapide de bout en bout
 ├── src/
 │   └── actuarial_pricing/
@@ -82,7 +83,7 @@ Le dossier `src/actuarial_pricing/modeling/` est séparé en deux sous-dossiers 
 ### Étudiant 1 — Modélisation de la Fréquence (`src/actuarial_pricing/modeling/frequency/`)
 Tous les modèles héritent de `FrequencyModel` (ajustement sur toutes les polices d'entraînement avec `offset = log(exposition)`) :
 - `baseline.py` : `BaselineExposureFrequencyModel` *(déjà fonctionnel)*
-- `glm.py` : `PoissonGLMFrequencyModel` *(à compléter)*
+- `glm.py` : `PoissonGLMFrequencyModel` *(implémenté et fonctionnel)*
 - `gam.py` : `GAMFrequencyModel` *(à compléter)*
 - `random_forest.py` : `RandomForestFrequencyModel` *(à compléter)*
 - `gbm.py` : `GBMFrequencyModel` *(à compléter)*
@@ -117,9 +118,14 @@ Exécuter le script de vérification de bout en bout du pipeline :
 python scripts/verify_architecture.py
 ```
 
-Générer les 7 figures officielles d'analyse exploratoire (`outputs/figures_eda/`) et afficher les diagnostics méthodologiques :
+Générer les figures d'analyse exploratoire (`outputs/figures_eda/`) et afficher les diagnostics méthodologiques :
 ```bash
 python scripts/generate_eda_figures.py
+```
+
+Exécuter la sélection séquentielle et les diagnostics du GLM de fréquence :
+```bash
+python scripts/run_frequency_glm_diagnostics.py
 ```
 
 Pour tous les détails sur les classes du projet, le nettoyage CSV, les phases de variables (`ModelingPhase`) et le moteur de tarification (`TechnicalTariffEngine`), consultez la documentation technique dans [`docs/Architecture.md`](docs/Architecture.md).

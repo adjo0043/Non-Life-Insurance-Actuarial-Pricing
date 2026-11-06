@@ -228,6 +228,22 @@ class TechnicalTariffEngine:
         )
         return tech_premium
 
+    def predict_annual_technical_premium(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit la prime technique annuelle, c'est-à-dire pour une exposition d'un an (``e_i = 1``).
+
+        ``predict_technical_premium`` renvoie la prime de la période observée ``e_i``. Avec un
+        coefficient d'exposition estimé (``beta_e != 1``), la prime de la période n'est pas
+        proportionnelle à ``e_i`` : ``prime(e) = prime(1) * e ** beta_e``.
+
+        Args:
+            dataset: Jeu de données non vide.
+
+        Returns:
+            Tableau NumPy 1D des primes techniques annuelles (en euros).
+        """
+        self._validate_dataset(dataset)
+        return self.predict_technical_premium(dataset.with_exposure(1.0))
+
     def with_recalibrated_factor(self, new_factor: float) -> "TechnicalTariffEngine":
         """Renvoie un nouveau moteur tarifaire avec un facteur de calibration mis à jour.
 

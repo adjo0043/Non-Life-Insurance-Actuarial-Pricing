@@ -217,6 +217,15 @@ def test_missing_value_imputer_rep_ok_and_stubs(ds: PolicyDataset):
     assert all(not arr.flags.writeable for arr in ind_map.values())
     assert list(extract_flg_driv_m_age(ds)) == [0.0, 0.0, 1.0, 0.0, 0.0]
 
+    # Propagation des indicateurs mis en cache lors de subset_by_indices et filter_positive_claims
+    capped_imputed = DriverAgeCapper(18, 80).fit(ds).transform_dataset(imputed_ds)
+    sub_ci = capped_imputed.subset_by_indices([2, 3])
+    assert list(extract_flg_missing_ycf(sub_ci)) == [1.0, 0.0]
+    assert list(extract_flg_driv_m_age(sub_ci)) == [1.0, 0.0]
+    pos_ci = capped_imputed.filter_positive_claims()
+    assert list(extract_flg_missing_ycf(pos_ci)) == [0.0]
+    assert list(extract_flg_driv_m_age(pos_ci)) == [0.0]
+
 
 def test_feature_transformer_is_abstract():
     """Vérifie que FeatureTransformer ne peut pas être instanciée directement."""
@@ -266,7 +275,7 @@ def test_pearson_spearman_cramers_and_pca_diagnostics(ds: PolicyDataset):
     assert "veh_years_claim_free" not in auto_pear.feature_names
     assert "driv_y_age" not in auto_pear.feature_names
 
-    # Le V de Cramér corrigé est borné dans [0, 1] avec variables numériques discrétisées
+    # Le V de Cramér est borné dans [0, 1] avec variables numériques discrétisées
     cramers = compute_cramers_v_matrix(ds, ["veh_make", "veh_fuel", "veh_age"], n_bins=3)
     assert cramers._rep_ok()
     assert cramers.matrix.shape == (3, 3)
@@ -320,7 +329,7 @@ def test_extreme_threshold_diagnostics_rep_ok():
 
 def test_select_extreme_claim_threshold_and_tail_diagnostics(ds: PolicyDataset):
     """Vérifie Mean Excess (k >= 30), Hill, la sélection de seuil et le ratio Coût/Valeur > 1."""
-    evt = select_extreme_claim_threshold(ds, [50.0, 80.0, 100.0])
+    evt = select_extreme_claim_threshold(ds, [50.0, 80.0, 100.0], min_exceedances=1)
     assert evt._rep_ok()
     assert evt.recommended_threshold in evt.candidate_thresholds
 

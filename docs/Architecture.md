@@ -41,6 +41,7 @@ src/actuarial_pricing/
 │   └── transformers.py      # DriverAgeCapper, CategoryHarmonizer, MissingValueImputer
 ├── analytics/               # Analyse exploratoire et valeurs extrêmes
 │   ├── __init__.py
+│   ├── exposure.py          # Proportionnalité à l'exposition, analyses univariées et croisements annuels
 │   ├── correlation.py       # Pearson, Spearman, V de Cramér, ACP et audit d'âge annuel
 │   └── extremes.py          # Excès moyen, indice de Hill, ratio coût/valeur et seuil u*
 ├── modeling/                # Modélisation de la fréquence et de la sévérité
@@ -50,7 +51,7 @@ src/actuarial_pricing/
 │   ├── frequency/           # Dossier Étudiant 1 : Modèles de fréquence
 │   │   ├── __init__.py
 │   │   ├── baseline.py      # BaselineExposureFrequencyModel (fonctionnel)
-│   │   ├── glm.py           # PoissonGLMFrequencyModel (squelette à compléter)
+│   │   ├── glm.py           # PoissonGLMFrequencyModel (implémenté et fonctionnel)
 │   │   ├── gam.py           # GAMFrequencyModel (squelette à compléter)
 │   │   ├── random_forest.py # RandomForestFrequencyModel (squelette à compléter)
 │   │   ├── gbm.py           # GBMFrequencyModel (squelette à compléter)
@@ -126,11 +127,11 @@ Les transformateurs héritent de `FeatureTransformer`. Ils s'ajustent uniquement
 
 - **Corrélations, colinéarité et audit démographique (`analytics/correlation.py`)** :
   - `compute_correlation_matrix`, `compute_pearson_matrix` et `compute_spearman_matrix` calculent les matrices de corrélation linéaire (Pearson) et des rangs (Spearman) entre variables numériques dans `CorrelationMatrixResult`.
-  - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér corrigé du biais dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées.
+  - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées.
   - `compute_pca_diagnostics(dataset, numerical_cols, n_components)` effectue une Analyse en Composantes Principales normée et renvoie les valeurs propres, parts de variance expliquée, coordonnées du cercle des corrélations (`loadings`), qualités de représentation (`cos2`) et indices de conditionnement.
   - `audit_driver_age_by_year(dataset, min_age=18, max_age=80)` détaille par année d'exercice (`admi_risk_year`) la distribution de `driv_m_age` et `driv_y_age`, les trois états de `driv_y_add_flg` et les taux d'écrêtement.
 - **Queues de sévérité, surdispersion et seuil d'écrêtement (`analytics/extremes.py`)** :
-  - `cameron_trivedi_test(dataset, mu_hat, form="linear")` exécute le test de surdispersion par régression auxiliaire de Cameron et Trivedi (1990) sous forme linéaire (NB1) ou quadratique (NB2) et renvoie un `CameronTrivediTestResult` (`alpha_hat`, `std_error`, `t_statistic`, `p_value_one_sided`, `p_value_two_sided`, `pearson_phi`, `var_mean_ratio`, `is_overdispersed`).
+  - `cameron_trivedi_test(dataset, mu_hat, form="linear")` exécute le test de surdispersion par régression auxiliaire de Cameron et Trivedi sous forme linéaire (NB1) ou quadratique (NB2) et renvoie un `CameronTrivediTestResult` (`alpha_hat`, `std_error`, `t_statistic`, `p_value_one_sided`, `p_value_two_sided`, `pearson_phi`, `var_mean_ratio`, `is_overdispersed`).
   - `compute_mean_excess(dataset, thresholds, min_exceedances=30)` et `compute_hill_estimator(dataset, min_k=30, max_k=400)` calculent l'excès moyen empirique (avec IC à 95 %) et l'indice de queue de Hill sur les sinistres positifs.
   - `audit_claim_to_value_ratio(dataset, ratio_threshold=1.0)` audite le ratio `average_severity / veh_value` et identifie les sinistrés dépassant la valeur assurée du véhicule.
   - `select_extreme_claim_threshold(dataset, candidate_thresholds, min_exceedances=30)` renvoie dans `ExtremeThresholdDiagnostics` le seuil d'écrêtement recommandé `u*` présentant la meilleure stabilité de queue.
@@ -163,18 +164,36 @@ Les modèles peuvent également recevoir un `base_model` entraîné lors d'une p
 
 ### 4.3 Répartition des Fichiers entre les Deux Étudiants
 
-Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement indépendants pour éviter tout conflit Git. Les deux modèles de référence (`baseline.py`) sont déjà implémentés et fonctionnels ; les 10 autres fichiers sont des squelettes propres (`< 120` lignes) où il suffit de compléter `_fit_impl` et `_predict_impl` :
+Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement indépendants pour éviter tout conflit Git. Les deux modèles de référence (`baseline.py`) ainsi que le GLM de fréquence (`frequency/glm.py`) sont déjà implémentés et fonctionnels ; les 9 autres fichiers sont des squelettes propres (`< 120` lignes) où il suffit de compléter `_fit_impl` et `_predict_impl` :
 
 | Famille de modèle | Étudiant 1 : `modeling/frequency/` | Étudiant 2 : `modeling/severity/` | État actuel |
 | :--- | :--- | :--- | :--- |
-| **Modèle de référence** | `baseline.py` (`BaselineExposureFrequencyModel`) | `baseline.py` (`BaselineMeanSeverityModel`) | Fonctionnel |
-| **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Squelette à compléter |
+| **Modèle de référence** | `baseline.py` (`BaselineExposureFrequencyModel`) | `baseline.py` (`BaselineMeanSeverityModel`) | Fonctionnel (Fréquence & Sévérité) |
+| **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (`frequency/glm.py`) / Squelette (`severity/glm.py`) |
 | **GAM** | `gam.py` (`GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Squelette à compléter |
 | **Forêt aléatoire** | `random_forest.py` (`RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Squelette à compléter |
 | **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Squelette à compléter |
 | **Réseau de neurones** | `neural_net.py` (`NeuralNetFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Squelette à compléter |
 
 Le fichier `modeling/families.py` est une simple façade de ré-export regroupant ces 12 classes.
+
+### 4.4 Modèle GLM de Fréquence (`PoissonGLMFrequencyModel`)
+
+La classe `PoissonGLMFrequencyModel` (`src/actuarial_pricing/modeling/frequency/glm.py`) implémente un modèle linéaire généralisé de Poisson / Quasi-Poisson à lien logarithmique et offset d'exposition `offset = log(exposition)` :
+
+- **Modélisation progressive par phases (Phases 1 à 3)** : sélection automatique ou explicite des variables explicatives de `ModelingPhase`, avec prise en charge optionnelle de l'année de risque `admi_risk_year` (dont l'année prospective la plus récente, 2024, sert de référence).
+- **Modalité de référence à exposition maximale** : pour chaque facteur catégoriel, la modalité cumulant la plus forte exposition `admi_risk_exposure` sur l'échantillon d'entraînement est choisie comme niveau de base (`relativity = 1.0`).
+- **Effets de structure et non-linéarités** :
+  - ajout automatique de l'indicateur `flg_missing_ycf` lorsque `veh_years_claim_free` fait partie des variables explicatives ;
+  - centrage de `driv_y_age` sur sa valeur d'imputation chez les polices sans second conducteur (`driv_y_add_flg == 0`) afin d'isoler l'effet propre de l'âge du second conducteur ;
+  - terme quadratique d'âge centré `((driv_m_age - mean_age) / 10)^2` (`include_quadratic_age=True`) ;
+  - termes d'interaction prédéfinis (`include_interactions=True`) ou personnalisés (`interaction_terms`).
+- **Regroupement de modalités (`kept_category_levels`)** : permet de ne conserver comme indicatrices distinctes que les modalités explicitement listées pour une variable catégorielle et de fusionner toutes les autres modalités non significatives dans la modalité de référence.
+- **Inférence, tests et diagnostics** :
+  - estimation par IRLS (ou L-BFGS-B en cas de pénalisation L2) avec erreurs-types de Poisson et de Quasi-Poisson pondérées par `phi_pearson` ;
+  - `relativity_table(use_quasipoisson=True)` : exporte un `DataFrame` complet des coefficients, erreurs-types, statistiques z/t, p-valeurs et relativités multiplicatives `exp(beta)` avec leurs intervalles de confiance à 95 % ;
+  - `compare_nested(larger_model)` : réalise les tests de déviance emboîtés du rapport de vraisemblance (Chi2 de Poisson) et de Fisher (Quasi-Poisson) ainsi que les écarts d'AIC et de BIC ;
+  - `diagnostics_summary()` : fournit la déviance, l'AIC/BIC, le pseudo-R2 de McFadden, le facteur d'équilibre global, la dispersion de Pearson et les tests de surdispersion de Cameron-Trivedi (formes linéaire NB1 et quadratique NB2).
 
 ---
 
@@ -214,13 +233,14 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
 ## 7. Scripts et Couverture des Tests (`scripts/` et `tests/`)
 
 - **Scripts opérationnels** :
-  - `scripts/generate_eda_figures.py` : charge la base complète `Data/Database.csv` et génère les 7 planches officielles d'analyse exploratoire sous `outputs/figures_eda/`.
-  - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
+  - `python scripts/generate_eda_figures.py` : charge la base complète `Data/Database.csv` et génère les planches d'analyse exploratoire et les tableaux CSV sous `outputs/figures_eda/`.
+  - `python scripts/run_frequency_glm_diagnostics.py` : exécute la sélection séquentielle des modèles GLM de fréquence (M0 à M3_inter et M_final), la validation croisée à 5 plis, les tests de déviance emboîtés, les diagnostics de Cameron-Trivedi, l'analyse des résidus et la table des relativités.
+  - `python scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
 - **Suite de tests automatisés (`tests/`)** :
-  - **71 tests automatisés** exécutés via `pytest`, tous passants.
+  - **75 tests automatisés** exécutés via `pytest`, tous passants.
   - `test_domain.py` (32 tests) : parsing, nettoyage `reduce_to`, normalisation géographique `geo_postcode_2digits`, objets métier et chargement complet des 170 318 lignes.
-  - `test_preprocessing_analytics.py` (11 tests) : transformateurs anti-fuite, imputation conditionnelle, matrices de corrélation, ACP et seuil d'écrêtement.
-  - `test_modeling.py` (20 tests) : baselines de fréquence et de sévérité, conservation de la charge `sum(prime_pure) == sum(claim_amount)`, validation croisée sans fuite, et vérification que les 10 squelettes de modèles lèvent `NotImplementedError` sur `fit()` et `_predict_impl()`.
+  - `test_preprocessing_analytics.py` (12 tests) : transformateurs anti-fuite, imputation conditionnelle, matrices de corrélation, ACP, proportionnalité à l'exposition et seuil d'écrêtement.
+  - `test_modeling.py` (23 tests) : baselines de fréquence et de sévérité, GLM de fréquence (`PoissonGLMFrequencyModel`, relativités, tests emboîtés, regroupement de modalités), conservation de la charge `sum(prime_pure) == sum(claim_amount)`, validation croisée sans fuite, et vérification que les 9 squelettes de modèles restants lèvent `NotImplementedError` sur `fit()` et `_predict_impl()`.
   - `test_pricing.py` (4 tests) : assemblage dans `TechnicalTariffEngine`, validation des invariants, couche d'excès et recalibration.
-  - `test_architecture_contracts.py` (4 tests) : immuabilité des objets, protection en lecture seule de `column_array`, intégration tarifaire avec modalité inconnue (`"byd"`), et validation globale des 10 squelettes.
+  - `test_architecture_contracts.py` (4 tests) : immuabilité des objets, protection en lecture seule de `column_array`, intégration tarifaire avec modalité inconnue (`"byd"`), et validation globale des 9 squelettes restants.
 

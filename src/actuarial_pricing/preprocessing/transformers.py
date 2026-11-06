@@ -117,11 +117,14 @@ class FeatureTransformer(ABC):
         pre_missing_ycf = np.array(dataset.column_array("flg_missing_ycf"), dtype=np.float64, copy=True)
         pre_missing_ycf.flags.writeable = False
         pre_flg_driv_age = dataset._col_cache.get("flg_driv_m_age")
+        pre_flg_veh_age = dataset._col_cache.get("flg_veh_age")
         transformed_records = [self.transform_record(record) for record in dataset]
-        result = PolicyDataset(transformed_records)
+        result = PolicyDataset._from_trusted(transformed_records)
         result._col_cache["flg_missing_ycf"] = pre_missing_ycf
         if pre_flg_driv_age is not None:
             result._col_cache["flg_driv_m_age"] = pre_flg_driv_age
+        if pre_flg_veh_age is not None:
+            result._col_cache["flg_veh_age"] = pre_flg_veh_age
         assert self._rep_ok(), f"{type(self).__name__} rep invariant violated after transform_dataset()."
         return result
 
@@ -182,8 +185,12 @@ class DriverAgeCapper(FeatureTransformer):
         pre_flg = dataset._col_cache.get("flg_driv_m_age")
         if pre_flg is None:
             pre_flg = extract_flg_driv_m_age(dataset, min_age=self.min_age, max_age=self.max_age)
+        pre_flg_veh = dataset._col_cache.get("flg_veh_age")
+        if pre_flg_veh is None:
+            pre_flg_veh = extract_flg_veh_age(dataset)
         result = super().transform_dataset(dataset)
         result._col_cache["flg_driv_m_age"] = pre_flg
+        result._col_cache["flg_veh_age"] = pre_flg_veh
         assert result._rep_ok()
         return result
 
@@ -580,6 +587,8 @@ def extract_flg_veh_age(
     _validate_nonempty_dataset(dataset)
     if not _is_int(max_veh_age) or max_veh_age < 0:
         raise ValueError(f"max_veh_age must be an int >= 0, got {max_veh_age!r}")
+    if max_veh_age == VEHICLE_AGE_CAP and "flg_veh_age" in dataset._col_cache:
+        return dataset.column_array("flg_veh_age")
     veh_ages = dataset.column_array("veh_age")
     flg = np.where(veh_ages > max_veh_age, 1.0, 0.0).astype(np.float64)
     flg.flags.writeable = False

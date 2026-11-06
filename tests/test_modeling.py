@@ -192,11 +192,10 @@ def test_pure_premium_conservation_on_baselines(train_ds: PolicyDataset):
     assert math.isclose(float(pure_premium.sum()), float(observed_loss.sum()), rel_tol=1e-12)
 
 
-# ------------------------------------ Squelettes des 10 modèles des 5 familles --
+# ------------------------------------- Squelettes des 9 modèles non implémentés --
 @pytest.mark.parametrize(
     "cls",
     [
-        PoissonGLMFrequencyModel,
         GammaGLMSeverityModel,
         GAMFrequencyModel,
         GAMSeverityModel,
@@ -209,7 +208,7 @@ def test_pure_premium_conservation_on_baselines(train_ds: PolicyDataset):
     ],
 )
 def test_skeleton_families_validation_and_not_implemented(cls, train_ds: PolicyDataset):
-    """Vérifie que les 10 squelettes de modèles valident leurs hyperparamètres,
+    """Vérifie que les 9 squelettes restants valident leurs hyperparamètres,
     protègent ``predict()`` et ``fit()``, et lèvent ``NotImplementedError`` dans
     ``_fit_impl`` et ``_predict_impl``.
     """
@@ -229,6 +228,163 @@ def test_skeleton_families_validation_and_not_implemented(cls, train_ds: PolicyD
 
     with pytest.raises(NotImplementedError, match="À implémenter dans la phase de modélisation"):
         model._predict_impl(train_ds)
+
+
+# ------------------------------------ Modèle GLM de fréquence Poisson / Quasi-Poisson --
+@pytest.mark.parametrize(
+    "phase",
+    [
+        ModelingPhase.PHASE_1_DRIVER_VEHICLE,
+        ModelingPhase.PHASE_2_CONTRACT_HISTORY,
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+    ],
+)
+def test_poisson_glm_frequency_model_phases_and_balance(
+    phase: ModelingPhase,
+    ds: PolicyDataset,
+    train_ds: PolicyDataset,
+):
+    """Vérifie l'ajustement et la prédiction de PoissonGLMFrequencyModel sur les 3 phases,
+    avec terme quadratique d'âge et interactions, ainsi que la propriété d'équilibre global.
+    """
+    model = PoissonGLMFrequencyModel(
+        phase=phase,
+        include_quadratic_age=True,
+        include_interactions=True,
+        include_risk_year=(phase != ModelingPhase.PHASE_1_DRIVER_VEHICLE),
+    )
+    assert not model.is_fitted
+    assert model._rep_ok()
+
+    with pytest.raises(UnfittedModelError):
+        model.predict(train_ds)
+    with pytest.raises(UnfittedModelError):
+        model.relativity_table()
+    with pytest.raises(UnfittedModelError):
+        model.diagnostics_summary()
+
+    fitted = model.fit(train_ds)
+    assert fitted.is_fitted and not model.is_fitted
+    assert fitted._rep_ok()
+    assert fitted.dispersion is not None and fitted.dispersion > 0.0
+
+    y = train_ds.column_array("claim_number")
+    preds_train = fitted.predict(train_ds)
+    assert preds_train.shape == (train_ds.size(),)
+    assert np.all(np.isfinite(preds_train)) and np.all(preds_train > 0.0)
+    assert np.isclose(np.sum(preds_train), np.sum(y), rtol=1e-6)
+
+    preds_all = fitted.predict(ds)
+    assert preds_all.shape == (ds.size(),)
+    assert np.all(np.isfinite(preds_all)) and np.all(preds_all > 0.0)
+
+
+def test_poisson_glm_diagnostics_relativities_and_nested_comparison(
+    ds: PolicyDataset,
+    train_ds: PolicyDataset,
+):
+    """Vérifie relativity_table(), diagnostics_summary(), compare_nested() et la
+    résistance aux modalités jamais vues ('byd', '_OTHER_OR_UNSEEN_').
+    """
+    m1 = PoissonGLMFrequencyModel(
+        phase=ModelingPhase.PHASE_1_DRIVER_VEHICLE,
+        include_quadratic_age=False,
+    ).fit(train_ds)
+    m3_inter = PoissonGLMFrequencyModel(
+        phase=ModelingPhase.PHASE_3_GEOGRAPHIC,
+        include_quadratic_age=True,
+        include_risk_year=True,
+        include_interactions=True,
+    ).fit(train_ds)
+
+    rel_df = m3_inter.relativity_table(use_quasipoisson=True)
+    expected_cols = [
+        "term",
+        "coef",
+        "relativity",
+        "ci_95_low",
+        "ci_95_high",
+        "std_err_poisson",
+        "p_value_poisson",
+        "std_err_qp",
+        "p_value_qp",
+    ]
+    assert list(rel_df.columns) == expected_cols
+    assert "Intercept" in rel_df["term"].values
+    assert "driv_m_age_sq_centered" in rel_df["term"].values
+    assert any(t.startswith("inter[") for t in rel_df["term"].values)
+    assert np.all(np.isfinite(rel_df["relativity"].to_numpy()))
+    assert np.all(rel_df["relativity"].to_numpy() > 0.0)
+
+    diag = m3_inter.diagnostics_summary()
+    for key in (
+        "n_obs",
+        "df_model",
+        "df_resid",
+        "null_deviance",
+        "deviance",
+        "mean_deviance",
+        "pseudo_r2_mcfadden",
+        "phi_pearson",
+        "aic",
+        "bic",
+        "balance_factor",
+        "cameron_trivedi_nb1",
+        "cameron_trivedi_nb2",
+        "base_levels",
+    ):
+        assert key in diag
+    assert len(diag["cameron_trivedi_nb1"]) == 4
+    assert len(diag["cameron_trivedi_nb2"]) == 4
+
+    nested = m1.compare_nested(m3_inter)
+    for k in (
+        "delta_df",
+        "delta_deviance",
+        "chi2_p_value",
+        "f_stat_qp",
+        "f_p_value_qp",
+        "delta_aic",
+        "delta_bic",
+    ):
+        assert k in nested and math.isfinite(nested[k])
+    assert nested["delta_df"] >= 1.0
+    assert 0.0 <= nested["chi2_p_value"] <= 1.0
+    assert 0.0 <= nested["f_p_value_qp"] <= 1.0
+
+    # Résistance aux modalités inconnues ("byd", "_OTHER_OR_UNSEEN_")
+    rec_byd = dataclasses.replace(
+        train_ds[0],
+        policy_id=999901,
+        purpose="game",
+        outcome=None,
+        vehicle=dataclasses.replace(train_ds[0].vehicle, veh_make="byd"),
+    )
+    rec_unseen = dataclasses.replace(
+        train_ds[1],
+        policy_id=999902,
+        purpose="game",
+        outcome=None,
+        vehicle=dataclasses.replace(train_ds[1].vehicle, veh_make="_OTHER_OR_UNSEEN_"),
+    )
+    unseen_ds = PolicyDataset([rec_byd, rec_unseen])
+    unseen_preds = m3_inter.predict(unseen_ds)
+    assert unseen_preds.shape == (2,)
+    assert np.all(np.isfinite(unseen_preds)) and np.all(unseen_preds > 0.0)
+
+    # Regroupement des modalités catégorielles (kept_category_levels)
+    m_grouped = PoissonGLMFrequencyModel(
+        phase=ModelingPhase.PHASE_3_GEOGRAPHIC,
+        include_quadratic_age=True,
+        include_risk_year=True,
+        interaction_terms=(("driv_m_age", "veh_age"),),
+        kept_category_levels={"veh_fuel": ("petrol",), "veh_use": ("professional",)},
+    ).fit(train_ds)
+    assert m_grouped.is_fitted and m_grouped._rep_ok()
+    assert m_grouped.kept_category_levels == {"veh_fuel": ("petrol",), "veh_use": ("professional",)}
+    grouped_preds = m_grouped.predict(unseen_ds)
+    assert grouped_preds.shape == (2,)
+    assert np.all(np.isfinite(grouped_preds)) and np.all(grouped_preds > 0.0)
 
 
 def test_skeleton_hyperparameter_validation():

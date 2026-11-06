@@ -1,7 +1,7 @@
 """Analyses de dépendance et de colinéarité entre variables explicatives.
 
 Ce module fournit le calcul des matrices de corrélation de Pearson et de Spearman,
-du V de Cramér corrigé du biais pour les variables catégorielles ou discrétisées,
+du V de Cramér pour les variables catégorielles ou discrétisées,
 ainsi qu'une analyse en composantes principales (ACP) normée pour diagnostiquer
 la colinéarité.
 """
@@ -53,6 +53,7 @@ DEFAULT_CRAMERS_CATEGORICAL_FEATURES: Final[tuple[str, ...]] = (
     "veh_use",
     "geo_postcode_2digits",
     "driv_y_add_flg",
+    "admi_risk_year",
 )
 
 DEFAULT_CRAMERS_NUMERIC_FEATURES: Final[tuple[str, ...]] = (
@@ -121,6 +122,7 @@ class CorrelationMatrixResult:
 
 
 def _validate_col_names(cols: Sequence[str], param_name: str) -> tuple[str, ...]:
+    """Vérifie qu'une séquence de noms de colonnes est non vide et sans doublons."""
     if isinstance(cols, (str, bytes)) or not isinstance(cols, Sequence):
         raise TypeError(f"{param_name} must be a sequence of column names, not {type(cols).__name__}")
     resolved = tuple(cols)
@@ -134,13 +136,45 @@ def _validate_col_names(cols: Sequence[str], param_name: str) -> tuple[str, ...]
 
 
 def _filter_non_degenerate(dataset: PolicyDataset, col_names: tuple[str, ...]) -> tuple[str, ...]:
-    """Ignore automatiquement les colonnes dégénérées tout en gardant un repli sûr."""
+    """Ignore les colonnes dégénérées ; lève une erreur si aucune colonne ne subsiste."""
     deg = dataset.degenerate_columns()
     filtered = tuple(c for c in col_names if c not in deg)
-    return filtered if filtered else col_names
+    if not filtered:
+        raise ValueError(f"All requested columns are degenerate on this dataset: {col_names}")
+    return filtered
+
+
+def _resolve_weights(dataset: PolicyDataset, weights: str | np.ndarray | None) -> np.ndarray | None:
+    """Renvoie le vecteur de poids (None = poids égaux ; ``"exposure"`` = ``admi_risk_exposure``)."""
+    if weights is None:
+        return None
+    if isinstance(weights, str):
+        if weights.strip().lower() != "exposure":
+            raise ValueError(f"weights must be None, 'exposure' or an array, got {weights!r}.")
+        w = np.asarray(dataset.column_array("admi_risk_exposure"), dtype=np.float64)
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+    if w.shape != (dataset.size(),) or not np.all(np.isfinite(w) & (w >= 0.0)) or w.sum() <= 0.0:
+        raise ValueError("weights must be a finite, non-negative vector of length dataset.size().")
+    return w
+
+
+def _weighted_ranks(x: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Rangs pondérés moyens : poids cumulé avant le groupe d'ex aequo + moitié du groupe."""
+    order = np.argsort(x, kind="mergesort")
+    xs, ws = x[order], w[order]
+    _, start = np.unique(xs, return_index=True)
+    group_w = np.add.reduceat(ws, start)
+    before = np.concatenate([[0.0], np.cumsum(group_w)[:-1]])
+    mid = before + group_w / 2.0
+    ranks_sorted = np.repeat(mid, np.diff(np.append(start, xs.size)))
+    out = np.empty_like(ranks_sorted)
+    out[order] = ranks_sorted
+    return out
 
 
 def _freeze_array(arr: np.ndarray) -> np.ndarray:
+    """Renvoie une copie en lecture seule du tableau flottant."""
     out = np.array(arr, dtype=np.float64, copy=True)
     out.flags.writeable = False
     return out
@@ -150,17 +184,16 @@ def compute_correlation_matrix(
     dataset: PolicyDataset,
     columns: Sequence[str] | None = None,
     method: str = "spearman",
+    *,
+    weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
     """Calcule la matrice de corrélation (Pearson ou Spearman) sur les variables numériques.
 
-    Les valeurs manquantes sont gérées par paires complètes (pairwise complete) et les
-    colonnes dégénérées identifiées par ``dataset.degenerate_columns()`` sont ignorées.
-
     Args:
         dataset: Jeu de données non vide.
-        columns: Noms des colonnes numériques à analyser (par défaut toutes les variables
-            numériques explicatives non dégénérées).
+        columns: Noms des colonnes numériques à analyser (par défaut toutes les variables numériques).
         method: Méthode de corrélation, ``"pearson"`` ou ``"spearman"``.
+        weights: Pondération (None, ``"exposure"`` ou tableau de poids explicite).
 
     Returns:
         Objet CorrelationMatrixResult contenant la matrice symétrique de corrélation.
@@ -168,8 +201,7 @@ def compute_correlation_matrix(
     Raises:
         TypeError: Si ``dataset``, ``columns`` ou ``method`` n'a pas le type attendu.
         EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si la méthode est inconnue, la liste de colonnes est vide, contient des
-            doublons ou cible une colonne texte.
+        ValueError: Si la méthode ou la liste de colonnes est invalide.
         KeyError: Si une colonne demandée n'existe pas dans le jeu de données.
     """
     if not isinstance(dataset, PolicyDataset):
@@ -192,6 +224,7 @@ def compute_correlation_matrix(
 
     col_names = _filter_non_degenerate(dataset, col_names)
     raw_arrays = [dataset.column_array(name).astype(np.float64) for name in col_names]
+    w_all = _resolve_weights(dataset, weights)
 
     k = len(col_names)
     mat = np.eye(k, dtype=np.float64)
@@ -203,19 +236,24 @@ def compute_correlation_matrix(
             if int(valid.sum()) < 2:
                 corr_val = 0.0
             else:
+                wv = np.ones(int(valid.sum())) if w_all is None else w_all[valid]
                 if method_norm == "spearman":
-                    ui = rankdata(xi[valid], method="average")
-                    uj = rankdata(xj[valid], method="average")
+                    if w_all is None:
+                        ui = rankdata(xi[valid], method="average")
+                        uj = rankdata(xj[valid], method="average")
+                    else:
+                        ui = _weighted_ranks(xi[valid], wv)
+                        uj = _weighted_ranks(xj[valid], wv)
                 else:
                     ui = xi[valid]
                     uj = xj[valid]
-                ui_c = ui - ui.mean()
-                uj_c = uj - uj.mean()
-                denom = float(np.sqrt(np.dot(ui_c, ui_c) * np.dot(uj_c, uj_c)))
+                ui_c = ui - np.average(ui, weights=wv)
+                uj_c = uj - np.average(uj, weights=wv)
+                denom = float(np.sqrt(np.dot(wv * ui_c, ui_c) * np.dot(wv * uj_c, uj_c)))
                 if denom <= 1e-15:
                     corr_val = 0.0
                 else:
-                    corr_val = float(np.clip(np.dot(ui_c, uj_c) / denom, -1.0, 1.0))
+                    corr_val = float(np.clip(np.dot(wv * ui_c, uj_c) / denom, -1.0, 1.0))
             mat[i, j] = corr_val
             mat[j, i] = corr_val
 
@@ -229,6 +267,7 @@ def compute_pearson_matrix(
     numerical_cols: Sequence[str] | None = None,
     *,
     columns: Sequence[str] | None = None,
+    weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
     """Calcule la matrice de corrélation linéaire de Pearson sur les colonnes numériques.
 
@@ -241,7 +280,7 @@ def compute_pearson_matrix(
         Objet CorrelationMatrixResult contenant la matrice symétrique de Pearson.
     """
     target_cols = columns if columns is not None else numerical_cols
-    return compute_correlation_matrix(dataset, columns=target_cols, method="pearson")
+    return compute_correlation_matrix(dataset, columns=target_cols, method="pearson", weights=weights)
 
 
 def compute_spearman_matrix(
@@ -249,6 +288,7 @@ def compute_spearman_matrix(
     numerical_cols: Sequence[str] | None = None,
     *,
     columns: Sequence[str] | None = None,
+    weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
     """Calcule la matrice de corrélation des rangs de Spearman sur les colonnes numériques.
 
@@ -261,7 +301,7 @@ def compute_spearman_matrix(
         Objet CorrelationMatrixResult contenant la matrice symétrique de Spearman.
     """
     target_cols = columns if columns is not None else numerical_cols
-    return compute_correlation_matrix(dataset, columns=target_cols, method="spearman")
+    return compute_correlation_matrix(dataset, columns=target_cols, method="spearman", weights=weights)
 
 
 def _discretize_column_for_cramers_v(
@@ -319,7 +359,7 @@ def _discretize_column_for_cramers_v(
 
 
 def _pairwise_cramers_v(codes_a: np.ndarray, codes_b: np.ndarray) -> float:
-    """Calcule le V de Cramér corrigé du biais dans [0, 1]."""
+    """Calcule le V de Cramér dans [0, 1]."""
     n = len(codes_a)
     if n <= 1:
         return 0.0
@@ -355,22 +395,18 @@ def compute_cramers_v_matrix(
     include_discretized_numeric: bool = True,
     n_bins: int = 5,
     columns: Sequence[str] | None = None,
+    extra_arrays: Mapping[str, np.ndarray] | None = None,
 ) -> CorrelationMatrixResult:
-    """Calcule la matrice d'association du V de Cramér corrigé du biais (dans [0, 1]).
-
-    Par défaut, inclut les variables catégorielles (``veh_fuel``, ``veh_make``, ``veh_type``,
-    ``veh_use``, ``geo_postcode_2digits``, ``driv_y_add_flg``) et, si
-    ``include_discretized_numeric=True``, discrétise en ``n_bins`` quantiles les variables
-    continues (``driv_m_age``, ``veh_age``, ``veh_power``, ``veh_value``).
+    """Calcule la matrice d'association du V de Cramér (dans [0, 1]).
 
     Args:
         dataset: Jeu de données non vide.
         categorical_cols: Noms des colonnes catégorielles ou numériques à inclure (optionnel).
         discretized_num_cols: Bornes de discrétisation explicites par colonne, ou nombre de classes.
-        include_discretized_numeric: Si True et qu'aucune liste explicite n'est fournie,
-            ajoute les variables continues discrétisées en quantiles.
+        include_discretized_numeric: Si True, ajoute les variables continues discrétisées en quantiles.
         n_bins: Nombre de classes quantiles pour les variables numériques (>= 2).
         columns: Alias optionnel pour ``categorical_cols``.
+        extra_arrays: Colonnes calculées hors du jeu de données (ex. indicatrices ``flg_*``).
 
     Returns:
         Objet CorrelationMatrixResult contenant les coefficients V de Cramér dans [0.0, 1.0].
@@ -428,6 +464,19 @@ def compute_cramers_v_matrix(
         edges = explicit_bins_map.get(name) if explicit_bins_map is not None else None
         coded_cols.append(_discretize_column_for_cramers_v(arr, name, n_bins=n_bins, explicit_edges=edges))
 
+    names_all = list(col_names)
+    for extra_name, extra_arr in (extra_arrays or {}).items():
+        arr_x = np.asarray(extra_arr)
+        if not _is_clean_str(extra_name) or extra_name in names_all:
+            raise ValueError(f"Invalid or duplicate extra column name {extra_name!r}.")
+        if arr_x.shape != (dataset.size(),):
+            raise ValueError(f"extra_arrays[{extra_name!r}] must have length {dataset.size()}.")
+        tokens = arr_x.astype(str)
+        if np.unique(tokens).size <= 1:
+            continue  # colonne constante : aucune association mesurable
+        names_all.append(extra_name)
+        coded_cols.append(np.unique(tokens, return_inverse=True)[1].astype(np.int64))
+    col_names = tuple(names_all)
     k = len(col_names)
     mat = np.eye(k, dtype=np.float64)
     for i in range(k):
@@ -556,21 +605,13 @@ def audit_driver_age_by_year(
 ) -> Mapping[int, Mapping[str, float | int]]:
     """Réalise un audit de l'âge des conducteurs (principal et additionnel) par année d'exercice.
 
-    Pour chaque année ``admi_risk_year`` présente dans ``dataset``, calcule :
-    - les statistiques du conducteur principal ``driv_m_age`` (effectif, moyenne brute et
-      pondérée par l'exposition, écart-type, médiane, Q25, Q75, min, max, nombre et part
-      de contrats hors bornes ``[min_age, max_age]``) ;
-    - les statistiques du second conducteur ``driv_y_add_flg`` (parts ``1``, ``0`` et ``NA``)
-      et de ``driv_y_age`` (effectif observé, moyenne, médiane, min, max et hors bornes).
-
     Args:
         dataset: Jeu de données non vide.
         min_age: Borne d'âge inférieure pour l'audit d'écrêtement (par défaut 18 ans).
         max_age: Borne d'âge supérieure pour l'audit d'écrêtement (par défaut 80 ans).
 
     Returns:
-        Dictionnaire en lecture seule indexé par année ``admi_risk_year`` (int), associant à
-        chaque année un dictionnaire immuable d'indicateurs statistiques.
+        Dictionnaire en lecture seule indexé par année ``admi_risk_year`` (int).
 
     Raises:
         TypeError: Si ``dataset``, ``min_age`` ou ``max_age`` n'a pas le type attendu.

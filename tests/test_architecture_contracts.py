@@ -245,9 +245,8 @@ def test_modeling_fit_predict_and_skeletons() -> None:
     assert [r.policy_id for r in subset_pos] == [records[0].policy_id, records[1].policy_id]
     assert all(r.outcome is not None and r.outcome.claim_number >= 1 for r in subset_pos)
 
-    # 3c. Les 10 squelettes des 5 familles rejettent un jeu vide et lèvent NotImplementedError sur fit()
+    # 3c. Les 9 squelettes restants rejettent un jeu vide et lèvent NotImplementedError sur fit()
     for family_cls in (
-        PoissonGLMFrequencyModel,
         GAMFrequencyModel,
         GBMFrequencyModel,
         GammaGLMSeverityModel,
@@ -264,6 +263,23 @@ def test_modeling_fit_predict_and_skeletons() -> None:
             model.fit(PolicyDataset())
         with pytest.raises(NotImplementedError, match="À implémenter dans la phase de modélisation"):
             model.fit(train_ds)
+
+    # 3d. Le GLM de fréquence Poisson est opérationnel sur les 3 phases et respecte l'équilibre global
+    glm_freq = PoissonGLMFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        include_quadratic_age=True,
+        include_interactions=True,
+    )
+    assert glm_freq._rep_ok() is True
+    with pytest.raises(EmptyDatasetError):
+        glm_freq.fit(PolicyDataset())
+    fitted_glm_freq = glm_freq.fit(train_ds)
+    assert fitted_glm_freq.is_fitted is True
+    assert fitted_glm_freq._rep_ok() is True
+    glm_preds = fitted_glm_freq.predict(train_ds)
+    assert glm_preds.shape == (train_ds.size(),)
+    assert bool(np.all(glm_preds > 0.0))
+    assert bool(np.isclose(np.sum(glm_preds), np.sum(train_ds.column_array("claim_number")), rtol=1e-6))
 
     # Un modèle de sévérité sur un jeu sans aucun sinistre lève EmptyDatasetError avant même _fit_impl
     gamma_sev = GammaGLMSeverityModel(phase)
@@ -286,7 +302,7 @@ def test_modeling_fit_predict_and_skeletons() -> None:
     corr_res = compute_spearman_matrix(train_ds, ["veh_age", "veh_power"])
     cramers_res = compute_cramers_v_matrix(train_ds, ["veh_make", "veh_fuel", "veh_age"], n_bins=3)
     pca_res = compute_pca_diagnostics(train_ds, ["veh_age", "veh_power"], n_components=2)
-    evt_res = select_extreme_claim_threshold(train_ds, [500.0, 900.0])
+    evt_res = select_extreme_claim_threshold(train_ds, [500.0, 900.0], min_exceedances=1)
     cv_res = cross_validate_model(
         unfitted_baseline,
         train_ds,

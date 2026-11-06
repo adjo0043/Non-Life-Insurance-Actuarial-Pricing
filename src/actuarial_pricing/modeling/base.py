@@ -5,6 +5,9 @@ la répartition des variables explicatives selon les trois phases de modélisati
 - Phase 1 : caractéristiques du conducteur et du véhicule.
 - Phase 2 : ancienneté du contrat et historique sans sinistre.
 - Phase 3 : zone géographique (code postal à 2 chiffres).
+
+L'exposition en fréquence peut être traitée en offset (``exposure_treatment="offset"``,
+où le coefficient de ``log(exposition)`` vaut 1) ou comme régresseur libre (``"free"``).
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ from __future__ import annotations
 from abc import ABC, ABCMeta, abstractmethod
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Optional, Self
+from typing import Any, ClassVar, Final, Literal, Optional, Self
 
 import numpy as np
 
@@ -27,6 +30,8 @@ __all__ = [
     "ALL_RATING_FEATURES",
     "CATEGORICAL_FEATURES",
     "CONTROL_AND_INDICATOR_FEATURES",
+    "EXPOSURE_TREATMENTS",
+    "LOG_EXPOSURE_TERM",
     "NUMERIC_FEATURES",
     "PHASE_1_DRIVER_VEHICLE_FEATURES",
     "PHASE_2_CONTRACT_HISTORY_FEATURES",
@@ -109,6 +114,12 @@ CONTROL_AND_INDICATOR_FEATURES: Final[frozenset[str]] = frozenset(
     }
 )
 _YEAR_RANGE: Final[tuple[int, int]] = (1900, 2100)
+
+# Traitements possibles de l'exposition dans un modèle de fréquence.
+ExposureTreatment = Literal["offset", "free"]
+EXPOSURE_TREATMENTS: Final[tuple[str, ...]] = ("offset", "free")
+# Nom du régresseur log(e_i) lorsque son coefficient est estimé.
+LOG_EXPOSURE_TERM: Final[str] = "log_exposure"
 
 
 def cumulative_phase_features(phase: ModelingPhase) -> tuple[str, ...]:
@@ -493,6 +504,7 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
             "_reference_prediction_year",
             "_base_model",
             "_model_value_ratio",
+            "_exposure_treatment",
             "_is_fitted",
             "_training_years",
             "_sealed",
@@ -510,13 +522,7 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
         return clone
 
     def _effective_risk_years(self, dataset: PolicyDataset, *, fitting: bool = False) -> np.ndarray:
-        """Renvoie le vecteur des années de souscription utilisé pour le contrôle temporel.
-
-        À l'entraînement (``fitting=True``), utilise l'année observée afin de capter
-        les effets annuels (baisse de fréquence en 2021 liée au COVID-19, inflation 2022-2024).
-        En prédiction (``fitting=False``), projette les polices ``game`` ou d'années inconnues
-        sur ``reference_prediction_year``.
-        """
+        """Renvoie le vecteur des années de souscription utilisé pour le contrôle temporel."""
         raw_years = np.array(dataset.column_array(_YEAR_COLUMN), dtype=np.int64, copy=True)
         if fitting or not self._training_years:
             return raw_years
@@ -536,10 +542,11 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
         base_m = getattr(self, "_base_model", None)
         if base_m is None:
             return np.zeros(dataset.size(), dtype=np.float64)
-        base_preds = base_m.predict(dataset)
         if isinstance(base_m, FrequencyModel):
-            return np.log(base_preds) - np.log(dataset.column_array(_EXPOSURE_COLUMN))
-        return np.log(base_preds)
+            # Fréquence annuelle (e = 1) du modèle de base, quel que soit son traitement de l'exposition :
+            # le modèle courant applique ensuite son propre traitement de log(e_i).
+            return np.log(base_m.predict_annual_frequency(dataset))
+        return np.log(base_m.predict(dataset))
 
     @staticmethod
     def _claim_counts(dataset: PolicyDataset) -> np.ndarray:
@@ -555,10 +562,52 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
 class FrequencyModel(ActuarialModel):
     """Classe de base des modèles de fréquence de sinistres.
 
-    Estime le nombre attendu de sinistres sur la période d'exposition :
-    ``nb_attendu = frequence_annuelle * exposition``, avec ``offset = log(exposition)``.
+    Estime le nombre attendu de sinistres sur la période d'exposition ``e_i`` :
+    ``nb_attendu = lambda(x_i) * e_i ** beta_e``, avec ``beta_e = 1`` (offset) ou estimé (free).
     Le modèle est ajusté sur toutes les polices observées (y compris sans sinistre).
+
+    Une sous-classe qui accepte ``exposure_treatment="free"`` doit poser
+    ``_SUPPORTS_FREE_EXPOSURE = True`` et ajouter ``_log_exposure_covariate(dataset)`` à ses
+    régresseurs (colonne ``LOG_EXPOSURE_TERM``) à l'ajustement comme à la prédiction.
     """
+
+    _SUPPORTS_FREE_EXPOSURE: ClassVar[bool] = False
+    _exposure_treatment: str
+
+    def __init__(
+        self,
+        phase: ModelingPhase,
+        features: Optional[Sequence[str]] = None,
+        *,
+        include_risk_year: bool = True,
+        reference_prediction_year: int = 2024,
+        base_model: Optional[ActuarialModel] = None,
+        exposure_treatment: ExposureTreatment = "offset",
+    ) -> None:
+        super().__init__(
+            phase,
+            features,
+            include_risk_year=include_risk_year,
+            reference_prediction_year=reference_prediction_year,
+            base_model=base_model,
+        )
+        self._exposure_treatment = exposure_treatment
+
+    @property
+    def exposure_treatment(self) -> str:
+        """``"offset"`` (coefficient de ``log e`` fixé à 1) ou ``"free"`` (coefficient estimé)."""
+        return getattr(self, "_exposure_treatment", "offset")
+
+    def predict_annual_frequency(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit la fréquence annuelle ``lambda(x_i)``, c'est-à-dire le nombre attendu à ``e_i = 1``.
+
+        Args:
+            dataset: Jeu de données non vide.
+
+        Returns:
+            Tableau NumPy 1D de fréquences annuelles strictement positives.
+        """
+        return self.predict(dataset.with_exposure(1.0))
 
     def _prepare_training_subset(self, dataset: PolicyDataset) -> PolicyDataset:
         """Conserve toutes les polices observées pour l'ajustement de la fréquence."""
@@ -578,9 +627,26 @@ class FrequencyModel(ActuarialModel):
         """Renvoie les fréquences annualisées observées ``claim_number / exposition``."""
         return self._claim_counts(dataset) / self._exposure(dataset)
 
+    def _log_exposure_covariate(self, dataset: PolicyDataset) -> np.ndarray:
+        """Renvoie le régresseur ``log(e_i)`` (à n'utiliser que si ``exposure_treatment == "free"``)."""
+        if self.exposure_treatment != "free":
+            raise RuntimeError("log-exposure covariate requested while exposure_treatment != 'free'")
+        return self._log_exposure_offset(dataset)
+
     def _total_log_offset(self, dataset: PolicyDataset) -> np.ndarray:
-        """Renvoie l'offset logarithmique total ``log(exposition) + offset_phase_precedente``."""
-        return self._log_exposure_offset(dataset) + self._base_log_offset(dataset)
+        """Renvoie l'offset total : ``log(e_i)`` si l'exposition est en offset, plus l'offset de phase."""
+        offset = self._base_log_offset(dataset)
+        if self.exposure_treatment == "offset":
+            offset = offset + self._log_exposure_offset(dataset)
+        return offset
+
+    def _rep_ok(self) -> bool:
+        treatment = self.exposure_treatment
+        if treatment not in EXPOSURE_TREATMENTS:
+            return False
+        if treatment == "free" and not type(self)._SUPPORTS_FREE_EXPOSURE:
+            return False
+        return super()._rep_ok()
 
 
 class SeverityModel(ActuarialModel):

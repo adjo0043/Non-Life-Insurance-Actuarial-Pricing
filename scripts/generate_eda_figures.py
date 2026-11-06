@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""
-Script final de visualisation exploratoire (EDA) pour le projet de tarification Non-Vie.
-S'appuie intégralement sur les ADTs immuables et les fonctions testées du package officiel
-``actuarial_pricing`` (``domain``, ``preprocessing``, ``analytics``, ``modeling``, ``pricing``)
-afin d'éliminer toute duplication de logique mathématique ou de nettoyage CSV.
+"""Script de visualisation exploratoire (EDA) pour le projet de tarification Non-Vie.
+
+S'appuie sur les structures immuables et les fonctions testées du package ``actuarial_pricing``
+(``domain``, ``preprocessing``, ``analytics``, ``modeling``, ``pricing``).
 """
 
 from __future__ import annotations
@@ -11,7 +10,6 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-import warnings
 from pathlib import Path
 
 import matplotlib.gridspec as gridspec
@@ -42,9 +40,6 @@ from actuarial_pricing import (  # noqa: E402
     PolicyDataset,
     TechnicalTariffEngine,
     audit_claim_to_value_ratio,
-    audit_driver_age_by_year,
-    cameron_trivedi_test,
-    compute_correlation_matrix,
     compute_cramers_v_matrix,
     compute_hill_estimator,
     compute_mean_excess,
@@ -60,8 +55,37 @@ from actuarial_pricing import (  # noqa: E402
     extract_flg_veh_age,
     select_extreme_claim_threshold,
 )
+from actuarial_pricing.analytics.exposure import (  # noqa: E402
+    GroupedClaimsTable,
+    audit_exposure_proportionality,
+    claims_by_year_and_level,
+    one_way_claims_table,
+    severity_inflation_index,
+)
 
-warnings.filterwarnings("ignore")
+# ==============================================================================
+# 0. PARAMÈTRES DE L'ANALYSE
+# ==============================================================================
+REFERENCE_YEAR: int = 2024            # année de référence prospective (indexation des sévérités)
+MIN_EXCEEDANCES: int = 30             # contrainte k(u) >= 30 du projet
+RARE_LEVEL_MIN_EXPOSURE: float = 100.0
+N_QUANTILE_BINS: int = 8              # classes des analyses univariées des variables continues
+
+# Variables des analyses univariées : (colonne, discrétisation par quantiles ?)
+ONE_WAY_VARIABLES: tuple[tuple[str, bool], ...] = (
+    ("veh_power", True),
+    ("veh_value", True),
+    ("veh_weight", True),
+    ("veh_age", True),
+    ("cont_seniority", True),
+    ("veh_years_claim_free", True),
+    ("veh_fuel", False),
+    ("veh_use", False),
+    ("veh_type", False),
+    ("veh_make", False),
+    ("veh_seats", False),
+    ("driv_y_add_flg", False),
+)
 
 # ==============================================================================
 # 1. PALETTES ACCESSIBLES (OKABE-ITO) & CHARTE GRAPHIQUE
@@ -164,7 +188,7 @@ def build_dataframe_from_dataset(dataset: PolicyDataset, *, is_train: bool = Tru
         veh_val = df["veh_value"].to_numpy(dtype=np.float64)
 
         df["annualized_freq"] = np.where(exp > 0.0, claims / exp, np.nan)
-        df["average_severity"] = np.where(claims >= 1.0, amounts / claims, np.nan)
+        df["average_severity"] = np.divide(amounts, claims, out=np.full_like(amounts, np.nan), where=claims >= 1.0)
         df["claim_to_value_ratio"] = np.where(
             (claims >= 1.0) & (veh_val > 0.0),
             df["average_severity"] / veh_val,
@@ -203,7 +227,7 @@ def load_and_filter_train_data(
 
     dataset = PolicyDataset.from_csv_file(filepath, delimiter=sep)
     assert dataset._rep_ok()
-    print(f"[INFO] Portefeuille total chargé : {dataset.size():,} polices validées (ADT PolicyDataset).")
+    print(f"[INFO] Portefeuille total chargé : {dataset.size():,} polices validées (PolicyDataset).")
 
     train_ds, game_ds = dataset.split_by_purpose()
     assert train_ds._rep_ok() and game_ds._rep_ok()
@@ -291,473 +315,269 @@ def format_cat_series(series: pd.Series, is_int_code: bool = False) -> pd.Series
     return series.fillna("Missing").astype(str).str.strip()
 
 
+# ==============================================================================
+# 4. DIAGNOSTICS COMPLÉMENTAIRES
+# ==============================================================================
+def _quantile_edges(values: np.ndarray, n_bins: int) -> list[float]:
+    """Bornes [a, b) de classes quantiles d'une variable continue (NaN ignorés)."""
+    v = values[np.isfinite(values)]
+    q = np.unique(np.quantile(v, np.linspace(0.0, 1.0, n_bins + 1)))
+    edges = [float(x) for x in q]
+    edges[-1] = float(np.nextafter(edges[-1], np.inf)) + 1e-9 * max(abs(edges[-1]), 1.0)
+    if len(edges) < 2:
+        edges = [float(v.min()), float(v.min()) + 1.0]
+    return edges
+
+
+def _print_grouped_table(table: GroupedClaimsTable, *, extra: dict[str, np.ndarray] | None = None) -> None:
+    """Affiche un GroupedClaimsTable dans le terminal."""
+    head = (
+        f"   {'Groupe':<26} | {'Polices':>9} | {'Expo (AP)':>10} | {'Sin.':>6} | {'Fréq. (%)':>9} | "
+        f"{'IC 95 % (%)':>15} | {'Sév. moy (€)':>12} | {'Sév. méd (€)':>12}"
+    )
+    extra = extra or {}
+    for name in extra:
+        head += f" | {name:>10}"
+    print(head)
+    for i, lab in enumerate(table.labels):
+        line = (
+            f"   {lab:<26} | {int(table.n_policies[i]):>9,} | {table.exposure[i]:>10,.1f} | "
+            f"{int(table.claims[i]):>6,} | {100 * table.frequency[i]:>9.2f} | "
+            f"[{100 * table.freq_ci_low[i]:>5.2f} ; {100 * table.freq_ci_high[i]:>5.2f}] | "
+            f"{table.severity_mean[i]:>12,.0f} | {table.severity_median[i]:>12,.0f}"
+        )
+        for arr in extra.values():
+            line += f" | {arr[i]:>10.4f}"
+        print(line)
+
+
 def print_complementary_eda_diagnostics(
     train_ds: PolicyDataset,
     game_ds: PolicyDataset,
     df_train: pd.DataFrame,
     df_game: pd.DataFrame,
-) -> None:
-    """Calcule et affiche dans le terminal les 6 blocs de diagnostics méthodologiques
-    complémentaires de fin d'analyse exploratoire en appelant les transformateurs,
-    modèles et fonctions analytiques de ``actuarial_pricing``.
+) -> dict[str, object]:
+    """Calcule et affiche les blocs de diagnostics de fin d'EDA.
+
+    Returns:
+        Dictionnaire des objets calculés réutilisés par les figures et l'export CSV.
     """
+    results: dict[str, object] = {}
     print("\n" + "=" * 95)
     print("DIAGNOSTICS MÉTHODOLOGIQUES COMPLÉMENTAIRES DE FIN D'ANALYSE EXPLORATOIRE")
     print("=" * 95)
 
     # ------------------------------------------------------------------
-    # BLOC 1 : Comparaison structurelle train vs game, Imputer & CategoryHarmonizer
+    # BLOC 1 : Comparaison train / game, imputation, modalités rares
     # ------------------------------------------------------------------
     print(
         f"\n1. COMPARAISON STRUCTURELLE TRAIN (n = {train_ds.size():,}) VS GAME (n = {game_ds.size():,}) "
-        "& AUDIT DES MODALITÉS INÉDITES"
+        "& AUDIT DES MODALITÉS"
     )
     print("-" * 95)
-
     print("   a) Répartition par année de souscription (admi_risk_year) :")
     print(f"      {'Année':<8} | {'Train (n)':>12} | {'Train (%)':>10} | {'Game (n)':>12} | {'Game (%)':>10}")
     yr_tr = train_ds.column_array("admi_risk_year")
     yr_ga = game_ds.column_array("admi_risk_year") if game_ds.size() > 0 else np.array([], dtype=np.int64)
-    years_all = sorted(set(int(y) for y in np.unique(yr_tr)).union(set(int(y) for y in np.unique(yr_ga))))
-    for yr in years_all:
+    for yr in sorted({int(y) for y in np.unique(yr_tr)} | {int(y) for y in np.unique(yr_ga)}):
         n_tr = int(np.sum(yr_tr == yr))
-        pct_tr = n_tr / max(train_ds.size(), 1) * 100.0
-        n_ga = int(np.sum(yr_ga == yr)) if game_ds.size() > 0 else 0
-        pct_ga = n_ga / max(game_ds.size(), 1) * 100.0 if game_ds.size() > 0 else 0.0
-        print(f"      {yr:<8} | {n_tr:>12,} | {pct_tr:>9.2f}% | {n_ga:>12,} | {pct_ga:>9.2f}%")
+        n_ga = int(np.sum(yr_ga == yr))
+        print(
+            f"      {yr:<8} | {n_tr:>12,} | {n_tr / max(train_ds.size(), 1) * 100:>9.2f}% | "
+            f"{n_ga:>12,} | {n_ga / max(game_ds.size(), 1) * 100:>9.2f}%"
+        )
 
-    exp_mean_tr = float(train_ds.column_array("admi_risk_exposure").mean())
-    exp_mean_ga = float(game_ds.column_array("admi_risk_exposure").mean()) if game_ds.size() > 0 else np.nan
+    exp_tr = train_ds.column_array("admi_risk_exposure")
+    exp_ga = game_ds.column_array("admi_risk_exposure") if game_ds.size() > 0 else np.array([np.nan])
     capper = DriverAgeCapper(*DRIVER_AGE_CAPPING_BOUNDS).fit(train_ds)
     train_capped = capper.transform_dataset(train_ds)
     imputer = MissingValueImputer().fit(train_capped)
     train_imputed = imputer.transform_dataset(train_capped)
-    n_flg_driv = int(extract_flg_driv_m_age(train_imputed).sum())
-    n_flg_veh = int(extract_flg_veh_age(train_imputed, max_veh_age=VEHICLE_AGE_CAP).sum())
-    n_flg_ycf = int(extract_flg_missing_ycf(train_imputed).sum())
-    print("\n   b) Exposition moyenne, valeurs manquantes et médianes d'imputation (MissingValueImputer & DriverAgeCapper) :")
-    print(f"      - Exposition moyenne (admi_risk_exposure) : Train = {exp_mean_tr:.4f} | Game = {exp_mean_ga:.4f}")
+    print("\n   b) Exposition, valeurs manquantes et médianes d'imputation (calibrées sur train) :")
+    print(
+        f"      - Exposition : moyenne train = {exp_tr.mean():.4f} | game = {np.nanmean(exp_ga):.4f} ; "
+        f"min = {exp_tr.min():.6f} | max = {exp_tr.max():.6f}"
+    )
     for col in ["veh_years_claim_free", "driv_y_age", "driv_y_add_flg"]:
         na_tr = float(np.isnan(train_ds.column_array(col)).mean() * 100.0)
         na_ga = float(np.isnan(game_ds.column_array(col)).mean() * 100.0) if game_ds.size() > 0 else np.nan
-        print(f"      - Taux de valeurs manquantes {col:<22} : Train = {na_tr:>6.2f}% | Game = {na_ga:>6.2f}%")
+        print(f"      - Valeurs manquantes {col:<22} : train = {na_tr:>6.2f}% | game = {na_ga:>6.2f}%")
     print(
-        f"      - Médianes calibrées sur Train (MissingValueImputer) : "
-        f"veh_years_claim_free = {imputer.median_claim_free_years:.1f} ans | "
-        f"driv_y_age (si flg=1) = {imputer.median_young_driver_age:.1f} ans"
+        f"      - Médianes : veh_years_claim_free = {imputer.median_claim_free_years:.1f} ans | "
+        f"driv_y_age (si flg = 1) = {imputer.median_young_driver_age:.1f} ans"
     )
     print(
-        f"      - Indicateurs conservés après prétraitement (Train) : "
-        f"flg_driv_m_age = {n_flg_driv:,} | flg_veh_age = {n_flg_veh:,} | flg_missing_ycf = {n_flg_ycf:,}"
+        f"      - Indicatrices (train) : flg_driv_m_age = {int(extract_flg_driv_m_age(train_imputed).sum()):,} | "
+        f"flg_veh_age = {int(extract_flg_veh_age(train_imputed, max_veh_age=VEHICLE_AGE_CAP).sum()):,} | "
+        f"flg_missing_ycf = {int(extract_flg_missing_ycf(train_imputed).sum()):,}"
     )
 
-    # Audit des modalités absentes ou rares (< 100 années-police sur train) via CategoryHarmonizer
     print(
-        f"\n   c) Audit des modalités inédites ou rares (< 100 années-police sur Train -> {UNSEEN_CATEGORY_TOKEN}) :"
+        f"\n   c) Modalités inédites ou rares (< {RARE_LEVEL_MIN_EXPOSURE:.0f} AP sur train -> {UNSEEN_CATEGORY_TOKEN}) :"
     )
     print(
-        f"      {'Variable':<22} | {'Mod. Train':>10} | {'Mod. Game':>9} | "
-        f"{'Inédites Game':>13} | {'Rares (<100 AP)':>15} | {'Lignes Game regroupées':>24}"
+        f"      {'Variable':<22} | {'Mod. train':>10} | {'Mod. game':>9} | {'Inédites':>8} | "
+        f"{'Rares':>5} | {'Min. sin./mod.':>14} | {'Lignes game regroupées':>24}"
     )
     harmonizer_all = CategoryHarmonizer(min_exposure=0.0, min_count=1).fit(train_ds)
-    harmonizer_100 = CategoryHarmonizer(min_exposure=100.0, min_count=1).fit(train_ds)
-    game_harmonized_100 = harmonizer_100.transform_dataset(game_ds) if game_ds.size() > 0 else PolicyDataset()
-
+    harmonizer_rare = CategoryHarmonizer(min_exposure=RARE_LEVEL_MIN_EXPOSURE, min_count=1).fit(train_ds)
+    game_harm = harmonizer_rare.transform_dataset(game_ds) if game_ds.size() > 0 else PolicyDataset()
+    claims_tr = train_ds.column_array("claim_number")
     for col in ["veh_make", "veh_fuel", "veh_type", "veh_use"]:
-        all_tr_mods = harmonizer_all.known_categories[col]
-        kept_mods = harmonizer_100.known_categories[col]
-        rare_mods = all_tr_mods - kept_mods
-
+        all_mods = harmonizer_all.known_categories[col]
+        kept = harmonizer_rare.known_categories[col]
+        vals_tr = np.asarray(train_ds.column_array(col)).astype(str)
+        min_claims = min(int(claims_tr[vals_tr == m].sum()) for m in all_mods)
         ga_vals = set(str(x) for x in game_ds.column_array(col)) if game_ds.size() > 0 else set()
-        unseen_mods = ga_vals - set(all_tr_mods)
-
-        if game_ds.size() > 0:
-            harm_col = game_harmonized_100.column_array(col)
-            n_game_grouped = int(np.sum(harm_col == UNSEEN_CATEGORY_TOKEN))
-            pct_game_grouped = n_game_grouped / game_ds.size() * 100.0
-        else:
-            n_game_grouped = 0
-            pct_game_grouped = 0.0
-
+        unseen = ga_vals - set(all_mods)
+        n_grouped = int(np.sum(game_harm.column_array(col) == UNSEEN_CATEGORY_TOKEN)) if game_ds.size() > 0 else 0
         print(
-            f"      {col:<22} | {len(all_tr_mods):>10} | {len(ga_vals):>9} | "
-            f"{len(unseen_mods):>13} | {len(rare_mods):>15} | "
-            f"{n_game_grouped:>12,} ({pct_game_grouped:>6.2f}%)"
+            f"      {col:<22} | {len(all_mods):>10} | {len(ga_vals):>9} | {len(unseen):>8} | "
+            f"{len(all_mods - kept):>5} | {min_claims:>14,} | "
+            f"{n_grouped:>12,} ({n_grouped / max(game_ds.size(), 1) * 100:>6.2f}%)"
         )
-        if unseen_mods:
-            print(f"         -> Modalités inédites dans Game pour {col} : {sorted(unseen_mods)}")
+        if unseen:
+            print(f"         -> Modalités inédites dans game pour {col} : {sorted(unseen)}")
 
-    # Audit complémentaire pour geo_postcode_2digits
     pc_tr = format_cat_series(df_train["geo_postcode_2digits"], is_int_code=True)
     pc_ga = format_cat_series(df_game["geo_postcode_2digits"], is_int_code=True) if len(df_game) > 0 else pd.Series(dtype=str)
-    exp_by_pc = df_train.groupby(pc_tr)["admi_risk_exposure"].sum()
-    kept_pc = set(exp_by_pc[exp_by_pc >= 100.0].index)
-    rare_pc = set(exp_by_pc[exp_by_pc < 100.0].index)
-    unseen_pc = set(pc_ga.unique()) - set(pc_tr.unique())
+    grp_pc = df_train.groupby(pc_tr).agg(expo=("admi_risk_exposure", "sum"), sin=("claim_number", "sum"))
+    kept_pc = set(grp_pc.index[grp_pc["expo"] >= RARE_LEVEL_MIN_EXPOSURE])
     n_pc_grouped = int((~pc_ga.isin(kept_pc)).sum())
-    pct_pc_grouped = n_pc_grouped / max(len(df_game), 1) * 100.0
     print(
         f"      {'geo_postcode_2digits':<22} | {pc_tr.nunique():>10} | {pc_ga.nunique():>9} | "
-        f"{len(unseen_pc):>13} | {len(rare_pc):>15} | "
-        f"{n_pc_grouped:>12,} ({pct_pc_grouped:>6.2f}%)"
+        f"{len(set(pc_ga.unique()) - set(pc_tr.unique())):>8} | {int((grp_pc['expo'] < RARE_LEVEL_MIN_EXPOSURE).sum()):>5} | "
+        f"{int(grp_pc['sin'].min()):>14,} | {n_pc_grouped:>12,} ({n_pc_grouped / max(len(df_game), 1) * 100:>6.2f}%)"
     )
 
-    # Audit spécifique du nombre de places assises (veh_seats)
-    print("\n   d) Analyse dédiée du nombre de places assises (veh_seats : distribution, exposition, sinistralité & lien veh_type) :")
-    print(
-        f"      {'Places (veh_seats)':<18} | {'Train (n)':>10} | {'Game (n)':>9} | "
-        f"{'Exposition (AP)':>15} | {'Part Exp (%)':>12} | {'Fréq. (%)':>10} | {'Sév. Moy (€)':>12} | {'Part Van (%)':>12}"
+    seats_tab = one_way_claims_table(train_ds, "veh_seats")
+    van_share = (
+        df_train.assign(seats=format_cat_series(df_train["veh_seats"], is_int_code=True))
+        .groupby("seats")["veh_type"].apply(lambda s: float((s == "van").mean() * 100.0))
     )
-    seats_tr = train_ds.column_array("veh_seats").astype(np.int64)
-    seats_ga = game_ds.column_array("veh_seats").astype(np.int64) if game_ds.size() > 0 else np.array([], dtype=np.int64)
-    exp_tr_arr = train_ds.column_array("admi_risk_exposure")
-    clm_tr_arr = train_ds.column_array("claim_number")
-    amt_tr_arr = train_ds.column_array("claim_amount")
-    vtype_tr_arr = train_ds.column_array("veh_type")
-    tot_exp_tr = float(exp_tr_arr.sum())
-
-    all_seats = sorted(set(int(s) for s in np.unique(seats_tr)).union(set(int(s) for s in np.unique(seats_ga))))
-    for s_val in all_seats:
-        m_tr = seats_tr == s_val
-        n_s_tr = int(np.sum(m_tr))
-        n_s_ga = int(np.sum(seats_ga == s_val)) if game_ds.size() > 0 else 0
-        e_s = float(exp_tr_arr[m_tr].sum())
-        c_s = float(clm_tr_arr[m_tr].sum())
-        a_s = float(amt_tr_arr[m_tr].sum())
-        sh_e = e_s / max(tot_exp_tr, 1e-9) * 100.0
-        fr_s = (c_s / e_s * 100.0) if e_s > 0 else np.nan
-        sv_s = (a_s / c_s) if c_s > 0 else 0.0
-        van_pct = float(np.mean(vtype_tr_arr[m_tr] == "van") * 100.0) if n_s_tr > 0 else 0.0
-        flag_rare = " [<100 AP]" if e_s < 100.0 else ""
-        print(
-            f"      {f'{s_val} place(s)' + flag_rare:<18} | {n_s_tr:>10,} | {n_s_ga:>9,} | "
-            f"{e_s:>15,.1f} | {sh_e:>11.2f}% | {fr_s:>9.2f}% | {sv_s:>12,.2f} | {van_pct:>11.1f}%"
-        )
-    cram_seats_type = compute_cramers_v_matrix(
-        train_ds,
-        columns=["veh_seats", "veh_type"],
+    print("\n   d) Nombre de places (veh_seats) :")
+    _print_grouped_table(seats_tab, extra={"Part van": np.array([van_share.get(l, np.nan) / 100 for l in seats_tab.labels])})
+    cram_seats = compute_cramers_v_matrix(
+        train_ds, columns=["veh_seats", "veh_type"],
         discretized_num_cols={"veh_seats": [0.5, 2.5, 3.5, 4.5, 5.5, 99.5]},
     )
+    top = int(np.argmax(seats_tab.exposure))
     print(
-        f"      -> Association structurelle veh_seats vs veh_type : V de Cramér = {float(cram_seats_type.matrix[0, 1]):.4f} "
-        "(les 2-3 places correspondent quasi-exclusivement aux camionnettes/utilitaires 'van', "
-        "tandis que 81,70 % de l'exposition est concentrée sur la modalité standard 5 places)."
+        f"      -> V de Cramér veh_seats vs veh_type = {float(cram_seats.matrix[0, 1]):.4f} ; modalité la plus exposée : "
+        f"{seats_tab.labels[top]} places ({seats_tab.exposure[top] / seats_tab.exposure.sum() * 100:.2f} % de l'exposition)."
     )
 
     # ------------------------------------------------------------------
-    # BLOC 2 : Distribution de claim_number, surdispersion & Baselines + TariffEngine
+    # BLOC 2 : Loi de N, modèles de référence, dispersion du modèle homogène
     # ------------------------------------------------------------------
-    print("\n2. DISTRIBUTION DU COMPTAGE CLAIM_NUMBER, SURDISPERSION & MODÈLES DE RÉFÉRENCE OFFICIELS")
+    print("\n2. DISTRIBUTION DE CLAIM_NUMBER, MODÈLES DE RÉFÉRENCE ET DISPERSION DU MODÈLE HOMOGÈNE")
     print("-" * 95)
-    n_train = train_ds.size()
-    counts = train_ds.column_array("claim_number").astype(np.int64)
-    print(f"   {'Nombre de sinistres (N_i)':<28} | {'Polices':>12} | {'Part (%)':>10}")
-    for k_val in [0, 1, 2, 3]:
+    counts = claims_tr.astype(np.int64)
+    max_n = int(counts.max())
+    for k_val in range(0, max(max_n, 1) + 1):
         cnt = int(np.sum(counts == k_val))
-        pct = cnt / n_train * 100.0
-        print(f"   {'claim_number == ' + str(k_val):<28} | {cnt:>12,} | {pct:>9.4f}%")
-    cnt_4plus = int(np.sum(counts >= 4))
-    pct_4plus = cnt_4plus / n_train * 100.0
-    print(f"   {'claim_number >= 4':<28} | {cnt_4plus:>12,} | {pct_4plus:>9.4f}%")
-    claimed_ds = train_ds.filter_positive_claims()
-    n_pos = claimed_ds.size()
-    print(f"   {'Total sinistrés (N_i >= 1)':<28} | {n_pos:>12,} | {n_pos / n_train * 100.0:>9.4f}%")
+        print(f"   claim_number == {k_val:<10} | {cnt:>12,} | {cnt / counts.size * 100:>9.4f}%")
+    print(f"   -> max N_i = {max_n} : réponse {'BINAIRE' if max_n <= 1 else 'de comptage (multi-sinistrés présents)'}.")
+    results["max_claim_number"] = max_n
 
-    # Ajustement des modèles homogènes officiels (actuarial_pricing.modeling & pricing)
     unfitted_freq = BaselineExposureFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE)
-    base_freq_model = unfitted_freq.fit(train_ds)
-    base_sev_model = BaselineMeanSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE).fit(train_ds)
-    tariff_engine = TechnicalTariffEngine(
-        freq_model=base_freq_model,
-        sev_model=base_sev_model,
-        calibration_factor=1.0,
-    )
-    lambda_hat = base_freq_model.lambda_bar
-    sev_hat = base_sev_model.severity_bar
-    pure_prem_preds = tariff_engine.predict_technical_premium(train_ds)
+    base_freq = unfitted_freq.fit(train_ds)
+    base_sev = BaselineMeanSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE).fit(train_ds)
+    engine = TechnicalTariffEngine(freq_model=base_freq, sev_model=base_sev, calibration_factor=1.0)
+    pure_prem = engine.predict_technical_premium(train_ds)
     cv_report = cross_validate_model(unfitted_freq, train_ds, n_splits=5, strategy="stratified_kfold")
     temporal_dev = evaluate_temporal_stability(unfitted_freq, train_ds)
-
-    mu_i = base_freq_model.predict(train_ds)
-    ct_linear = cameron_trivedi_test(train_ds, mu_i, form="linear")
-    ct_quad = cameron_trivedi_test(train_ds, mu_i, form="quadratic")
-
-    print(
-        f"\n   - BaselineExposureFrequencyModel (lambda_bar = sum(N_i)/sum(e_i)) : "
-        f"{lambda_hat:.6f} ({lambda_hat * 100:.2f} %)"
-    )
-    print(
-        f"   - BaselineMeanSeverityModel      (severity_bar = sum(C_i)/sum(N_i)): "
-        f"{sev_hat:,.2f} €"
-    )
-    print(
-        f"   - TechnicalTariffEngine          (somme prime pure = somme coûts)  : "
-        f"{float(pure_prem_preds.sum()):,.2f} €"
-    )
-    print(f"   - Paramètre de dispersion de Pearson (phi_hat)                     : {ct_linear.pearson_phi:.4f}")
-    print(f"   - Ratio empirique Var(N) / Mean(N)                                 : {ct_linear.var_mean_ratio:.4f}")
-    print(
-        f"   - Test de Cameron-Trivedi (NB1 linéaire, g(mu)=mu)                 : "
-        f"alpha_hat = {ct_linear.alpha_hat:+.6f} (SE = {ct_linear.std_error:.6f}), "
-        f"t = {ct_linear.t_statistic:+.4f}, p(H1: alpha>0) = {ct_linear.p_value_one_sided:.4f}, "
-        f"p(bilat.) = {ct_linear.p_value_two_sided:.4e} "
-        f"[Surdispersion: {'OUI' if ct_linear.is_overdispersed else 'NON'}]"
-    )
-    print(
-        f"   - Test de Cameron-Trivedi (NB2 quadratique, g(mu)=mu^2)            : "
-        f"alpha_hat = {ct_quad.alpha_hat:+.6f} (SE = {ct_quad.std_error:.6f}), "
-        f"t = {ct_quad.t_statistic:+.4f}, p(H1: alpha>0) = {ct_quad.p_value_one_sided:.4f}, "
-        f"p(bilat.) = {ct_quad.p_value_two_sided:.4e} "
-        f"[Surdispersion: {'OUI' if ct_quad.is_overdispersed else 'NON'}]"
-    )
-    print(
-        f"   - Validation croisée 5-plis (cross_validate_model, dév. Poisson)   : "
-        f"{cv_report.mean_score:.4f} ± {cv_report.std_score:.4f}"
-    )
-    print(
-        "   - Stabilité temporelle (déviance Poisson par année)                : "
-        + ", ".join(f"{yr}: {dev:.4f}" for yr, dev in sorted(temporal_dev.items()))
-    )
+    print(f"   - lambda_bar = sum(N) / sum(e)                : {base_freq.lambda_bar:.6f} ({base_freq.lambda_bar * 100:.2f} %)")
+    print(f"   - severity_bar = sum(C) / sum(N)              : {base_sev.severity_bar:,.2f} €")
+    print(f"   - Somme des primes pures = somme des coûts    : {float(pure_prem.sum()):,.2f} € "
+          f"(charge observée {float(train_ds.column_array('claim_amount').sum()):,.2f} €)")
+    print(f"   - Validation croisée 5 plis (déviance Poisson): {cv_report.mean_score:.4f} ± {cv_report.std_score:.4f}")
+    print("   - Déviance Poisson par année                  : "
+          + ", ".join(f"{yr}: {dev:.4f}" for yr, dev in sorted(temporal_dev.items())))
 
     # ------------------------------------------------------------------
-    # BLOC 3 : Sensibilité du V de Cramér au nombre de classes (K = 3, 5, 10)
+    # BLOC 3 : Proportionnalité de la fréquence à l'exposition
     # ------------------------------------------------------------------
-    print("\n3. SENSIBILITÉ DU V DE CRAMÉR AU NOMBRE DE CLASSES DE DISCRÉTISATION (K = 3, 5, 10)")
+    print("\n3. PROPORTIONNALITÉ DE LA FRÉQUENCE À L'EXPOSITION (OFFSET ln e_i À COEFFICIENT 1)")
     print("-" * 95)
-    print(f"   {'Paire de variables':<34} | {'K = 3 quantiles':>16} | {'K = 5 quantiles':>16} | {'K = 10 quantiles':>16}")
-    cramer_pairs = [
-        ("veh_power", "veh_value"),
-        ("veh_age", "veh_value"),
-        ("driv_m_age", "cont_seniority"),
-        ("veh_make", "veh_value"),
-    ]
-    for c1, c2 in cramer_pairs:
-        vals_k = {}
-        for q_val in (3, 5, 10):
-            cram_res = compute_cramers_v_matrix(train_ds, columns=[c1, c2], n_bins=q_val)
-            vals_k[q_val] = float(cram_res.matrix[0, 1])
-        pair_label = f"{c1} vs {c2}"
+    audit = audit_exposure_proportionality(train_ds)
+    results["exposure_audit"] = audit
+    _print_grouped_table(audit.table, extra={"Part X2": audit.pearson_share})
+    print(
+        f"   - phi de Pearson du modèle homogène mu_i = lambda_bar * e_i : {audit.phi_pearson:.4f} "
+        "(~ 1 attendu si la fréquence est proportionnelle à e_i et N_i binaire)"
+    )
+    print(
+        f"   - N ~ Poisson(exp(a + b ln e)) : b = {audit.beta_log_exposure:.4f} "
+        f"(SE {audit.se_beta_log_exposure:.4f}) ; test b = 1 : Delta D = {audit.lr_statistic:.1f} (1 ddl), "
+        f"p = {audit.lr_p_value:.2e}"
+    )
+
+    # ------------------------------------------------------------------
+    # BLOC 4 : Année d'exercice x indicatrices de collecte
+    # ------------------------------------------------------------------
+    print("\n4. CONFUSION ENTRE ANNÉE D'EXERCICE ET COLLECTE DES DONNÉES")
+    print("-" * 95)
+    flg_ycf = np.asarray(extract_flg_missing_ycf(train_ds), dtype=np.int64)
+    tab_ycf = claims_by_year_and_level(train_ds, "flg_missing_ycf", values=flg_ycf)
+    tab_drv = claims_by_year_and_level(train_ds, "driv_y_add_flg")
+    results["year_x_flg_missing_ycf"] = tab_ycf
+    results["year_x_driv_y_add_flg"] = tab_drv
+    print("   a) admi_risk_year x flg_missing_ycf (1 = veh_years_claim_free manquant) :")
+    _print_grouped_table(tab_ycf)
+    print("\n   b) admi_risk_year x driv_y_add_flg (0 / 1 / Missing) :")
+    _print_grouped_table(tab_drv)
+
+    # ------------------------------------------------------------------
+    # BLOC 5 : Sensibilité du V de Cramér au nombre de classes
+    # ------------------------------------------------------------------
+    print("\n5. SENSIBILITÉ DU V DE CRAMÉR AU NOMBRE DE CLASSES (K = 3, 5, 10)")
+    print("-" * 95)
+    for c1, c2 in [("veh_power", "veh_value"), ("veh_age", "veh_value"), ("driv_m_age", "cont_seniority"), ("veh_make", "veh_value")]:
+        vals = [float(compute_cramers_v_matrix(train_ds, columns=[c1, c2], n_bins=k).matrix[0, 1]) for k in (3, 5, 10)]
+        print(f"   {c1 + ' vs ' + c2:<34} | " + " | ".join(f"K={k}: {v:.4f}" for k, v in zip((3, 5, 10), vals)))
+
+    # ------------------------------------------------------------------
+    # BLOC 6 : Décomposition fréquence x sévérité et inflation des sévérités
+    # ------------------------------------------------------------------
+    print("\n6. DÉCOMPOSITION FRÉQUENCE x SÉVÉRITÉ ET INFLATION DES SÉVÉRITÉS")
+    print("-" * 95)
+    if max_n <= 1:
         print(
-            f"   {pair_label:<34} | {vals_k[3]:>16.4f} | {vals_k[5]:>16.4f} | {vals_k[10]:>16.4f}"
+            "   - max N_i = 1 sur train : E[C | X] = P(N = 1 | X) * E[S | X, N = 1] est une identité ; "
+            "l'hypothèse d'indépendance fréquence-sévérité n'est pas requise."
         )
+    else:
+        print("   - Des multi-sinistrés existent : l'indépendance conditionnelle de N et des coûts est requise.")
+    print("   - Le produit pi_f x pi_S reste biaisé si E[S | X] dépend de e_i : voir la sévérité par tranche "
+          "d'exposition au bloc 3 (colonnes Sév. moy / Sév. méd).")
+    index = severity_inflation_index(train_ds, base_year=REFERENCE_YEAR)
+    results["inflation_index"] = index
+    print(f"   - Indice d'indexation des sévérités (niveau {REFERENCE_YEAR}) : "
+          + ", ".join(f"{y}: x{f:.4f}" for y, f in sorted(index.items())))
 
     # ------------------------------------------------------------------
-    # BLOC 4 : Vérification empirique de l'indépendance Fréquence-Sévérité (N_i >= 1)
+    # BLOC 7 : Modalités de référence
     # ------------------------------------------------------------------
-    print("\n4. VÉRIFICATION EMPIRIQUE DE L'INDÉPENDANCE FRÉQUENCE-SÉVÉRITÉ SUR LES SINISTRÉS (N_i >= 1)")
+    print("\n7. MODALITÉS DE RÉFÉRENCE (EXPOSITION MAXIMALE)")
     print("-" * 95)
-    clm_pos = claimed_ds.column_array("claim_number")
-    amt_pos = claimed_ds.column_array("claim_amount")
-    sev_pos = amt_pos / clm_pos
-    print(f"   {'Tranche de nombre de sinistres':<30} | {'Polices':>10} | {'Coût moyen unitaire (€)':>24} | {'Coût médian unitaire (€)':>24}")
-    for label_grp, mask_grp in [
-        ("N_i == 1 sinistre", clm_pos == 1),
-        ("N_i == 2 sinistres", clm_pos == 2),
-        ("N_i >= 3 sinistres", clm_pos >= 3),
-        ("Ensemble (N_i >= 1)", clm_pos >= 1),
-    ]:
-        sub_sev = sev_pos[mask_grp]
-        n_sub = int(sub_sev.size)
-        mean_sev = float(sub_sev.mean()) if n_sub > 0 else np.nan
-        med_sev = float(np.median(sub_sev)) if n_sub > 0 else np.nan
-        print(f"   {label_grp:<30} | {n_sub:>10,} | {mean_sev:>24,.2f} | {med_sev:>24,.2f}")
-
-    # Utilisation directe de compute_correlation_matrix, compute_pearson_matrix et compute_spearman_matrix sur claimed_ds
-    pear_fs = compute_pearson_matrix(claimed_ds, columns=["admi_risk_exposure", "claim_amount"])
-    spear_fs = compute_spearman_matrix(claimed_ds, columns=["admi_risk_exposure", "claim_amount"])
-    generic_fs = compute_correlation_matrix(claimed_ds, columns=["admi_risk_exposure", "claim_amount"], method="spearman")
-    assert np.allclose(spear_fs.matrix, generic_fs.matrix)
-    print(
-        "\n   - Comptage claim_nb_tpl_md binaire sur Train (N_i in {0, 1}, aucun multi-sinistré N_i >= 2) : "
-        "variance de N_i nulle conditionnellement à N_i >= 1."
-    )
-    print(
-        f"   - compute_pearson_matrix(claimed_ds, ['admi_risk_exposure', 'claim_amount'])  : "
-        f"r = {float(pear_fs.matrix[0, 1]):+.4f}"
-    )
-    print(
-        f"   - compute_spearman_matrix(claimed_ds, ['admi_risk_exposure', 'claim_amount']) : "
-        f"rho = {float(spear_fs.matrix[0, 1]):+.4f}"
-    )
-
-    # ------------------------------------------------------------------
-    # BLOC 5 : Sélection des modalités de référence (Base Levels) par exposition maximale
-    # ------------------------------------------------------------------
-    print("\n5. SÉLECTION DES MODALITÉS DE RÉFÉRENCE (BASE LEVELS) PAR EXPOSITION MAXIMALE")
-    print("-" * 95)
-    print(f"   {'Variable catégorielle':<22} | {'Modalité max exposition':>24} | {'Exposition (AP)':>16} | {'Part exp. (%)':>14}")
-    total_exp_train = df_train["admi_risk_exposure"].sum()
-    base_level_cols = ["veh_type", "veh_use", "veh_fuel", "veh_make", "veh_seats", "driv_y_add_flg", "admi_risk_year"]
-    for col in base_level_cols:
-        if col not in df_train.columns:
-            continue
-        is_int_col = col in ("driv_y_add_flg", "admi_risk_year", "veh_seats")
-        s_col = format_cat_series(df_train[col], is_int_code=is_int_col)
-        exp_grp = df_train.groupby(s_col)["admi_risk_exposure"].sum().sort_values(ascending=False)
-        top_mod = exp_grp.index[0]
-        top_exp = exp_grp.iloc[0]
-        top_pct = top_exp / max(total_exp_train, 1e-9) * 100.0
-        print(f"   {col:<22} | {str(top_mod):>24} | {top_exp:>16,.1f} | {top_pct:>13.2f}%")
-
-    if "admi_risk_year" in df_train.columns:
-        exp_2024 = df_train.loc[df_train["admi_risk_year"] == 2024, "admi_risk_exposure"].sum()
-        pct_2024 = exp_2024 / max(total_exp_train, 1e-9) * 100.0
-        print(
-            f"   -> Note pour admi_risk_year : la modalité 2024 ({exp_2024:,.1f} AP, {pct_2024:.2f}%) "
-            "est retenue comme référence temporelle prospective pour la tarification."
-        )
-
-    # ------------------------------------------------------------------
-    # BLOC 6 : Audit détaillé de l'âge des conducteurs par année (2021-2024)
-    # ------------------------------------------------------------------
-    print_driver_age_yearly_audit(train_ds, game_ds, df_train)
+    total_exp = df_train["admi_risk_exposure"].sum()
+    for col in ["veh_type", "veh_use", "veh_fuel", "veh_make", "veh_seats", "driv_y_add_flg", "admi_risk_year"]:
+        s_col = format_cat_series(df_train[col], is_int_code=col in ("driv_y_add_flg", "admi_risk_year", "veh_seats"))
+        grp = df_train.groupby(s_col)["admi_risk_exposure"].sum().sort_values(ascending=False)
+        print(f"   {col:<22} | {str(grp.index[0]):>12} | {grp.iloc[0]:>12,.1f} AP | {grp.iloc[0] / total_exp * 100:>6.2f} %")
+    print(f"   -> admi_risk_year : la référence tarifaire retenue est {REFERENCE_YEAR} (choix prospectif, "
+          "et non la modalité la plus exposée si elles diffèrent).")
     print("=" * 95)
-
-
-def print_driver_age_yearly_audit(
-    train_ds: PolicyDataset,
-    game_ds: PolicyDataset,
-    df_train: pd.DataFrame,
-) -> None:
-    """Affiche un audit complet de l'âge des conducteurs (principal et additionnel/jeune)
-    par année de souscription (2021-2024) sur Train et Game en appelant directement
-    ``audit_driver_age_by_year`` depuis ``actuarial_pricing.analytics.correlation``.
-    """
-    print("\n6. AUDIT DÉTAILLÉ DE L'ÂGE DES CONDUCTEURS PAR ANNÉE D'EXERCICE (2021–2024)")
-    print("-" * 95)
-
-    min_age, max_age = DRIVER_AGE_CAPPING_BOUNDS
-    train_audit = audit_driver_age_by_year(train_ds, min_age=min_age, max_age=max_age)
-    game_audit = audit_driver_age_by_year(game_ds, min_age=min_age, max_age=max_age) if game_ds.size() > 0 else {}
-
-    # a) Conducteur principal (driv_m_age) par année sur Train et Game
-    for idx_split, (split_label, ds_sub, audit_map) in enumerate(
-        [("TRAIN", train_ds, train_audit), ("GAME", game_ds, game_audit)],
-        start=1,
-    ):
-        if ds_sub.size() == 0:
-            continue
-        print(
-            f"   a.{idx_split}) Conducteur principal (driv_m_age) par année — "
-            f"Échantillon {split_label} (n = {ds_sub.size():,}) :"
-        )
-        print(
-            f"      {'Année':<6} | {'Polices':>8} | {'NA (%)':>6} | {'Moy.':>6} | {'Moy.Pond':>8} | "
-            f"{'Éc-Type':>7} | {'Min':>4} | {'Q25':>4} | {'Méd':>4} | {'Q75':>4} | {'Max':>4} | "
-            f"{'<18':>4} | {'>80':>5} | {'Écrêté [18,80]':>15}"
-        )
-        for yr, stats in sorted(audit_map.items()):
-            n_pol = int(stats["n_policies"])
-            na_pct = 0.0
-            mean_val = float(stats["driv_m_age_mean"])
-            w_mean = float(stats["driv_m_age_weighted_mean"])
-            std_val = float(stats["driv_m_age_std"])
-            min_v = int(stats["driv_m_age_min"])
-            q25_v = int(stats["driv_m_age_q25"])
-            med_v = int(stats["driv_m_age_median"])
-            q75_v = int(stats["driv_m_age_q75"])
-            max_v = int(stats["driv_m_age_max"])
-            n_lt18 = int(stats["driv_m_age_below_min"])
-            n_gt80 = int(stats["driv_m_age_above_max"])
-            n_out = int(stats["driv_m_age_out_of_bounds"])
-            pct_out = float(stats["driv_m_age_out_of_bounds_pct"])
-            print(
-                f"      {yr:<6} | {n_pol:>8,} | {na_pct:>5.2f}% | {mean_val:>6.2f} | {w_mean:>8.2f} | "
-                f"{std_val:>7.2f} | {min_v:>4d} | {q25_v:>4d} | {med_v:>4d} | {q75_v:>4d} | {max_v:>4d} | "
-                f"{n_lt18:>4d} | {n_gt80:>5d} | {n_out:>6,d} ({pct_out:>5.2f}%)"
-            )
-
-        s_all = ds_sub.column_array("driv_m_age").astype(np.float64)
-        exp_all = ds_sub.column_array("admi_risk_exposure").astype(np.float64)
-        w_all = float(np.average(s_all, weights=exp_all)) if exp_all.sum() > 0 else float(s_all.mean())
-        n_lt18_all = sum(int(st["driv_m_age_below_min"]) for st in audit_map.values())
-        n_gt80_all = sum(int(st["driv_m_age_above_max"]) for st in audit_map.values())
-        n_out_all = int(extract_flg_driv_m_age(ds_sub, min_age=min_age, max_age=max_age).sum())
-        assert n_out_all == n_lt18_all + n_gt80_all
-        print(
-            f"      {'TOTAL':<6} | {ds_sub.size():>8,} | {0.0:>5.2f}% | "
-            f"{float(s_all.mean()):>6.2f} | {w_all:>8.2f} | {float(s_all.std(ddof=1)):>7.2f} | {int(s_all.min()):>4d} | "
-            f"{int(np.quantile(s_all, 0.25)):>4d} | {int(np.median(s_all)):>4d} | {int(np.quantile(s_all, 0.75)):>4d} | "
-            f"{int(s_all.max()):>4d} | {n_lt18_all:>4d} | {n_gt80_all:>5d} | "
-            f"{n_out_all:>6,d} ({n_out_all / max(len(s_all), 1) * 100.0:>5.2f}%)\n"
-        )
-
-    # b) Second conducteur / Jeune conducteur (driv_y_add_flg & driv_y_age) par année
-    print("   b) Conducteur additionnel (driv_y_add_flg & driv_y_age) par année — Rupture de collecte 2021 vs 2022–2024 :")
-    print(
-        f"      {'Jeu':<5} | {'Année':<5} | {'flg==1 (%)':>14} | {'flg==0 (%)':>14} | {'flg NA (%)':>14} | "
-        f"{'y_age obs':>9} | {'Moy.':>6} | {'Méd':>4} | {'[Min, Max]':>10} | {'<18':>4} | {'>80':>4}"
-    )
-    for split_label, audit_map in [("TRAIN", train_audit), ("GAME", game_audit)]:
-        for yr, stats in sorted(audit_map.items()):
-            n_f1 = int(stats["driv_y_add_flg_1_count"])
-            pct_f1 = float(stats["driv_y_add_flg_1_pct"])
-            n_f0 = int(stats["driv_y_add_flg_0_count"])
-            pct_f0 = float(stats["driv_y_add_flg_0_pct"])
-            n_fna = int(stats["driv_y_add_flg_na_count"])
-            pct_fna = float(stats["driv_y_add_flg_na_pct"])
-            n_y_obs = int(stats["driv_y_age_observed_count"])
-            mean_y = float(stats["driv_y_age_mean"])
-            med_y = int(stats["driv_y_age_median"]) if n_y_obs > 0 else 0
-            min_y = int(stats["driv_y_age_min"])
-            max_y = int(stats["driv_y_age_max"])
-            lt18_y = int(stats["driv_y_age_below_min"])
-            gt80_y = int(stats["driv_y_age_above_max"])
-            print(
-                f"      {split_label:<5} | {yr:<5} | {n_f1:>6,d} ({pct_f1:>5.2f}%) | "
-                f"{n_f0:>6,d} ({pct_f0:>5.2f}%) | {n_fna:>6,d} ({pct_fna:>5.2f}%) | "
-                f"{n_y_obs:>9,d} | {mean_y:>6.2f} | {med_y:>4d} | {f'[{min_y:>2d}, {max_y:>2d}]':>10} | "
-                f"{lt18_y:>4d} | {gt80_y:>4d}"
-            )
-
-    # c) Structure par grandes tranches d'âge du conducteur principal et sinistralité par année (Train)
-    print("\n   c) Exposition et fréquence par grande classe d'âge du conducteur principal et par année (Train) :")
-    age_macro_labels = [
-        "< 18 ans (hors borne)",
-        "[18, 25) Jeunes",
-        "[25, 35) Jeunes actifs",
-        "[35, 50) Adultes",
-        "[50, 65) Expérimentés",
-        "[65, 80] Seniors",
-        "> 80 ans (écrêtés à 80)",
-    ]
-    df_tr_age = df_train.dropna(subset=["driv_m_age", "admi_risk_year", "admi_risk_exposure"]).copy()
-    df_tr_age["yr_int"] = df_tr_age["admi_risk_year"].astype(int)
-    conds = [
-        df_tr_age["driv_m_age"] < min_age,
-        (df_tr_age["driv_m_age"] >= min_age) & (df_tr_age["driv_m_age"] < 25),
-        (df_tr_age["driv_m_age"] >= 25) & (df_tr_age["driv_m_age"] < 35),
-        (df_tr_age["driv_m_age"] >= 35) & (df_tr_age["driv_m_age"] < 50),
-        (df_tr_age["driv_m_age"] >= 50) & (df_tr_age["driv_m_age"] < 65),
-        (df_tr_age["driv_m_age"] >= 65) & (df_tr_age["driv_m_age"] <= max_age),
-        df_tr_age["driv_m_age"] > max_age,
-    ]
-    df_tr_age["macro_age"] = np.select(conds, age_macro_labels, default="Autre")
-
-    print(
-        f"      {'Classe d âge (driv_m_age)':<25} | {'2021 Part / Fréq':>16} | {'2022 Part / Fréq':>16} | "
-        f"{'2023 Part / Fréq':>16} | {'2024 Part / Fréq':>16} | {'Total Exp (AP)':>14}"
-    )
-    exp_per_yr = df_tr_age.groupby("yr_int")["admi_risk_exposure"].sum().to_dict()
-    for lbl in age_macro_labels:
-        sub_lbl = df_tr_age[df_tr_age["macro_age"] == lbl]
-        cells = []
-        for yr in [2021, 2022, 2023, 2024]:
-            sub_y = sub_lbl[sub_lbl["yr_int"] == yr]
-            exp_y = sub_y["admi_risk_exposure"].sum()
-            clm_y = sub_y["claim_number"].sum()
-            share_y = exp_y / max(exp_per_yr.get(yr, 1.0), 1e-9) * 100.0
-            freq_y = (clm_y / exp_y * 100.0) if exp_y > 0 else 0.0
-            cells.append(f"{share_y:>5.1f}% / {freq_y:>5.2f}%")
-        tot_exp_lbl = sub_lbl["admi_risk_exposure"].sum()
-        print(
-            f"      {lbl:<25} | {cells[0]:>16} | {cells[1]:>16} | {cells[2]:>16} | {cells[3]:>16} | {tot_exp_lbl:>14,.1f}"
-        )
+    return results
 
 
 # ==============================================================================
 # FIGURE 1 : QUALITÉ DES DONNÉES, VALEURS MANQUANTES & BORNES D'ÉCRÊTEMENT
 # ==============================================================================
+_INTEGER_HIST_COLUMNS = frozenset({"driv_m_age", "veh_age", "cont_seniority"})
+
+
 def plot_fig1_data_quality(df: pd.DataFrame, out_dir: str) -> None:
     fig = plt.figure(figsize=(15.5, 9.2))
     gs = gridspec.GridSpec(2, 3, height_ratios=[1, 1.15], hspace=0.38, wspace=0.28)
@@ -779,6 +599,10 @@ def plot_fig1_data_quality(df: pd.DataFrame, out_dir: str) -> None:
             na_21 = df.loc[df["admi_risk_year"] == 2021, col_name].isna().mean() * 100
             na_22_24 = df.loc[df["admi_risk_year"] > 2021, col_name].isna().mean() * 100
             extra = f" (21: {na_21:.0f}% | 22-24: {na_22_24:.0f}%)"
+        elif col_name == "driv_y_add_flg" and "admi_risk_year" in df.columns:
+            na_21 = df.loc[df["admi_risk_year"] == 2021, col_name].isna().mean() * 100
+            na_24 = df.loc[df["admi_risk_year"] == 2024, col_name].isna().mean() * 100
+            extra = f" (21: {na_21:.0f}% | 24: {na_24:.0f}%)"
         elif col_name == "driv_y_age" and "driv_y_add_flg" in df.columns:
             na_flg1 = df.loc[df["driv_y_add_flg"] == 1, col_name].isna().mean() * 100
             extra = f" (si flg=1: {na_flg1:.1f}%)"
@@ -810,7 +634,12 @@ def plot_fig1_data_quality(df: pd.DataFrame, out_dir: str) -> None:
         p998 = series.quantile(0.998)
         plot_series = series[series <= p998] if series.max() > p998 * 1.5 else series
 
-        sns.histplot(plot_series, bins=40, kde=True, color=color, edgecolor="white", alpha=0.65, ax=ax)
+        # Variables entières : une barre par valeur (discrete=True) afin d'éviter l'artefact
+        # de largeur de classe non entière de bins=40 (barres alternant 1 et 2 valeurs entières).
+        if col in _INTEGER_HIST_COLUMNS:
+            sns.histplot(plot_series, discrete=True, kde=True, color=color, edgecolor="white", alpha=0.65, ax=ax)
+        else:
+            sns.histplot(plot_series, bins=40, kde=True, color=color, edgecolor="white", alpha=0.65, ax=ax)
         med = series.median()
         q99 = series.quantile(0.99)
         ax.axvline(med, color=OKABE_ITO["black"], linestyle="--", lw=1.3, label=f"Médiane : {med:,.0f}")
@@ -826,16 +655,12 @@ def plot_fig1_data_quality(df: pd.DataFrame, out_dir: str) -> None:
         ax.legend(loc="upper right", fontsize=8)
         sns.despine(ax=ax)
 
-    fig.suptitle(
-        f"Figure 1 : Audit de qualité, valeurs manquantes et bornes d'écrêtement (n = {len(df):,} polices)",
-        fontsize=13.5, fontweight="bold", y=0.98,
-    )
     out_path = os.path.join(out_dir, "fig1_eda_qualite_et_bornes.png")
     save_figure(fig, out_path)
 
 
 # ==============================================================================
-# FIGURE 2 : STRUCTURE TEMPORELLE (2021-2024) & HARMONISATION DES CATÉGORIES
+# FIGURE 2 : STRUCTURE TEMPORELLE (2021-2024) & CATÉGORIES
 # ==============================================================================
 def plot_fig2_categorical_temporal(df: pd.DataFrame, out_dir: str) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(14.5, 10))
@@ -916,12 +741,14 @@ def plot_fig2_categorical_temporal(df: pd.DataFrame, out_dir: str) -> None:
         width=0.68,
     )
     if "veh_seats" in df.columns:
+        seats = df["veh_seats"].dropna()
         s5_pct = (df["veh_seats"] == 5).mean() * 100.0
         s23_van_pct = (df.loc[df["veh_type"] == "van", "veh_seats"].isin([2, 3])).mean() * 100.0
         ax.text(
             0.97,
             0.18,
-            f"Audit veh_seats (1–9 places) :\n• 5 places : {s5_pct:.1f}% du portefeuille\n• Vans en 2–3 places : {s23_van_pct:.1f}%",
+            f"Audit veh_seats ({int(seats.min())}–{int(seats.max())} places) :\n"
+            f"• 5 places : {s5_pct:.1f}% des polices\n• Vans en 2–3 places : {s23_van_pct:.1f}%",
             transform=ax.transAxes,
             ha="right",
             va="bottom",
@@ -934,10 +761,6 @@ def plot_fig2_categorical_temporal(df: pd.DataFrame, out_dir: str) -> None:
     ax.legend(title="veh_type")
     sns.despine(ax=ax)
 
-    fig.suptitle(
-        "Figure 2 : Structure catégorielle et dérive temporelle du portefeuille (2021–2024)",
-        fontsize=13.5, fontweight="bold", y=0.98,
-    )
     out_path = os.path.join(out_dir, "fig2_eda_categories_et_temps.png")
     save_figure(fig, out_path)
 
@@ -1020,16 +843,12 @@ def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str) -> None:
     ax_exp.set_title("B. Volume d'exposition au risque (poids d'offset) par tranche d'âge et année")
     sns.despine(ax=ax_exp)
 
-    fig.suptitle(
-        "Figure 3 : Profil non linéaire d'âge conducteur et choc temporel 2021–2024",
-        fontsize=13.5, fontweight="bold", y=0.98,
-    )
     out_path = os.path.join(out_dir, "fig3_eda_profil_age_exposition.png")
     save_figure(fig, out_path)
 
 
 # ==============================================================================
-# FIGURE 4 : MULTICOLINÉARITÉ COMPLÈTE (PEARSON, SPEARMAN, V DE CRAMÉR & ACP)
+# FIGURE 4 : COLINÉARITÉ (PEARSON, SPEARMAN PONDÉRÉS, V DE CRAMÉR & ACP)
 # ==============================================================================
 def plot_fig4_collinearity_and_pca(
     train_ds: PolicyDataset,
@@ -1049,8 +868,10 @@ def plot_fig4_collinearity_and_pca(
     # (en écartant veh_years_claim_free qui est absente en 2021 afin d'éviter un artefact de sous-échantillon)
     num_cols = [c for c in DEFAULT_NUMERICAL_FEATURES if c != "veh_years_claim_free" and c in df.columns]
 
-    pearson_res = compute_pearson_matrix(train_ds, columns=num_cols)
-    spearman_res = compute_spearman_matrix(train_ds, columns=num_cols)
+    # Pondération par l'exposition : la structure décrite est celle du portefeuille en
+    # années-police (celle que voient les modèles via l'offset), pas en nombre de lignes.
+    pearson_res = compute_pearson_matrix(train_ds, columns=num_cols, weights="exposure")
+    spearman_res = compute_spearman_matrix(train_ds, columns=num_cols, weights="exposure")
     pearson_corr = pd.DataFrame(
         pearson_res.matrix,
         index=pearson_res.feature_names,
@@ -1080,7 +901,7 @@ def plot_fig4_collinearity_and_pca(
         cbar_kws={"label": "r de Pearson", "shrink": 0.80},
         ax=ax_pear,
     )
-    ax_pear.set_title("A. Corrélation linéaire de Pearson (r)\n[Sensible aux valeurs extrêmes et relations linéaires]")
+    ax_pear.set_title("A. Pearson (r), pondéré par l'exposition\n[Sensible aux valeurs extrêmes et relations linéaires]")
 
     # Panneau B : Corrélation des rangs de Spearman
     ax_spear = axes[0, 1]
@@ -1099,7 +920,7 @@ def plot_fig4_collinearity_and_pca(
         cbar_kws={"label": "rho de Spearman", "shrink": 0.80},
         ax=ax_spear,
     )
-    ax_spear.set_title("B. Corrélation des rangs de Spearman (rho_S)\n[Robuste aux queues lourdes et relations monotones]")
+    ax_spear.set_title("B. Spearman (rho_S), pondéré par l'exposition\n[Robuste aux queues lourdes et relations monotones]")
 
     # Affichage console des écarts principaux entre Pearson et Spearman
     print("\n[INFO] Comparaison Pearson (r) vs Spearman (rho_S) sur les paires principales :")
@@ -1116,9 +937,16 @@ def plot_fig4_collinearity_and_pca(
             s_val = spearman_corr.loc[c1, c2]
             print(f"       - {c1} vs {c2:<15} : Pearson r = {r_val:+.2f} | Spearman rho = {s_val:+.2f}")
 
-    # Panneau C : V de Cramér corrigé du biais de Bergsma (compute_cramers_v_matrix)
+    # Panneau C : V de Cramér (compute_cramers_v_matrix)
     ax_cat = axes[1, 0]
-    cramer_res = compute_cramers_v_matrix(train_ds, n_bins=5)
+    # L'année d'exercice (incluse par défaut) et les indicatrices de collecte sont ajoutées :
+    # la confusion entre année et données manquantes doit apparaître dans la matrice.
+    flag_cols = [c for c in ("flg_missing_ycf", "flg_driv_m_age", "flg_veh_age") if c in df.columns]
+    cramer_res = compute_cramers_v_matrix(
+        train_ds,
+        n_bins=5,
+        extra_arrays={c: df[c].to_numpy() for c in flag_cols},
+    )
     cramer_labels = [
         f"{name}_bin" if name in DEFAULT_CRAMERS_NUMERIC_FEATURES else name
         for name in cramer_res.feature_names
@@ -1141,10 +969,10 @@ def plot_fig4_collinearity_and_pca(
         square=True,
         linewidths=0.6,
         annot_kws={"size": 7.5},
-        cbar_kws={"label": "V de Cramér corrigé", "shrink": 0.80},
+        cbar_kws={"label": "V de Cramér", "shrink": 0.80},
         ax=ax_cat,
     )
-    ax_cat.set_title("C. Matrice du V de Cramér corrigé\n[Catégorielles + Continues discrétisées en 5 quantiles]")
+    ax_cat.set_title("C. V de Cramér\n[Catégorielles, année, indicatrices + continues en 5 quantiles]")
 
     # Panneau D : Cercle des corrélations de l'ACP normée (compute_pca_diagnostics & DEFAULT_PCA_FEATURES)
     ax_pca = axes[1, 1]
@@ -1190,431 +1018,305 @@ def plot_fig4_collinearity_and_pca(
         ax_pca.set_ylabel(f"Axe Principal 2 ({var_exp[1]:.1f} % de variance)")
         ax_pca.set_title("D. Cercle des corrélations (ACP normée)\n[Orthogonalité bloc Véhicule vs bloc Conducteur]")
 
-    fig.suptitle(
-        "Figure 4 : Diagnostics de multicolinéarité (Pearson, Spearman, V de Cramér et ACP)",
-        fontsize=14, fontweight="bold", y=0.98,
-    )
     out_path = os.path.join(out_dir, "fig4_eda_colinearite_spearman_cramer_acp.png")
     save_figure(fig, out_path)
 
 
 # ==============================================================================
-# FIGURE 5 : SÉVÉRITÉ, VALEURS EXTRÊMES (MEAN EXCESS + HILL) & RATIO > 1
+# FIGURE 5 : SÉVÉRITÉ, VALEURS EXTRÊMES (SÉVÉRITÉS INDEXÉES) & RATIO COÛT/VALEUR
 # ==============================================================================
 def plot_fig5_severity_and_extremes(
     train_ds: PolicyDataset,
     out_dir: str,
+    inflation_index: dict[int, float] | None,
 ) -> None:
-    """Grille 1x3 s'appuyant intégralement sur ``train_ds.filter_positive_claims()`` et
-    ``actuarial_pricing.analytics.extremes`` :
-    - Panneau A : Distribution Log-10 de la sévérité unitaire & micro-sinistres
-    - Panneau B : ``compute_mean_excess``, ``compute_hill_estimator`` et ``select_extreme_claim_threshold``
-    - Panneau C : ``audit_claim_to_value_ratio``
+    """Sévérité, valeurs extrêmes (Mean Excess + Hill) sur sévérités indexées, et ratio coût/valeur.
+
+    Les sévérités sont indexées au niveau de ``REFERENCE_YEAR`` : sans indexation, la queue
+    mélange des exercices dont le coût moyen diffère de plusieurs dizaines de pourcents.
     """
     claims_ds = train_ds.filter_positive_claims()
+    if claims_ds.size() == 0:
+        print("[ATTENTION] Aucun sinistre positif : figure 5 non produite.")
+        return
     fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.5))
     plt.subplots_adjust(wspace=0.30)
 
-    if claims_ds.size() == 0:
-        print("[ATTENTION] Aucun sinistre positif trouvé pour la Figure 5.")
-        return
-
     sev_raw = claims_ds.column_array("claim_amount") / claims_ds.column_array("claim_number")
-    veh_val_raw = claims_ds.column_array("veh_value")
-    s = np.sort(sev_raw[sev_raw > 0.0])
+    years = claims_ds.column_array("admi_risk_year").astype(np.int64)
+    factors = np.array([inflation_index[int(y)] for y in years]) if inflation_index else np.ones_like(sev_raw)
+    s_idx = np.sort((sev_raw * factors)[sev_raw > 0.0])
+    tag = f"indexée {REFERENCE_YEAR}" if inflation_index else "non indexée"
 
-    # Panneau A : Distribution Log-10 de la sévérité unitaire & micro-sinistres
+    # Panneau A : distribution log10 de la sévérité indexée
     ax = axes[0]
-    sns.histplot(np.log10(s), bins=45, kde=True, color=OKABE_ITO["blue"], edgecolor="white", alpha=0.65, ax=ax)
-    n_micro = int((s < 50.0).sum())
-    p95, p99 = float(np.quantile(s, 0.95)), float(np.quantile(s, 0.99))
-    ax.axvline(np.log10(50.0), color=OKABE_ITO["purple"], linestyle="--", lw=1.3, label=f"Seuil micro (< 50 € : {n_micro})")
+    sns.histplot(np.log10(s_idx), bins=45, kde=True, color=OKABE_ITO["blue"], edgecolor="white", alpha=0.65, ax=ax)
+    n_micro = int((s_idx < 50.0).sum())
+    p95, p99 = float(np.quantile(s_idx, 0.95)), float(np.quantile(s_idx, 0.99))
+    ax.axvline(np.log10(50.0), color=OKABE_ITO["purple"], linestyle="--", lw=1.3, label=f"< 50 € : {n_micro}")
     ax.axvline(np.log10(p95), color=OKABE_ITO["green"], linestyle="--", lw=1.3, label=f"P95 : {p95:,.0f} €")
     ax.axvline(np.log10(p99), color=OKABE_ITO["orange"], linestyle=":", lw=1.6, label=f"P99 : {p99:,.0f} €")
-    ax.set_xlabel("Log10(Coût moyen par sinistre en €)")
+    ax.set_xlabel(f"log10(coût moyen par sinistre, € {tag})")
     ax.set_ylabel("Nombre de polices sinistrées")
-    ax.set_title("A. Distribution Log-10 de la sévérité (N_i >= 1)")
+    ax.set_title(f"A. Distribution de la sévérité ({tag})")
     ax.legend(loc="upper left", fontsize=8)
     sns.despine(ax=ax)
 
-    # Panneau B : Mean Excess Plot e_n(u) + Estimateur de Hill en encart + seuil u*
+    # Panneau B : Mean Excess Plot + Hill
     ax = axes[1]
-    me_res = compute_mean_excess(train_ds, min_exceedances=30)
-    evt_diag = select_extreme_claim_threshold(train_ds, min_exceedances=30)
-    u_star = evt_diag.recommended_threshold
+    me = compute_mean_excess(train_ds, min_exceedances=MIN_EXCEEDANCES, inflation_index=inflation_index)
+    evt = select_extreme_claim_threshold(train_ds, min_exceedances=MIN_EXCEEDANCES, inflation_index=inflation_index)
+    u_star = evt.recommended_threshold
+    k_star = evt.exceedance_counts[evt.candidate_thresholds.index(u_star)]
+    u, e_u = me["thresholds"], me["mean_excess"]
+    reliable = me["ci_reliable"]
     print(
-        f"[INFO] Diagnostics EVT (actuarial_pricing.analytics.extremes) : "
-        f"seuil recommandé u* = {u_star:,.2f} € (P95 = {p95:,.0f} €, P99 = {p99:,.0f} €)."
+        f"[INFO] Valeurs extrêmes ({tag}) : u* = {u_star:,.2f} € (k = {k_star}) | P95 = {p95:,.0f} € | "
+        f"P99 = {p99:,.0f} € | IC du Mean Excess valide sur {int(reliable.sum())}/{reliable.size} seuils (Hill < 1/2)."
     )
-
-    valid_u = me_res["thresholds"]
-    mean_excess = me_res["mean_excess"]
-    ci_lower = me_res["ci_lower"]
-    ci_upper = me_res["ci_upper"]
-
-    ax.plot(valid_u, mean_excess, "-o", color=OKABE_ITO["black"], markersize=3.5, lw=1.5, label="Excès moyen e_n(u)")
-    ax.fill_between(valid_u, ci_lower, ci_upper, color=OKABE_ITO["sky"], alpha=0.35, label="IC 95 % (k >= 30)")
+    ax.plot(u, e_u, "-o", color=OKABE_ITO["black"], markersize=3.5, lw=1.5, label="Excès moyen e_n(u)")
+    ax.fill_between(
+        u, me["ci_lower"], me["ci_upper"], where=reliable, color=OKABE_ITO["sky"], alpha=0.35,
+        label="IC 95 % (k >= 30, Hill < 1/2)",
+    )
     ax.axvline(p95, color=OKABE_ITO["green"], linestyle="--", lw=1.3, label=f"P95 : {p95:,.0f} €")
     ax.axvline(p99, color=OKABE_ITO["orange"], linestyle=":", lw=1.5, label=f"P99 : {p99:,.0f} €")
-    ax.axvline(u_star, color=OKABE_ITO["purple"], linestyle="-.", lw=1.3, label=f"u* recommandé : {u_star:,.0f} €")
-    ax.set_xlabel("Seuil d'écrêtement u (€)")
-    ax.set_ylabel("Excès moyen empirique E[S - u | S > u] (€)")
-    ax.set_title("B. Mean Excess Plot & Stabilité de Hill")
+    ax.axvline(u_star, color=OKABE_ITO["purple"], linestyle="-.", lw=1.3, label=f"u* (heuristique) : {u_star:,.0f} €")
+    ax.set_xlabel(f"Seuil u (€ {tag})")
+    ax.set_ylabel("E[S - u | S > u] (€)")
+    ax.set_title("B. Mean Excess Plot et estimateur de Hill")
     ax.legend(loc="upper left", fontsize=8)
     sns.despine(ax=ax)
-
-    hill_res = compute_hill_estimator(train_ds, min_k=30, max_k=400)
-    if len(hill_res["k_values"]) > 0:
+    hill = compute_hill_estimator(train_ds, min_k=MIN_EXCEEDANCES, max_k=400, inflation_index=inflation_index)
+    if len(hill["k_values"]) > 0:
         ax_in = ax.inset_axes([0.52, 0.14, 0.44, 0.36])
-        ax_in.plot(hill_res["k_values"], hill_res["hill_estimates"], color=OKABE_ITO["orange"], lw=1.3)
-        ax_in.set_title("Indice de Hill vs k", fontsize=7.5, fontweight="bold")
-        ax_in.set_xlabel("Ordre k", fontsize=7)
-        ax_in.set_ylabel("Hill xi", fontsize=7)
+        ax_in.plot(hill["k_values"], hill["hill_estimates"], color=OKABE_ITO["orange"], lw=1.3)
+        ax_in.axhline(0.5, color=OKABE_ITO["grey"], lw=0.8, linestyle="--")
+        ax_in.set_title("Hill xi vs k", fontsize=7.5, fontweight="bold")
+        ax_in.set_xlabel("k", fontsize=7)
         ax_in.tick_params(labelsize=6.5)
 
-    # Panneau C : Audit du Ratio Coût du sinistre / Valeur du véhicule (> 1) via audit_claim_to_value_ratio
+    # Panneau C : ratio coût / valeur (montants nominaux, tableaux alignés renvoyés par l'audit)
     ax = axes[2]
-    ratio_audit = audit_claim_to_value_ratio(train_ds, ratio_threshold=1.0)
-    n_claiming = int(ratio_audit["n_claiming_policies"])
-    n_exceeding = int(ratio_audit["n_exceeding"])
-    pct_over = float(ratio_audit["pct_exceeding"])
-    max_ratio = float(ratio_audit["max_ratio"])
-    med_ratio = float(ratio_audit["median_ratio"])
-    ratios_arr = np.asarray(ratio_audit["ratios"], dtype=np.float64)
+    ra = audit_claim_to_value_ratio(train_ds, ratio_threshold=1.0)
+    ratios = np.asarray(ra["ratios"])
+    v_val, s_val = np.asarray(ra["veh_values"]), np.asarray(ra["severities"])
+    over = ratios > 1.0
     print(
-        f"[INFO] Audit du ratio Coût/Valeur (audit_claim_to_value_ratio) : "
-        f"{n_exceeding:,} / {n_claiming:,} sinistrés > 1,0 ({pct_over:.2f} %) | "
-        f"médiane = {med_ratio:.4f} | max = {max_ratio:.2f}."
+        f"[INFO] Ratio coût/valeur : {ra['n_exceeding']:,} / {ra['n_claiming_policies']:,} sinistrés > 1 "
+        f"({ra['pct_exceeding']:.2f} %) | médiane = {ra['median_ratio']:.4f} | max = {ra['max_ratio']:.2f}."
     )
-
-    valid_mask = np.isfinite(sev_raw) & (sev_raw > 0.0) & np.isfinite(veh_val_raw) & (veh_val_raw > 0.0)
-    v_valid = veh_val_raw[valid_mask]
-    s_valid = sev_raw[valid_mask]
-    over_val = ratios_arr > 1.0
-
-    ax.scatter(
-        v_valid[~over_val],
-        s_valid[~over_val],
-        color=OKABE_ITO["blue"],
-        alpha=0.25,
-        s=18,
-        edgecolors="none",
-        label=f"Ratio <= 1 ({n_claiming - n_exceeding:,} sinistrés)",
-    )
-    ax.scatter(
-        v_valid[over_val],
-        s_valid[over_val],
-        color=OKABE_ITO["orange"],
-        marker="^",
-        alpha=0.75,
-        s=34,
-        edgecolor="#222222",
-        linewidth=0.4,
-        label=f"Ratio > 1 ({n_exceeding:,} | {pct_over:.1f} %)",
-    )
-    min_v = max(100.0, float(min(v_valid.min(), s_valid.min())))
-    max_v = float(max(v_valid.max(), s_valid.max()))
-    ax.plot([min_v, max_v], [min_v, max_v], "--", color=OKABE_ITO["black"], lw=1.3, label="Droite Ratio = 1,0")
+    ax.scatter(v_val[~over], s_val[~over], color=OKABE_ITO["blue"], alpha=0.25, s=18, edgecolors="none",
+               label=f"Ratio <= 1 ({int((~over).sum()):,})")
+    ax.scatter(v_val[over], s_val[over], color=OKABE_ITO["orange"], marker="^", alpha=0.75, s=34,
+               edgecolor="#222222", linewidth=0.4, label=f"Ratio > 1 ({int(over.sum()):,})")
+    lo = max(100.0, float(min(v_val.min(), s_val.min())))
+    hi = float(max(v_val.max(), s_val.max()))
+    ax.plot([lo, hi], [lo, hi], "--", color=OKABE_ITO["black"], lw=1.3, label="Ratio = 1")
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set_xlabel("Valeur assurée du véhicule (€, échelle log)")
-    ax.set_ylabel("Coût moyen du sinistre (€, échelle log)")
-    ax.set_title("C. Coût sinistre vs Valeur véhicule (Audit Ratio > 1)")
+    ax.set_xlabel("Valeur du véhicule (€, échelle log)")
+    ax.set_ylabel("Coût moyen du sinistre (€ nominaux, échelle log)")
+    ax.set_title("C. Coût du sinistre vs valeur du véhicule")
     ax.legend(loc="lower right", fontsize=8)
     sns.despine(ax=ax)
 
-    fig.suptitle(
-        f"Figure 5 : Analyse des queues de sévérité (Mean Excess, Hill) et du ratio Coût/Valeur (n = {n_claiming:,} sinistrés)",
-        fontsize=13.5, fontweight="bold", y=1.02,
-    )
-    out_path = os.path.join(out_dir, "fig5_eda_severite_extremes_et_ratio.png")
-    save_figure(fig, out_path)
+    save_figure(fig, os.path.join(out_dir, "fig5_eda_severite_extremes_et_ratio.png"))
 
 
 # ==============================================================================
-# FIGURE 6 : RISQUE GÉOGRAPHIQUE PAR CODE POSTAL À 2 CHIFFRES (PHASE III)
+# FIGURE 6 : ENTONNOIR GÉOGRAPHIQUE PAR CODE POSTAL À 2 CHIFFRES
 # ==============================================================================
-def plot_fig6_spatial_postcode2(df: pd.DataFrame, out_dir: str) -> None:
-    fig, (ax_freq, ax_sev) = plt.subplots(1, 2, figsize=(15.5, 6.2))
+def plot_fig6_spatial_postcode2(train_ds: PolicyDataset, out_dir: str) -> None:
+    """Graphique en entonnoir : fréquence par zone postale en fonction de son exposition.
+
+    Sous l'hypothèse d'homogénéité, la fréquence d'une zone d'exposition E suit
+    approximativement N(lambda, lambda / E) : les bandes lambda +/- 1.96 sqrt(lambda / E)
+    séparent le bruit d'échantillonnage d'un effet géographique.
+    """
+    tab = one_way_claims_table(train_ds, "geo_postcode_2digits")
+    lam = float(tab.claims.sum() / tab.exposure.sum())
+    fig, (ax_f, ax_s) = plt.subplots(1, 2, figsize=(15.5, 6.2))
     plt.subplots_adjust(wspace=0.28)
 
-    geo_df = df.dropna(subset=["geo_postcode_2digits", "admi_risk_exposure"]).copy()
-    geo_df["pc2"] = geo_df["geo_postcode_2digits"].astype(int)
+    e_grid = np.geomspace(max(tab.exposure.min(), 1.0), tab.exposure.max() * 1.05, 200)
+    for z, ls in ((1.96, "--"), (3.0, ":")):
+        band = z * np.sqrt(lam / e_grid)
+        ax_f.plot(e_grid, 100 * (lam + band), ls, color=OKABE_ITO["grey"], lw=1.1, label=f"lambda ± {z:g} sqrt(lambda/E)")
+        ax_f.plot(e_grid, 100 * np.maximum(lam - band, 0.0), ls, color=OKABE_ITO["grey"], lw=1.1)
+    z_scores = (tab.frequency - lam) / np.sqrt(lam / tab.exposure)
+    colors = np.where(np.abs(z_scores) > 1.96, OKABE_ITO["orange"], OKABE_ITO["blue"])
+    ax_f.scatter(tab.exposure, 100 * tab.frequency, c=colors, s=36, edgecolors="#222222", linewidths=0.5, zorder=3)
+    for j, i in enumerate(np.argsort(-np.abs(z_scores))[:6]):
+        ax_f.annotate(f"Zone {tab.labels[i]}", (tab.exposure[i], 100 * tab.frequency[i]),
+                      xytext=(5, 4 if j % 2 == 0 else -11), textcoords="offset points", fontsize=8, fontweight="bold")
+    ax_f.axhline(100 * lam, color=OKABE_ITO["black"], lw=1.2, label=f"lambda = {100 * lam:.2f} %")
+    if tab.exposure.min() < RARE_LEVEL_MIN_EXPOSURE:
+        ax_f.axvline(RARE_LEVEL_MIN_EXPOSURE, color=OKABE_ITO["purple"], lw=1.0, linestyle="-.",
+                     label=f"Seuil de regroupement ({RARE_LEVEL_MIN_EXPOSURE:.0f} AP)")
+    ax_f.set_xscale("log")
+    ax_f.set_xlabel("Exposition de la zone (années-police, échelle log)")
+    ax_f.set_ylabel("Fréquence annualisée (%)")
+    ax_f.set_title("A. Entonnoir de fréquence par zone postale à 2 chiffres\n[orange : |z| > 1,96]")
+    ax_f.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=3)
+    sns.despine(ax=ax_f)
 
-    pc_agg = (
-        geo_df.groupby("pc2", observed=False)
-        .agg(
-            exposure=("admi_risk_exposure", "sum"),
-            claims=("claim_number", "sum"),
-            cost=("claim_amount", "sum"),
-        )
-        .reset_index()
-    )
-    pc_agg = pc_agg[pc_agg["exposure"] >= 20.0].copy()
-    pc_agg["freq_pct"] = (pc_agg["claims"] / pc_agg["exposure"]) * 100.0
-    pc_agg["sev_mean"] = np.where(pc_agg["claims"] > 0, pc_agg["cost"] / pc_agg["claims"], np.nan)
-    pc_agg["pp_emp"] = pc_agg["cost"] / pc_agg["exposure"]
+    order = np.argsort(tab.exposure)[-15:]
+    y_pos = np.arange(order.size)
+    ax_s.errorbar(100 * tab.frequency[order], y_pos,
+                  xerr=[100 * (tab.frequency[order] - tab.freq_ci_low[order]), 100 * (tab.freq_ci_high[order] - tab.frequency[order])],
+                  fmt="o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=3)
+    ax_s.axvline(100 * lam, color=OKABE_ITO["black"], lw=1.0)
+    ax_s.set_yticks(y_pos)
+    ax_s.set_yticklabels([f"Zone {tab.labels[i]} ({tab.exposure[i]:,.0f} AP)" for i in order])
+    ax_s.set_xlabel("Fréquence annualisée (%) et IC exact à 95 %")
+    ax_s.set_title("B. Les 15 zones les plus exposées")
+    sns.despine(ax=ax_s)
 
-    scatter = ax_freq.scatter(
-        pc_agg["pc2"],
-        pc_agg["freq_pct"],
-        s=np.clip(pc_agg["exposure"] / pc_agg["exposure"].max() * 380, 30, 380),
-        c=pc_agg["pp_emp"],
-        cmap="viridis",
-        alpha=0.85,
-        edgecolors="#222222",
-        linewidth=0.6,
-    )
-    cbar = plt.colorbar(scatter, ax=ax_freq, shrink=0.82)
-    cbar.set_label("Prime pure empirique (€ / année-police)", fontweight="bold")
-
-    for _, row in pc_agg.nlargest(8, "exposure").iterrows():
-        ax_freq.annotate(
-            f"CP {int(row['pc2'])}",
-            (row["pc2"], row["freq_pct"]),
-            xytext=(4, 4),
-            textcoords="offset points",
-            fontsize=8,
-            fontweight="bold",
-        )
-    ax_freq.set_xlabel("Zone postale belge à 2 chiffres (geo_postcode_2digits)")
-    ax_freq.set_ylabel("Fréquence annualisée (%)")
-    ax_freq.set_title("A. Fréquence et prime pure par code postal à 2 chiffres\n[Aire = Exposition acquise, Couleur = Prime pure (€)]")
-    sns.despine(ax=ax_freq)
-
-    top_pc = pc_agg.nlargest(15, "exposure").sort_values("exposure", ascending=True)
-    y_pos = np.arange(len(top_pc))
-    ax_sev.hlines(y=y_pos, xmin=0, xmax=top_pc["exposure"], color=OKABE_ITO["blue"], linewidth=2.5)
-    ax_sev.scatter(top_pc["exposure"], y_pos, color=OKABE_ITO["orange"], s=65, zorder=3, edgecolors="#222222")
-    for i, (_, row) in enumerate(top_pc.iterrows()):
-        ax_sev.text(
-            row["exposure"] + top_pc["exposure"].max() * 0.02,
-            i,
-            f"Fréq: {row['freq_pct']:.1f}% | Sév: {row['sev_mean']:,.0f} €",
-            va="center",
-            fontsize=8,
-            fontweight="bold",
-        )
-    ax_sev.set_yticks(y_pos)
-    ax_sev.set_yticklabels([f"Zone {int(c)}" for c in top_pc["pc2"]])
-    ax_sev.set_xlim(0, top_pc["exposure"].max() * 1.42)
-    ax_sev.set_xlabel("Exposition totale acquise (Années-Police)")
-    ax_sev.set_title("B. Top 15 des zones postales par volume d'exposition")
-    sns.despine(ax=ax_sev)
-
-    fig.suptitle(
-        "Figure 6 : Hétérogénéité spatiale du risque par code postal à 2 chiffres (Phase III)",
-        fontsize=13.5, fontweight="bold", y=1.02,
-    )
-    out_path = os.path.join(out_dir, "fig6_eda_geographie_postcode2.png")
-    save_figure(fig, out_path)
+    save_figure(fig, os.path.join(out_dir, "fig6_eda_geographie_postcode2.png"))
 
 
 # ==============================================================================
-# FIGURE 7 : AUDIT DE L'ÂGE DES CONDUCTEURS PAR ANNÉE (2021-2024)
+# FIGURE 7 : PROPORTIONNALITÉ DE LA FRÉQUENCE À L'EXPOSITION
 # ==============================================================================
-def plot_fig7_driver_age_yearly_audit(
-    train_ds: PolicyDataset,
-    df_train: pd.DataFrame,
-    df_game: pd.DataFrame,
-    out_dir: str,
-) -> None:
-    """Grille 2x2 dédiée à l'audit de l'âge des conducteurs par année (2021-2024)."""
-    fig, axes = plt.subplots(2, 2, figsize=(15.5, 11.2))
-    plt.subplots_adjust(hspace=0.35, wspace=0.28)
+def plot_fig7_exposure_proportionality(audit, out_dir: str) -> None:
+    """Fréquence, part de la statistique de Pearson et sévérité par tranche d'exposition."""
+    tab = audit.table
+    x = np.arange(len(tab.labels))
+    fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.6))
+    plt.subplots_adjust(wspace=0.32)
 
+    ax = axes[0]
+    ax.errorbar(x, 100 * tab.frequency,
+                yerr=[100 * (tab.frequency - tab.freq_ci_low), 100 * (tab.freq_ci_high - tab.frequency)],
+                fmt="-o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=3)
+    ax.axhline(100 * audit.lambda_hat, color=OKABE_ITO["orange"], linestyle="--",
+               label=f"Fréquence homogène {100 * audit.lambda_hat:.2f} %")
+    ax.set_yscale("log")
+    ax.set_xticks(x)
+    ax.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
+    ax.set_xlabel("Tranche d'exposition e_i (années-police)")
+    ax.set_ylabel("sum N / sum e (%, échelle log)")
+    ax.set_title(
+        f"A. Fréquence annualisée par tranche (IC exact 95 %)\n"
+        f"[b(log(e)) = {audit.beta_log_exposure:.3f} ± {1.96 * audit.se_beta_log_exposure:.3f} ; offset : b = 1]"
+    )
+    ax.legend(fontsize=8)
+    sns.despine(ax=ax)
+
+    ax = axes[1]
+    share_pol = tab.n_policies / tab.n_policies.sum()
+    w = 0.38
+    ax.bar(x - w / 2, 100 * audit.pearson_share, width=w, color=OKABE_ITO["orange"], label="Part de X2 (modèle homogène)")
+    ax.bar(x + w / 2, 100 * share_pol, width=w, color=OKABE_ITO["sky"], label="Part des polices (attendu si phi = 1)")
+    ax.set_xticks(x)
+    ax.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
+    ax.set_ylabel("%")
+    ax.set_title(f"B. Origine de phi_P = {audit.phi_pearson:.3f}")
+    ax.legend(fontsize=8)
+    sns.despine(ax=ax)
+
+    ax = axes[2]
+    ax.plot(x, tab.severity_mean, "-o", color=OKABE_ITO["purple"], label="Sévérité moyenne sum C / sum N")
+    ax.plot(x, tab.severity_median, "-s", color=OKABE_ITO["green"], label="Sévérité médiane")
+    ax.set_xticks(x)
+    ax.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
+    ax.set_ylabel("€ (nominaux)")
+    ax.set_title("C. Sévérité par tranche d'exposition")
+    ax.legend(fontsize=8)
+    sns.despine(ax=ax)
+    save_figure(fig, os.path.join(out_dir, "fig7_eda_exposition_offset.png"))
+
+
+# ==============================================================================
+# FIGURE 8 : ANALYSES UNIVARIÉES DE FRÉQUENCE
+# ==============================================================================
+def compute_one_way_tables(train_ds: PolicyDataset) -> list[GroupedClaimsTable]:
+    """Analyses univariées des variables tarifaires et des indicatrices de collecte."""
+    tables: list[GroupedClaimsTable] = []
+    for col, continuous in ONE_WAY_VARIABLES:
+        if continuous:
+            vals = np.asarray(train_ds.column_array(col), dtype=np.float64)
+            tables.append(one_way_claims_table(train_ds, col, bin_edges=_quantile_edges(vals, N_QUANTILE_BINS)))
+        else:
+            tables.append(one_way_claims_table(train_ds, col))
     min_age, max_age = DRIVER_AGE_CAPPING_BOUNDS
-    train_audit = audit_driver_age_by_year(train_ds, min_age=min_age, max_age=max_age)
-
-    # Préparation du jeu combiné Train + Game pour les panneaux A et B
-    parts = []
-    if len(df_train) > 0:
-        sub_tr = df_train[["admi_risk_year", "driv_m_age", "driv_y_age", "driv_y_add_flg"]].copy()
-        sub_tr["Échantillon"] = "Train"
-        parts.append(sub_tr)
-    if len(df_game) > 0:
-        sub_ga = df_game[["admi_risk_year", "driv_m_age", "driv_y_age", "driv_y_add_flg"]].copy()
-        sub_ga["Échantillon"] = "Game"
-        parts.append(sub_ga)
-    df_both = pd.concat(parts, ignore_index=True)
-    df_both = df_both.dropna(subset=["admi_risk_year"]).copy()
-    df_both["Année"] = df_both["admi_risk_year"].astype(int).astype(str)
-    years_sorted = sorted(df_both["admi_risk_year"].astype(int).unique())
-    years_str = [str(y) for y in years_sorted]
-
-    # Panneau A : Conducteur principal (driv_m_age) par année (Train vs Game)
-    ax_a = axes[0, 0]
-    sns.boxplot(
-        data=df_both.dropna(subset=["driv_m_age"]),
-        x="Année",
-        y="driv_m_age",
-        hue="Échantillon",
-        order=years_str,
-        palette={"Train": OKABE_ITO["blue"], "Game": OKABE_ITO["sky"]},
-        width=0.58,
-        fliersize=2.0,
-        boxprops=dict(alpha=0.85, edgecolor="#222222"),
-        ax=ax_a,
+    flags = extract_capping_and_missingness_indicators(
+        train_ds, min_driver_age=min_age, max_driver_age=max_age, max_veh_age=VEHICLE_AGE_CAP,
     )
-    ax_a.axhline(min_age, color=OKABE_ITO["orange"], linestyle="--", lw=1.3, label=f"Borne min ({min_age} ans)")
-    ax_a.axhline(max_age, color=OKABE_ITO["orange"], linestyle=":", lw=1.5, label=f"Borne max ({max_age} ans)")
-    for idx, yr in enumerate(years_sorted):
-        m_tr = float(train_audit[yr]["driv_m_age_mean"]) if yr in train_audit else df_train.loc[df_train["admi_risk_year"] == yr, "driv_m_age"].mean()
-        ax_a.text(
-            idx, 86.2, f"Moy: {m_tr:.1f}",
-            ha="center", va="bottom", fontsize=8, fontweight="bold", color=OKABE_ITO["black"]
-        )
-    ax_a.set_ylim(12, 92)
-    ax_a.set_xlabel("Année de souscription (admi_risk_year)")
-    ax_a.set_ylabel("Âge du conducteur principal (driv_m_age)")
-    ax_a.set_title("A. Distribution de l'âge du conducteur principal par année\n[Stabilité Train vs Game & bornes d'écrêtement 18–80 ans]")
-    ax_a.legend(loc="lower right", ncol=2, fontsize=8)
-    sns.despine(ax=ax_a)
+    for name, arr in flags.items():
+        tables.append(one_way_claims_table(train_ds, name, values=np.asarray(arr, dtype=np.int64)))
+    return tables
 
-    # Panneau B : Conducteur additionnel (driv_y_age) par année (Train vs Game)
-    ax_b = axes[0, 1]
-    df_y_valid = df_both.dropna(subset=["driv_y_age"]).copy()
-    sns.boxplot(
-        data=df_y_valid,
-        x="Année",
-        y="driv_y_age",
-        hue="Échantillon",
-        order=years_str,
-        palette={"Train": OKABE_ITO["green"], "Game": OKABE_ITO["orange"]},
-        width=0.58,
-        fliersize=2.0,
-        boxprops=dict(alpha=0.85, edgecolor="#222222"),
-        ax=ax_b,
-    )
-    ax_b.axhline(min_age, color=OKABE_ITO["purple"], linestyle="--", lw=1.3, label=f"Borne min ({min_age} ans)")
-    ax_b.axhline(max_age, color=OKABE_ITO["purple"], linestyle=":", lw=1.5, label=f"Borne max ({max_age} ans)")
-    for idx, yr in enumerate(years_sorted):
-        if yr in train_audit and int(train_audit[yr]["driv_y_age_observed_count"]) > 0:
-            n_obs = int(train_audit[yr]["driv_y_age_observed_count"])
-            med_y = float(train_audit[yr]["driv_y_age_median"])
-            ax_b.text(
-                idx, 86.2, f"n={n_obs:,}\nMéd:{med_y:.0f}",
-                ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=OKABE_ITO["black"]
-            )
-    ax_b.set_ylim(12, 95)
-    ax_b.set_xlabel("Année de souscription (admi_risk_year)")
-    ax_b.set_ylabel("Âge du second conducteur (driv_y_age)")
-    ax_b.set_title("B. Âge du second conducteur (driv_y_age | driv_y_add_flg = 1)\n[Dérive de médiane : 26 ans en 2021 vs 29–30 ans en 2022–2024]")
-    ax_b.legend(loc="lower right", ncol=2, fontsize=8)
-    sns.despine(ax=ax_b)
 
-    # Panneau C : Évolution des 3 états de driv_y_add_flg (1, 0, NA) par année sur Train
-    ax_c = axes[1, 0]
-    pct_flg1, pct_flgna, pct_cap_m = [], [], []
-    for yr in years_sorted:
-        stats = train_audit[yr]
-        pct_flg1.append(float(stats["driv_y_add_flg_1_pct"]))
-        pct_flgna.append(float(stats["driv_y_add_flg_na_pct"]))
-        pct_cap_m.append(float(stats["driv_m_age_out_of_bounds_pct"]))
-
-    x = np.arange(len(years_sorted))
-    w = 0.26
-    b1 = ax_c.bar(x - w, pct_flg1, width=w, color=OKABE_ITO["green"], edgecolor="#222222", label="Second conducteur déclaré (flg = 1)")
-    b2 = ax_c.bar(x, pct_flgna, width=w, color=OKABE_ITO["orange"], edgecolor="#222222", label="Non renseigné (flg = NA)")
-    b3 = ax_c.bar(x + w, pct_cap_m, width=w, color=OKABE_ITO["purple"], edgecolor="#222222", label=f"driv_m_age hors [{min_age}, {max_age}] (%)")
-
-    for bars in (b1, b2, b3):
-        for b in bars:
-            h = b.get_height()
-            ax_c.text(b.get_x() + b.get_width() / 2, h + 0.4, f"{h:.1f}%", ha="center", va="bottom", fontsize=7.5, fontweight="bold")
-
-    ax_c.set_xticks(x)
-    ax_c.set_xticklabels(years_str)
-    ax_c.set_ylim(0, max(max(pct_flg1), max(pct_flgna)) * 1.38)
-    ax_c.set_xlabel("Année de souscription (admi_risk_year)")
-    ax_c.set_ylabel("Proportion des contrats Train (%)")
-    ax_c.set_title("C. Audit de complétude (driv_y_add_flg) et d'écrêtement par année\n[Rupture de collecte 2021 : 16,9 % NA et 2,1 % de seconds conducteurs]")
-    ax_c.legend(loc="upper left", fontsize=8)
-    sns.despine(ax=ax_c)
-
-    # Panneau D : Répartition de l'exposition par classe d'âge du conducteur principal et par année
-    ax_d = axes[1, 1]
-    df_tr_age = df_train.dropna(subset=["driv_m_age", "admi_risk_year", "admi_risk_exposure"]).copy()
-    df_tr_age["yr_int"] = df_tr_age["admi_risk_year"].astype(int)
-    macro_labels = ["[18, 25)", "[25, 35)", "[35, 50)", "[50, 65)", "[65, 80]", "> 80 ans"]
-    conds = [
-        df_tr_age["driv_m_age"] < 25,
-        (df_tr_age["driv_m_age"] >= 25) & (df_tr_age["driv_m_age"] < 35),
-        (df_tr_age["driv_m_age"] >= 35) & (df_tr_age["driv_m_age"] < 50),
-        (df_tr_age["driv_m_age"] >= 50) & (df_tr_age["driv_m_age"] < 65),
-        (df_tr_age["driv_m_age"] >= 65) & (df_tr_age["driv_m_age"] <= max_age),
-        df_tr_age["driv_m_age"] > max_age,
-    ]
-    df_tr_age["age_group"] = np.select(conds, macro_labels, default="[35, 50)")
-
-    exp_pivot = (
-        df_tr_age.groupby(["yr_int", "age_group"], observed=False)["admi_risk_exposure"]
-        .sum()
-        .unstack(fill_value=0.0)
-        .reindex(columns=macro_labels, fill_value=0.0)
-    )
-    exp_pct = exp_pivot.div(exp_pivot.sum(axis=1), axis=0) * 100.0
-
-    group_colors = [
-        OKABE_ITO["orange"],
-        OKABE_ITO["sky"],
-        OKABE_ITO["blue"],
-        OKABE_ITO["green"],
-        OKABE_ITO["purple"],
-        OKABE_ITO["grey"],
-    ]
-    bottom = np.zeros(len(exp_pct))
-    for col_idx, grp_name in enumerate(macro_labels):
-        vals = exp_pct[grp_name].values
-        ax_d.bar(
-            years_str,
-            vals,
-            bottom=bottom,
-            width=0.55,
-            color=group_colors[col_idx],
-            edgecolor="#222222",
-            linewidth=0.6,
-            label=grp_name,
-        )
-        for yr_i, v in enumerate(vals):
-            if v >= 6.0:
-                ax_d.text(
-                    yr_i,
-                    bottom[yr_i] + v / 2.0,
-                    f"{v:.1f}%",
-                    ha="center",
-                    va="center",
-                    fontsize=8,
-                    fontweight="bold",
-                    color="white" if grp_name in ("[35, 50)", "[50, 65)", "[18, 25)") else "#222222",
-                )
-        bottom += vals
-
-    ax_d.set_ylim(0, 102)
-    ax_d.set_xlabel("Année de souscription (admi_risk_year)")
-    ax_d.set_ylabel("Part de l'exposition annuelle (%)")
-    ax_d.set_title("D. Structure démographique de l'exposition par année (driv_m_age)\n[Progression de la part des 50–80+ ans de 48,1 % à 50,2 %]")
-    ax_d.legend(title="Classe d'âge", bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=8)
-    sns.despine(ax=ax_d)
-
-    fig.suptitle(
-        "Figure 7 : Audit approfondi de l'âge des conducteurs (principal et additionnel) par année (2021–2024)",
-        fontsize=13.5, fontweight="bold", y=0.99,
-    )
-    out_path = os.path.join(out_dir, "fig7_eda_audit_age_conducteurs_annee.png")
-    save_figure(fig, out_path)
+def plot_fig8_one_way(tables: list[GroupedClaimsTable], lambda_hat: float, out_dir: str) -> None:
+    """Grille des fréquences univariées (IC exact 95 %) avec l'exposition en barres."""
+    n = len(tables)
+    ncol = 4
+    nrow = int(np.ceil(n / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(4.6 * ncol, 3.6 * nrow), squeeze=False)
+    plt.subplots_adjust(hspace=0.95, wspace=0.42, top=0.93)
+    for idx, tab in enumerate(tables):
+        ax = axes[idx // ncol, idx % ncol]
+        x = np.arange(len(tab.labels))
+        ax2 = ax.twinx()
+        ax2.bar(x, tab.exposure, color=OKABE_ITO["sky"], alpha=0.35, width=0.7)
+        ax2.set_yticks([])
+        ax.errorbar(x, 100 * tab.frequency,
+                    yerr=[100 * (tab.frequency - tab.freq_ci_low), 100 * (tab.freq_ci_high - tab.frequency)],
+                    fmt="-o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=2, markersize=4, zorder=3)
+        ax.axhline(100 * lambda_hat, color=OKABE_ITO["orange"], lw=1.0, linestyle="--")
+        ax.set_zorder(ax2.get_zorder() + 1)
+        ax.patch.set_visible(False)
+        ax.set_xticks(x)
+        ax.set_xticklabels(tab.labels, rotation=55, ha="right", fontsize=6.8)
+        ax.set_title(tab.variable, fontsize=9.5)
+        ax.set_ylabel("Fréq. (%)", fontsize=8)
+    for idx in range(n, nrow * ncol):
+        axes[idx // ncol, idx % ncol].set_visible(False)
+    save_figure(fig, os.path.join(out_dir, "fig8_eda_frequence_univariee.png"))
 
 
 # ==============================================================================
-# POINT D'ENTRÉE PRINCIPAL
+# EXPORT DES TABLEAUX
+# ==============================================================================
+def export_tables(results: dict[str, object], one_way: list[GroupedClaimsTable], out_dir: str) -> None:
+    """Exporte les tableaux de diagnostics en CSV (séparateur ';', décimale '.') pour le rapport."""
+    tab_dir = os.path.join(out_dir, "tables")
+    os.makedirs(tab_dir, exist_ok=True)
+    audit = results["exposure_audit"]
+    df_exp = pd.DataFrame(audit.table.to_records())
+    df_exp["pearson_share"] = audit.pearson_share
+    df_exp.to_csv(os.path.join(tab_dir, "exposure_bands.csv"), sep=";", index=False, encoding="utf-8")
+    pd.DataFrame([{
+        "lambda_hat": audit.lambda_hat, "phi_pearson_homogeneous": audit.phi_pearson,
+        "beta_log_exposure": audit.beta_log_exposure, "se_beta_log_exposure": audit.se_beta_log_exposure,
+        "deviance_offset": audit.deviance_offset, "deviance_free": audit.deviance_free,
+        "lr_statistic": audit.lr_statistic, "lr_p_value": audit.lr_p_value,
+    }]).to_csv(os.path.join(tab_dir, "exposure_test.csv"), sep=";", index=False, encoding="utf-8")
+    for key in ("year_x_flg_missing_ycf", "year_x_driv_y_add_flg"):
+        pd.DataFrame(results[key].to_records()).to_csv(os.path.join(tab_dir, f"{key}.csv"), sep=";", index=False, encoding="utf-8")
+    pd.DataFrame([r for t in one_way for r in t.to_records()]).to_csv(
+        os.path.join(tab_dir, "one_way_frequency_severity.csv"), sep=";", index=False, encoding="utf-8"
+    )
+    pd.Series(dict(results["inflation_index"]), name="factor").rename_axis("admi_risk_year").to_csv(
+        os.path.join(tab_dir, "severity_inflation_index.csv"), sep=";", encoding="utf-8"
+    )
+    print(f"[SAUVEGARDÉ] tableaux CSV dans {tab_dir}")
+
+
+# ==============================================================================
+# POINT D'ENTRÉE
 # ==============================================================================
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="Génère les 7 figures EDA finales et les diagnostics complémentaires.")
+    parser = argparse.ArgumentParser(description="Génère les 8 figures EDA, les diagnostics et les tableaux CSV.")
     parser.add_argument("--input", "-i", type=str, default="Data/Database.csv", help="Chemin du fichier CSV")
-    parser.add_argument("--outdir", "-o", type=str, default="outputs/figures_eda", help="Dossier de sortie des figures")
+    parser.add_argument("--outdir", "-o", type=str, default="outputs/figures_eda", help="Dossier de sortie")
+    parser.add_argument("--no-index", action="store_true",
+                        help="Ne pas indexer les sévérités pour l'analyse des valeurs extrêmes")
     args = parser.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
@@ -1622,17 +1324,20 @@ def main() -> None:
 
     train_ds, game_ds, df_train, df_game = load_and_filter_train_data(args.input)
     print_yearly_summary(train_ds)
-    print_complementary_eda_diagnostics(train_ds, game_ds, df_train, df_game)
+    results = print_complementary_eda_diagnostics(train_ds, game_ds, df_train, df_game)
+    one_way = compute_one_way_tables(train_ds)
 
     plot_fig1_data_quality(df_train, args.outdir)
     plot_fig2_categorical_temporal(df_train, args.outdir)
     plot_fig3_actuarial_age_profile(df_train, args.outdir)
     plot_fig4_collinearity_and_pca(train_ds, df_train, args.outdir)
-    plot_fig5_severity_and_extremes(train_ds, args.outdir)
-    plot_fig6_spatial_postcode2(df_train, args.outdir)
-    plot_fig7_driver_age_yearly_audit(train_ds, df_train, df_game, args.outdir)
+    plot_fig5_severity_and_extremes(train_ds, args.outdir, None if args.no_index else dict(results["inflation_index"]))
+    plot_fig6_spatial_postcode2(train_ds, args.outdir)
+    plot_fig7_exposure_proportionality(results["exposure_audit"], args.outdir)
+    plot_fig8_one_way(one_way, results["exposure_audit"].lambda_hat, args.outdir)
+    export_tables(results, one_way, args.outdir)
 
-    print(f"\n[TERMINÉ] Les 7 figures EDA finales ont été générées dans './{args.outdir}/'")
+    print(f"\n[TERMINÉ] 8 figures et tableaux CSV générés dans './{args.outdir}/'")
 
 
 if __name__ == "__main__":

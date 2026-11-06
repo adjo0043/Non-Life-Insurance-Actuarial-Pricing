@@ -29,12 +29,16 @@ def _is_finite_real(x: object) -> bool:
 
 
 def _freeze_array(arr: np.ndarray, dtype: type = np.float64) -> np.ndarray:
+    """Renvoie une copie en lecture seule du tableau NumPy."""
     out = np.array(arr, dtype=dtype, copy=True)
     out.flags.writeable = False
     return out
 
 
-def _extract_positive_severities(dataset: PolicyDataset) -> np.ndarray:
+def _extract_positive_severities(
+    dataset: PolicyDataset,
+    inflation_index: Mapping[int, float] | None = None,
+) -> np.ndarray:
     """Extrait les coûts moyens strictement positifs des polices sinistrées."""
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
@@ -48,6 +52,15 @@ def _extract_positive_severities(dataset: PolicyDataset) -> np.ndarray:
     counts = pos_ds.column_array("claim_number")
     amounts = pos_ds.column_array("claim_amount")
     severities = amounts / counts
+    if inflation_index is not None:
+        years = pos_ds.column_array("admi_risk_year").astype(np.int64)
+        missing = sorted(set(int(y) for y in years.tolist()) - set(int(k) for k in inflation_index))
+        if missing:
+            raise ValueError(f"inflation_index has no factor for years {missing}.")
+        factors = np.array([float(inflation_index[int(y)]) for y in years.tolist()])
+        if not np.all(np.isfinite(factors) & (factors > 0.0)):
+            raise ValueError("inflation_index factors must be finite and > 0.")
+        severities = severities * factors
     severities = severities[np.isfinite(severities) & (severities > 0.0)]
     if severities.size == 0:
         raise ValueError("No strictly positive claim severities found.")
@@ -63,12 +76,14 @@ class ExtremeThresholdDiagnostics:
         mean_excess_values: Valeurs d'excès moyen empirique ``e(u) = moyenne(S - u | S > u) >= 0``.
         hill_estimates: Estimations de l'indice de Hill ``xi(u) > 0`` pour chaque seuil.
         recommended_threshold: Seuil d'écrêtement recommandé parmi ``candidate_thresholds``.
+        exceedance_counts: Nombre d'excès ``k(u)`` au-dessus de chaque seuil candidat.
     """
 
     candidate_thresholds: tuple[float, ...]
     mean_excess_values: tuple[float, ...]
     hill_estimates: tuple[float, ...]
     recommended_threshold: float
+    exceedance_counts: tuple[int, ...] = ()
 
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence des tuples de diagnostics et du seuil recommandé."""
@@ -93,6 +108,11 @@ class ExtremeThresholdDiagnostics:
             return False
         if self.recommended_threshold not in self.candidate_thresholds:
             return False
+        if self.exceedance_counts and (
+            len(self.exceedance_counts) != k
+            or not all(isinstance(c, int) and c >= 0 for c in self.exceedance_counts)
+        ):
+            return False
         return True
 
 
@@ -101,21 +121,18 @@ def compute_mean_excess(
     thresholds: Sequence[float] | None = None,
     *,
     min_exceedances: int = 30,
+    inflation_index: Mapping[int, float] | None = None,
 ) -> Mapping[str, np.ndarray]:
     """Calcule la fonction d'excès moyen empirique et son intervalle de confiance à 95 %.
 
-    Filtre strictement les seuils ``u`` ayant au moins ``min_exceedances`` sinistres
-    au-dessus de ``u`` (par défaut ``min_exceedances = 30``).
-
     Args:
         dataset: Jeu de données contenant des sinistres positifs.
-        thresholds: Grille optionnelle de seuils positifs à évaluer. Si None, utilise
-            une grille de quantiles empiriques.
+        thresholds: Grille optionnelle de seuils positifs à évaluer.
         min_exceedances: Nombre minimal d'excès requis au-dessus de ``u`` (par défaut 30).
+        inflation_index: Facteurs d'indexation par exercice (optionnel).
 
     Returns:
-        Dictionnaire en lecture seule contenant les tableaux ``thresholds``, ``mean_excess``,
-        ``ci_lower``, ``ci_upper``, ``ci_half_width`` et ``exceedance_counts``.
+        Dictionnaire en lecture seule contenant ``thresholds``, ``mean_excess`` et intervalles.
 
     Raises:
         TypeError: Si ``dataset`` ou ``min_exceedances`` n'a pas le type attendu.
@@ -127,7 +144,7 @@ def compute_mean_excess(
     if min_exceedances < 1:
         raise ValueError(f"min_exceedances must be >= 1, got {min_exceedances}.")
 
-    severities = np.sort(_extract_positive_severities(dataset))
+    severities = np.sort(_extract_positive_severities(dataset, inflation_index))
 
     if thresholds is None:
         raw_grid = np.unique(np.quantile(severities, np.linspace(0.10, 0.985, 45)))
@@ -150,6 +167,7 @@ def compute_mean_excess(
     ci_low: list[float] = []
     ci_high: list[float] = []
     counts: list[int] = []
+    hill_u: list[float] = []
 
     for u in candidate_u:
         exceed = severities[severities > u] - u
@@ -164,6 +182,7 @@ def compute_mean_excess(
             ci_low.append(m_u - hw)
             ci_high.append(m_u + hw)
             counts.append(k_u)
+            hill_u.append(float(np.mean(np.log(severities[severities > u] / u))))
 
     return MappingProxyType(
         {
@@ -173,6 +192,8 @@ def compute_mean_excess(
             "ci_upper": _freeze_array(np.asarray(ci_high, dtype=np.float64)),
             "ci_half_width": _freeze_array(np.asarray(ci_half, dtype=np.float64)),
             "exceedance_counts": _freeze_array(np.asarray(counts, dtype=np.int64), dtype=np.int64),
+            "hill_at_threshold": _freeze_array(np.asarray(hill_u, dtype=np.float64)),
+            "ci_reliable": _freeze_array(np.asarray(hill_u, dtype=np.float64) < 0.5, dtype=bool),
         }
     )
 
@@ -182,6 +203,7 @@ def compute_hill_estimator(
     *,
     min_k: int = 30,
     max_k: int = 400,
+    inflation_index: Mapping[int, float] | None = None,
 ) -> Mapping[str, np.ndarray]:
     """Calcule l'indice de queue de Hill sur les ``k`` plus grands coûts moyens de sinistres.
 
@@ -209,7 +231,7 @@ def compute_hill_estimator(
     if max_k < min_k:
         raise ValueError(f"max_k must be >= min_k, got max_k={max_k} < min_k={min_k}.")
 
-    s = np.sort(_extract_positive_severities(dataset))
+    s = np.sort(_extract_positive_severities(dataset, inflation_index))
     log_s = np.log(s)
     upper_k = min(max_k, int(s.size) - 1)
 
@@ -290,6 +312,8 @@ def audit_claim_to_value_ratio(
             "max_ratio": float(np.max(ratios)),
             "median_ratio": float(np.median(ratios)),
             "ratios": _freeze_array(ratios),
+            "severities": _freeze_array(severities[valid_mask]),
+            "veh_values": _freeze_array(veh_values[valid_mask]),
         }
     )
 
@@ -299,17 +323,15 @@ def select_extreme_claim_threshold(
     candidate_thresholds: Sequence[float] | None = None,
     *,
     min_exceedances: int = 30,
+    inflation_index: Mapping[int, float] | None = None,
 ) -> ExtremeThresholdDiagnostics:
     """Évalue l'excès moyen et l'estimateur de Hill sur une grille de seuils et recommande un plafond.
 
-    Identifie un seuil de coupure stable (autour des centiles P95 / P99) en respectant la
-    contrainte ``k >= min_exceedances`` (30 sinistres au-dessus du seuil).
-
     Args:
         dataset: Jeu de données contenant des sinistres positifs.
-        candidate_thresholds: Séquence strictement croissante de seuils positifs (en euros).
-            Si None, construit automatiquement une grille de centiles élevés (P80 à P99).
+        candidate_thresholds: Séquence strictement croissante de seuils positifs en euros (optionnel).
         min_exceedances: Nombre minimal d'excès requis pour stabiliser le choix du seuil (30).
+        inflation_index: Facteurs d'indexation par exercice (optionnel).
 
     Returns:
         Objet ExtremeThresholdDiagnostics résumant les indicateurs et le seuil retenu.
@@ -317,7 +339,7 @@ def select_extreme_claim_threshold(
     Raises:
         TypeError: Si ``dataset`` ou ``candidate_thresholds`` n'a pas le type attendu.
         EmptyDatasetError: Si le jeu de données est vide ou ne comporte aucun sinistre positif.
-        ValueError: Si la grille de seuils est vide, non positive ou non strictement croissante.
+        ValueError: Si la grille de seuils est invalide ou si aucun seuil ne respecte ``min_exceedances``.
     """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
@@ -326,7 +348,7 @@ def select_extreme_claim_threshold(
     if isinstance(min_exceedances, bool) or not isinstance(min_exceedances, int) or min_exceedances < 1:
         raise ValueError(f"min_exceedances must be an int >= 1, got {min_exceedances!r}.")
 
-    severities = _extract_positive_severities(dataset)
+    severities = _extract_positive_severities(dataset, inflation_index)
 
     if candidate_thresholds is None:
         q_grid = np.unique(np.quantile(severities, np.linspace(0.80, 0.99, 15)))
@@ -374,9 +396,10 @@ def select_extreme_claim_threshold(
 
     eligible = [idx for idx, k_u in enumerate(exceedance_counts) if k_u >= min_exceedances]
     if not eligible:
-        eligible = [idx for idx, k_u in enumerate(exceedance_counts) if k_u >= 1]
-    if not eligible:
-        eligible = list(range(len(thresholds)))
+        raise ValueError(
+            f"No candidate threshold leaves at least {min_exceedances} exceedances "
+            f"(max k(u) = {max(exceedance_counts)})."
+        )
 
     m = len(thresholds)
     if len(eligible) == 1 or m == 1:
@@ -416,6 +439,7 @@ def select_extreme_claim_threshold(
         mean_excess_values=tuple(mean_excess_list),
         hill_estimates=tuple(hill_list),
         recommended_threshold=float(recommended),
+        exceedance_counts=tuple(int(k) for k in exceedance_counts),
     )
     assert diag._rep_ok()
     return diag
@@ -431,23 +455,20 @@ def _normal_survival(z: float) -> float:
 
 @dataclass(frozen=True)
 class CameronTrivediTestResult:
-    """Résultat du test de surdispersion par régression auxiliaire de Cameron et Trivedi (1990).
-
-    Teste l'hypothèse nulle d'équidispersion de Poisson ``H0 : Var(N_i) = mu_i`` contre
-    l'alternative ``H1 : Var(N_i) = mu_i + alpha * g(mu_i)``, avec ``g(mu_i) = mu_i``
-    (forme ``"linear"``, NB1 / quasi-Poisson) ou ``g(mu_i) = mu_i^2`` (forme ``"quadratic"``, NB2).
+    """Résultat du test de surdispersion par régression auxiliaire de Cameron et Trivedi.
 
     Args:
         form: Spécification de la fonction de variance (``"linear"`` ou ``"quadratic"``).
         n_observations: Nombre d'observations utilisées dans la régression auxiliaire (>= 2).
         alpha_hat: Coefficient de surdispersion estimé ``alpha_hat`` par MCO sans constante.
         std_error: Erreur-type de ``alpha_hat`` (>= 0).
-        t_statistic: Statistique t de Student/asymptotique ``alpha_hat / std_error``.
-        p_value_one_sided: p-valeur unilatérale à droite ``P(Z >= t_statistic)`` (test de surdispersion ``H1 : alpha > 0``).
-        p_value_two_sided: p-valeur bilatérale ``2 * P(Z >= |t_statistic|)`` (test d'équidispersion ``H1 : alpha != 0``).
+        t_statistic: Statistique t ``alpha_hat / std_error``.
+        p_value_one_sided: p-valeur unilatérale à droite ``P(Z >= t_statistic)``.
+        p_value_two_sided: p-valeur bilatérale ``2 * P(Z >= |t_statistic|)``.
         pearson_phi: Estimateur de dispersion de Pearson ``(1 / (n - 1)) * sum((N_i - mu_i)^2 / mu_i)``.
         var_mean_ratio: Ratio empirique ``Var(N) / Mean(N)`` (> 0).
         is_overdispersed: Booléen indiquant le rejet de ``H0`` en faveur d'une surdispersion significative.
+        binary_response: True si ``max(N_i) <= 1`` (cas dégénéré où ``is_overdispersed`` vaut False).
     """
 
     form: str
@@ -460,6 +481,7 @@ class CameronTrivediTestResult:
     pearson_phi: float
     var_mean_ratio: float
     is_overdispersed: bool
+    binary_response: bool = False
 
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence des statistiques du test de Cameron-Trivedi."""
@@ -481,6 +503,8 @@ class CameronTrivediTestResult:
             and _is_finite_real(self.var_mean_ratio)
             and float(self.var_mean_ratio) >= 0.0
             and isinstance(self.is_overdispersed, bool)
+            and isinstance(self.binary_response, bool)
+            and not (self.binary_response and self.is_overdispersed)
         ):
             return False
         return True
@@ -493,16 +517,7 @@ def cameron_trivedi_test(
     form: str = "linear",
     alpha_level: float = 0.05,
 ) -> CameronTrivediTestResult:
-    """Exécute le test de surdispersion de Cameron-Trivedi (1990) sur le comptage de sinistres.
-
-    La régression auxiliaire MCO sans constante s'écrit :
-        ``((N_i - mu_i)^2 - N_i) / mu_i = alpha * (g(mu_i) / mu_i) + u_i``
-    où :
-    - pour ``form="linear"`` (NB1 / quasi-Poisson, ``g(mu_i) = mu_i``), le régresseur vaut ``1`` ;
-    - pour ``form="quadratic"`` (NB2, ``g(mu_i) = mu_i^2``), le régresseur vaut ``mu_i``.
-
-    Si ``mu_hat`` n'est pas fourni, l'espérance de Poisson de référence pondérée par
-    l'exposition est utilisée : ``mu_i = (sum(N) / sum(e)) * e_i``.
+    """Exécute le test de surdispersion de Cameron-Trivedi sur le comptage de sinistres.
 
     Args:
         dataset: Jeu de données contenant au moins 2 polices et un sinistre positif.
@@ -511,14 +526,12 @@ def cameron_trivedi_test(
         alpha_level: Seuil de significativité dans ``(0, 1)`` (par défaut 0.05).
 
     Returns:
-        Objet CameronTrivediTestResult contenant l'estimation ``alpha_hat``, la statistique t,
-        les p-valeurs et les indicateurs de dispersion de Pearson.
+        Objet CameronTrivediTestResult contenant l'estimation ``alpha_hat``, la statistique t et les p-valeurs.
 
     Raises:
         TypeError: Si ``dataset`` ou ``mu_hat`` n'a pas le type attendu.
         EmptyDatasetError: Si ``dataset`` est vide.
-        ValueError: Si ``dataset.size() < 2``, si ``form`` ou ``alpha_level`` est invalide,
-            ou si tous les comptages de sinistres sont nuls.
+        ValueError: Si ``dataset.size() < 2``, si ``form`` ou ``alpha_level`` est invalide ou sans sinistre.
     """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
@@ -567,7 +580,8 @@ def cameron_trivedi_test(
     p_two_sided = float(np.clip(2.0 * _normal_survival(abs(t_stat)), 0.0, 1.0))
     pearson_phi = float(np.sum(((counts - mu) ** 2) / mu) / float(n - 1))
     var_mean_ratio = float(np.var(counts, ddof=1) / np.mean(counts))
-    is_overdispersed = bool(t_stat > 0.0 and p_one_sided < float(alpha_level))
+    binary_response = bool(np.max(counts) <= 1.0)
+    is_overdispersed = bool(t_stat > 0.0 and p_one_sided < float(alpha_level) and not binary_response)
 
     res = CameronTrivediTestResult(
         form=form,
@@ -580,6 +594,7 @@ def cameron_trivedi_test(
         pearson_phi=pearson_phi,
         var_mean_ratio=var_mean_ratio,
         is_overdispersed=is_overdispersed,
+        binary_response=binary_response,
     )
     assert res._rep_ok(), "CameronTrivediTestResult violated representation invariant."
     return res

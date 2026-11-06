@@ -1,21 +1,23 @@
 """Fonctions utilitaires pour lire et nettoyer les valeurs brutes du fichier CSV.
 
-Ce module gère les valeurs manquantes ("NA") et répare les nombres décimaux qui ont
-été altérés par des points de séparation de milliers lors de l'export du fichier CSV
-(par exemple "10.020.533.881" pour une exposition de 1.0020533881).
+Ce module gère les valeurs manquantes et répare les nombres décimaux altérés par des
+points de séparation de milliers lors de l'export CSV (``to_num``, ``no_dots``,
+``reduce_to`` et ``parse_amount``).
 """
 
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Final, Optional
 
 from .exceptions import DataQualityError
 
 __all__ = [
+    "AMOUNT_EXPORT_DECIMALS",
     "NA_TOKENS",
     "is_na",
     "no_dots",
+    "parse_amount",
     "parse_exposure",
     "parse_float",
     "parse_int",
@@ -27,7 +29,13 @@ __all__ = [
     "to_num",
 ]
 
-NA_TOKENS: frozenset[str] = frozenset({"", "NA", "NaN", "NULL", "N/A", "nan", "null"})
+NA_TOKENS: Final[frozenset[str]] = frozenset({"", "NA", "NaN", "NULL", "N/A", "nan", "null"})
+
+# Format d'export observé sur les 16 montants MD corrompus : la chaîne sans points
+# compte exactement (chiffres de la partie entière + 12 décimales). Exemple :
+# "6.803.009.999.999.990" -> 6803009999999990 / 10**12 = 6803.00999999999 -> 6803.01 €.
+AMOUNT_EXPORT_DECIMALS: Final[int] = 12
+_MAX_AMOUNT_INTEGER_DIGITS: Final[int] = 6
 
 
 def is_na(raw: Optional[str]) -> bool:
@@ -36,29 +44,27 @@ def is_na(raw: Optional[str]) -> bool:
 
 
 def to_num(val: Optional[str]) -> Optional[float]:
-    """Convertit une chaîne en nombre flottant ou renvoie None si elle est manquante ou invalide.
+    """Convertit une chaîne en flottant (équivalent de ``as.numeric`` en R).
 
     Args:
         val: Chaîne de caractères brute lue dans le CSV.
 
     Returns:
-        Le flottant correspondant, ou None si la chaîne vaut "", "NA", "NaN", "NULL"
-        ou contient plusieurs points (ex. "444.860.264").
+        Le flottant correspondant, ou None si la chaîne est manquante, non numérique,
+        non finie ou contient plusieurs points (ex. ``"444.860.264"``).
     """
-    if val is None:
+    if is_na(val):
         return None
-    token = val.strip()
-    if token in ("", "NA", "NaN", "NULL") or token in NA_TOKENS:
-        return None
+    assert val is not None
     try:
-        res = float(token)
+        res = float(val.strip())
     except ValueError:
         return None
     return res if math.isfinite(res) else None
 
 
 def no_dots(val: Optional[str]) -> Optional[float]:
-    """Supprime tous les points d'une chaîne puis la convertit en nombre flottant.
+    """Supprime tous les points d'une chaîne puis la convertit en flottant.
 
     Args:
         val: Chaîne de caractères brute.
@@ -75,18 +81,30 @@ def reduce_to(val: Optional[str], limit: float) -> Optional[float]:
     """Ramène un nombre altéré par des points sous une borne supérieure plausible.
 
     Après suppression des points via ``no_dots``, divise la valeur par la plus petite
-    puissance de 10 permettant d'obtenir un résultat inférieur ou égal à ``limit``.
+    puissance de 10 permettant d'obtenir un résultat inférieur ou égal à ``limit``
+    (transposition exacte de ``reduce_to`` du script R).
 
     Args:
         val: Chaîne numérique brute (potentiellement corrompue par plusieurs points).
-        limit: Valeur maximale plausible (ex. 2.0 pour l'exposition, 6.0 pour la longitude).
+        limit: Valeur maximale plausible (> 0), ex. 2.0 pour l'exposition.
 
     Returns:
-        Le nombre flottant corrigé, ou None si la chaîne ne contient pas de nombre valide.
+        Le nombre ramené sous la borne (0.0 si la chaîne vaut zéro), ou None si la chaîne ne contient
+        pas de nombre valide.
+
+    Raises:
+        ValueError: Si ``limit <= 0``.
+        DataQualityError: Si la valeur lue est négative (R renverrait NaN).
     """
+    if not (math.isfinite(limit) and limit > 0.0):
+        raise ValueError(f"limit must be a finite float > 0, got {limit!r}")
     y = no_dots(val)
-    if y is None or y <= 0:
-        return y
+    if y is None:
+        return None
+    if y < 0.0:
+        raise DataQualityError(f"reduce_to: negative value cannot be rescaled ({val!r})")
+    if y == 0.0:
+        return 0.0
     exp = max(math.ceil(math.log10(y / limit)), 0)
     return y / (10**exp)
 
@@ -94,22 +112,21 @@ def reduce_to(val: Optional[str], limit: float) -> Optional[float]:
 def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> float:
     """Lit et répare la durée d'exposition ``admi_risk_exposure``.
 
-    Tente d'abord une lecture directe avec ``to_num``. Si la chaîne contient plusieurs
-    points de milliers (``to_num`` renvoie None), applique ``reduce_to(raw, limit=2.0)``.
+    Tente d'abord ``to_num`` ; si la chaîne contient plusieurs points, applique
+    ``reduce_to(raw, limit=2.0)`` comme le script R.
 
     Args:
         raw: Valeur texte brute de l'exposition.
         field: Nom de la colonne pour les messages d'erreur.
 
     Returns:
-        Durée d'exposition en années-police.
+        Durée d'exposition en années-police (> 0).
 
     Raises:
-        DataQualityError: Si la valeur est manquante ou impossible à convertir.
+        DataQualityError: Si la valeur est manquante, impossible à convertir ou non positive.
     """
     if is_na(raw):
         raise DataQualityError(f"{field}: mandatory number is missing ({raw!r})")
-    assert raw is not None
     exp_val = to_num(raw)
     if exp_val is None:
         exp_val = reduce_to(raw, limit=2.0)
@@ -118,15 +135,49 @@ def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> flo
     return exp_val
 
 
-def parse_int(raw: Optional[str], field: str) -> int:
-    """Convertit une chaîne obligatoire en entier via ``to_num``.
+def parse_amount(
+    raw: Optional[str],
+    field: str,
+    *,
+    repair_export: bool = True,
+) -> Optional[float]:
+    """Lit un montant de sinistre et répare, si demandé, l'export à 12 décimales fixes.
 
     Args:
-        raw: Valeur texte brute.
-        field: Nom de la colonne pour le message d'erreur.
+        raw: Valeur texte brute du montant.
+        field: Nom de la colonne pour les messages d'erreur.
+        repair_export: Si False, renvoie None lorsqu'une chaîne contient plusieurs points.
 
     Returns:
-        L'entier lu.
+        Montant en euros (>= 0.0), ou None si la valeur est manquante.
+
+    Raises:
+        DataQualityError: Si la chaîne est négative, non numérique ou de format invalide.
+    """
+    if is_na(raw):
+        return None
+    assert raw is not None
+    val = to_num(raw)
+    if val is not None:
+        if val < 0.0:
+            raise DataQualityError(f"{field}: negative claim amount ({raw!r})")
+        return val
+    digits = raw.strip().replace(".", "")
+    if not digits.isdigit():
+        raise DataQualityError(f"{field}: not a valid amount ({raw!r})")
+    if not repair_export:
+        return None
+    n_int = len(digits) - AMOUNT_EXPORT_DECIMALS
+    if not (1 <= n_int <= _MAX_AMOUNT_INTEGER_DIGITS):
+        raise DataQualityError(
+            f"{field}: corrupted amount does not match the {AMOUNT_EXPORT_DECIMALS}-decimal "
+            f"export format ({raw!r})"
+        )
+    return round(int(digits) / 10**AMOUNT_EXPORT_DECIMALS, 2)
+
+
+def parse_int(raw: Optional[str], field: str) -> int:
+    """Convertit une chaîne obligatoire en entier via ``to_num``.
 
     Raises:
         DataQualityError: Si la valeur est manquante ou ne représente pas un entier.
@@ -164,13 +215,7 @@ def parse_float(
 ) -> float:
     """Convertit une chaîne obligatoire en flottant via ``to_num`` (et ``reduce_to`` si besoin).
 
-    Args:
-        raw: Valeur texte brute.
-        field: Nom de la colonne.
-        limit: Plafond optionnel utilisé par ``reduce_to`` si la chaîne contient plusieurs points.
-
-    Returns:
-        Nombre flottant validé.
+    Ne pas utiliser pour les montants de sinistres : voir ``parse_amount``.
 
     Raises:
         DataQualityError: Si la valeur est manquante ou invalide.

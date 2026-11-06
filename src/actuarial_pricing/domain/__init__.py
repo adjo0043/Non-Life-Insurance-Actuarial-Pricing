@@ -10,7 +10,6 @@ from .exceptions import (
     UnfittedModelError,
 )
 from .policy import (
-    DEFAULT_CORRUPTED_AMOUNT_CAP,
     EXPOSURE_UPPER_BOUND,
     REQUIRED_COLUMNS,
     PolicyRecord,
@@ -42,7 +41,6 @@ __all__ = [
     # jeu de données
     "PolicyDataset",
     # constantes et utilitaires de nettoyage
-    "DEFAULT_CORRUPTED_AMOUNT_CAP",
     "DRIVER_AGE_CAPPING_BOUNDS",
     "EXPOSURE_UPPER_BOUND",
     "POSTCODE_2DIGITS_RANGE",

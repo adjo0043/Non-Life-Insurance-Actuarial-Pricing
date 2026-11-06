@@ -9,6 +9,7 @@ from typing import Final, Literal, Optional, get_args
 
 from ._parsing import (
     is_na,
+    parse_amount,
     parse_exposure,
     parse_float,
     parse_int,
@@ -30,7 +31,6 @@ from .primitives import (
 )
 
 __all__ = [
-    "DEFAULT_CORRUPTED_AMOUNT_CAP",
     "EXPOSURE_UPPER_BOUND",
     "PolicyRecord",
     "Purpose",
@@ -42,9 +42,6 @@ _PURPOSES: Final[tuple[str, ...]] = get_args(Purpose)
 
 # Une année bissextile vaut 366 / 365.25 ~= 1.00205 années-police.
 EXPOSURE_UPPER_BOUND: Final[float] = 1.01
-
-# Plafond utilisé pour corriger les montants de sinistres matériels corrompus par des points.
-DEFAULT_CORRUPTED_AMOUNT_CAP: Final[float] = 150_000.0
 
 _CLAIM_COLUMNS: Final = ("claim_nb_tpl_md", "claim_amt_cut_tpl_md")
 
@@ -129,17 +126,11 @@ class PolicyRecord(_ValidatedObject):
         return v
 
     @classmethod
-    def from_csv_row(
-        cls,
-        row: Mapping[str, Optional[str]],
-        *,
-        amount_cap: float = DEFAULT_CORRUPTED_AMOUNT_CAP,
-    ) -> "PolicyRecord":
+    def from_csv_row(cls, row: Mapping[str, Optional[str]]) -> "PolicyRecord":
         """Construit un ``PolicyRecord`` à partir d'une ligne brute lue par ``csv.DictReader``.
 
         Args:
             row: Dictionnaire associant chaque nom de colonne à sa valeur texte brute.
-            amount_cap: Plafond pour normaliser les montants de sinistres corrompus.
 
         Returns:
             Instance validée de PolicyRecord.
@@ -179,18 +170,15 @@ class PolicyRecord(_ValidatedObject):
                 vehicle=vehicle,
                 driver=driver,
                 geo_postcode_2digits=geo_postcode_2digits,
-                outcome=cls._parse_outcome(row, purpose, amount_cap),
+                outcome=cls._parse_outcome(row, purpose),
             )
         except DataQualityError as exc:
             raise type(exc)(f"policy id={raw_id}: {exc}") from exc
 
     @staticmethod
-    def _parse_outcome(
-        row: Mapping[str, Optional[str]],
-        purpose: str,
-        amount_cap: float,
-    ) -> Optional[ClaimOutcome]:
-        if purpose == "game" or purpose != "train":
+    def _parse_outcome(row: Mapping[str, Optional[str]], purpose: str) -> Optional[ClaimOutcome]:
+        """Lit et valide le bloc de sinistralité d'une police d'entraînement."""
+        if purpose != "train":
             return None  # force les variables de sinistres à None sur le jeu game
         nb_raw, amt_raw = (_cell(row, c) for c in _CLAIM_COLUMNS)
         missing = [is_na(x) for x in (nb_raw, amt_raw)]
@@ -203,7 +191,7 @@ class PolicyRecord(_ValidatedObject):
             )
         return ClaimOutcome(
             claim_number=parse_int(nb_raw, "claim_nb_tpl_md"),
-            claim_amount=parse_float(amt_raw, "claim_amt_cut_tpl_md", limit=amount_cap),
+            claim_amount=parse_amount(amt_raw, "claim_amt_cut_tpl_md"),  # type: ignore[arg-type]  # non NA ici
         )
 
     @property

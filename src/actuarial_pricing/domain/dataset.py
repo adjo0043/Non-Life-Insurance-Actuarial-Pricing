@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import io
 import math
 import operator
@@ -13,7 +14,7 @@ from typing import Any, Final, Literal, Optional, Union
 import numpy as np
 
 from .exceptions import DataQualityError, EmptyDatasetError
-from .policy import DEFAULT_CORRUPTED_AMOUNT_CAP, REQUIRED_COLUMNS, PolicyRecord
+from .policy import EXPOSURE_UPPER_BOUND, REQUIRED_COLUMNS, PolicyRecord
 from .primitives import DRIVER_AGE_CAPPING_BOUNDS, VEHICLE_AGE_CAP
 
 __all__ = ["PolicyDataset"]
@@ -103,6 +104,29 @@ def _freeze(a: np.ndarray) -> np.ndarray:
     return a
 
 
+# Indicateurs d'origine (avant écrêtement / imputation) pouvant être mis en cache par les
+# transformateurs (DriverAgeCapper, MissingValueImputer) et devant suivre tout découpage.
+_PROPAGATED_INDICATOR_COLUMNS: Final[tuple[str, ...]] = (
+    "flg_missing_ycf",
+    "flg_driv_m_age",
+    "flg_veh_age",
+)
+
+
+def _propagate_indicator_cache(
+    source: "PolicyDataset",
+    target: "PolicyDataset",
+    idx_list: Sequence[int],
+) -> None:
+    """Recopie dans ``target`` les indicateurs mis en cache de ``source`` découpés selon ``idx_list``."""
+    for flg_col in _PROPAGATED_INDICATOR_COLUMNS:
+        cached = source._col_cache.get(flg_col)
+        if cached is not None:
+            target._col_cache[flg_col] = _freeze(
+                np.asarray(cached[list(idx_list)], dtype=np.float64).reshape(-1)
+            )
+
+
 def _readonly_view(a: np.ndarray) -> np.ndarray:
     view = a.view()
     view.flags.writeable = False
@@ -155,14 +179,12 @@ class PolicyDataset:
         delimiter: str = ";",
         *,
         encoding: str = "utf-8",
-        amount_cap: float = DEFAULT_CORRUPTED_AMOUNT_CAP,
     ) -> "PolicyDataset":
         """Charge un jeu de données depuis un fichier CSV.
 
         Args:
             path: Chemin vers le fichier CSV.
             delimiter: Caractère séparateur de colonnes (par défaut ``;``).
-            amount_cap: Plafond pour normaliser les montants de sinistres corrompus.
 
         Returns:
             Jeu de données validé.
@@ -174,22 +196,19 @@ class PolicyDataset:
         """
         path = Path(path)
         with path.open("r", encoding=encoding, newline="") as fh:
-            return cls._from_lines(fh, delimiter, source=str(path), amount_cap=amount_cap)
+            return cls._from_lines(fh, delimiter, source=str(path))
 
     @classmethod
     def from_csv_text(
         cls,
         text: str,
         delimiter: str = ";",
-        *,
-        amount_cap: float = DEFAULT_CORRUPTED_AMOUNT_CAP,
     ) -> "PolicyDataset":
         """Charge un jeu de données depuis une chaîne de caractères au format CSV.
 
         Args:
             text: Contenu CSV complet avec ligne d'en-tête.
             delimiter: Séparateur de colonnes.
-            amount_cap: Plafond pour normaliser les montants de sinistres corrompus.
 
         Returns:
             Jeu de données validé.
@@ -199,7 +218,7 @@ class PolicyDataset:
             DataQualityError: Si les données sont invalides.
         """
         return cls._from_lines(
-            io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter, source="<text>", amount_cap=amount_cap
+            io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter, source="<text>"
         )
 
     @classmethod
@@ -209,10 +228,7 @@ class PolicyDataset:
         delimiter: str,
         *,
         source: str,
-        amount_cap: float,
     ) -> "PolicyDataset":
-        if not (isinstance(amount_cap, (int, float)) and not isinstance(amount_cap, bool) and amount_cap > 0):
-            raise ValueError(f"amount_cap must be > 0, got {amount_cap!r}")
         reader = csv.DictReader(lines, delimiter=delimiter)
         if reader.fieldnames is not None:
             reader.fieldnames = [c.lstrip("\ufeff") for c in reader.fieldnames]
@@ -230,7 +246,7 @@ class PolicyDataset:
             if None in row or any(v is None for v in row.values()):
                 raise DataQualityError(f"{source}:{line}: expected {len(header)} fields")
             try:
-                rec = PolicyRecord.from_csv_row(row, amount_cap=float(amount_cap))
+                rec = PolicyRecord.from_csv_row(row)
             except DataQualityError as exc:
                 raise type(exc)(f"{source}:{line}: {exc}") from exc
             first = seen.setdefault(rec.policy_id, line)
@@ -291,23 +307,42 @@ class PolicyDataset:
         game_idx = [i for i, r in enumerate(self._records) if r.purpose == "game"]
         train_ds = PolicyDataset._from_trusted([self._records[i] for i in train_idx])
         game_ds = PolicyDataset._from_trusted([self._records[i] for i in game_idx])
-        for flg_col in ("flg_missing_ycf", "flg_driv_m_age"):
-            if flg_col in self._col_cache:
-                base_flg = self._col_cache[flg_col]
-                train_ds._col_cache[flg_col] = _freeze(np.asarray(base_flg[train_idx], dtype=np.float64))
-                game_ds._col_cache[flg_col] = _freeze(np.asarray(base_flg[game_idx], dtype=np.float64))
+        _propagate_indicator_cache(self, train_ds, train_idx)
+        _propagate_indicator_cache(self, game_ds, game_idx)
         return train_ds, game_ds
 
+    def with_exposure(self, value: float = 1.0) -> "PolicyDataset":
+        """Renvoie une copie dont toutes les polices ont l'exposition ``value`` (par défaut 1 an).
+
+        Sert à prédire la fréquence annuelle ``lambda(x_i)`` d'un modèle de fréquence. Les
+        indicateurs d'origine mis en cache (``flg_*``) sont conservés.
+
+        Args:
+            value: Exposition commune, dans ``(0, EXPOSURE_UPPER_BOUND]``.
+
+        Returns:
+            Nouveau PolicyDataset.
+
+        Raises:
+            ValueError: Si ``value`` est hors de ``(0, EXPOSURE_UPPER_BOUND]``.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 < value <= EXPOSURE_UPPER_BOUND):
+            raise ValueError(f"value must be a float in (0, {EXPOSURE_UPPER_BOUND}], got {value!r}")
+        records = [dataclasses.replace(r, admi_risk_exposure=float(value)) for r in self._records]
+        result = PolicyDataset._from_trusted(records)
+        _propagate_indicator_cache(self, result, range(len(self._records)))
+        return result
+
     def filter_positive_claims(self) -> "PolicyDataset":
-        """Renvoie le sous-ensemble des polices ayant au moins un sinistre (nb_sinistres >= 1)."""
+        """Renvoie le sous-ensemble des polices ayant au moins un sinistre (nb_sinistres >= 1).
+
+        Les indicateurs d'origine mis en cache (``flg_missing_ycf``, ``flg_driv_m_age``,
+        ``flg_veh_age``) sont découpés et propagés vers le nouveau jeu de données.
+        """
         idx = self._get_positive_claim_indices()
         idx_list = idx.tolist()
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
-        for flg_col in ("flg_missing_ycf", "flg_driv_m_age"):
-            if flg_col in self._col_cache:
-                ds._col_cache[flg_col] = _freeze(
-                    np.asarray(self._col_cache[flg_col][idx_list], dtype=np.float64)
-                )
+        _propagate_indicator_cache(self, ds, idx_list)
         return ds
 
     def subset_by_indices(self, indices: Sequence[int]) -> "PolicyDataset":
@@ -341,11 +376,7 @@ class PolicyDataset:
         if len(set(idx_list)) != len(idx_list):
             raise ValueError("indices must be unique")
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
-        for flg_col in ("flg_missing_ycf", "flg_driv_m_age"):
-            if flg_col in self._col_cache:
-                ds._col_cache[flg_col] = _freeze(
-                    np.asarray(self._col_cache[flg_col][idx_list], dtype=np.float64)
-                )
+        _propagate_indicator_cache(self, ds, idx_list)
         return ds
 
     def size(self) -> int:
