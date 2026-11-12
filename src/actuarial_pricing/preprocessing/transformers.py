@@ -23,11 +23,13 @@ from actuarial_pricing.domain.primitives import (
 )
 
 __all__ = [
+    "QuantileClipper",
     "UNSEEN_CATEGORY_TOKEN",
     "CategoryHarmonizer",
     "DriverAgeCapper",
     "FeatureTransformer",
     "MissingValueImputer",
+    "UpperBoundCapper",
     "extract_capping_and_missingness_indicators",
     "extract_flg_driv_m_age",
     "extract_flg_missing_ycf",
@@ -154,6 +156,163 @@ _FALLBACK_NUMERIC_COLUMNS: Final[tuple[str, ...]] = (
     "veh_seats",
     "cont_seniority",
 )
+
+
+# Variables que UpperBoundCapper sait plafonner, avec la partie de la police qui les porte.
+_CAPPABLE_FEATURES: Final[Mapping[str, Optional[str]]] = MappingProxyType({"veh_age": "vehicle", "cont_seniority": None})
+
+
+@dataclass(frozen=True)
+class UpperBoundCapper(FeatureTransformer):
+    """Transformateur qui plafonne des variables entières à une borne supérieure.
+
+    Les indicateurs d'origine (``flg_veh_age`` notamment) sont calculés avant le plafonnement
+    et conservés, si bien que l'information "au-delà de la borne" n'est pas perdue.
+
+    Args:
+        bounds: Borne supérieure de chaque variable plafonnée (``veh_age`` et ``cont_seniority``).
+    """
+
+    bounds: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({"veh_age": VEHICLE_AGE_CAP}))
+    _is_fitted: bool = False
+
+    def __post_init__(self) -> None:
+        """Fige les bornes en lecture seule."""
+        if isinstance(self.bounds, Mapping) and not isinstance(self.bounds, MappingProxyType):
+            object.__setattr__(self, "bounds", MappingProxyType(dict(self.bounds)))
+        if not self._rep_ok():
+            raise ValueError(f"bounds must map {sorted(_CAPPABLE_FEATURES)} to integers >= 0, got {dict(self.bounds)!r}")
+
+    def _rep_ok(self) -> bool:
+        """Chaque variable est plafonnable et chaque borne est un entier positif."""
+        return isinstance(self.bounds, Mapping) and len(self.bounds) > 0 and all(
+            k in _CAPPABLE_FEATURES and isinstance(v, int) and not isinstance(v, bool) and v >= 0 for k, v in self.bounds.items()
+        )
+
+    def _fit_impl(self, dataset: PolicyDataset) -> Self:
+        """Marque le transformateur comme ajusté (les bornes sont fixées à l'avance)."""
+        return dataclasses.replace(self, _is_fitted=True)
+
+    def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
+        """Plafonne les variables et conserve l'indicateur d'âge du véhicule calculé avant plafonnement.
+
+        Args:
+            dataset: Jeu de données non vide à transformer.
+
+        Returns:
+            Nouveau PolicyDataset plafonné.
+        """
+        pre_flg_veh = dataset._col_cache.get("flg_veh_age")
+        if pre_flg_veh is None:
+            pre_flg_veh = extract_flg_veh_age(dataset)
+        result = super().transform_dataset(dataset)
+        result._col_cache["flg_veh_age"] = pre_flg_veh
+        return result
+
+    def transform_record(self, record: PolicyRecord) -> PolicyRecord:
+        """Renvoie la police avec ses variables ramenées sous leur borne.
+
+        Args:
+            record: Police à transformer.
+
+        Returns:
+            Police plafonnée (la même instance si rien ne change).
+        """
+        if not isinstance(record, PolicyRecord):
+            raise TypeError(f"record must be a PolicyRecord, got {type(record).__name__}")
+        out = record
+        for feature, bound in self.bounds.items():
+            part = _CAPPABLE_FEATURES[feature]
+            holder = out if part is None else getattr(out, part)
+            value = getattr(holder, feature)
+            if value is None or value <= bound:
+                continue
+            if part is None:
+                out = dataclasses.replace(out, **{feature: bound})
+            else:
+                out = dataclasses.replace(out, **{part: dataclasses.replace(holder, **{feature: bound})})
+        return out
+
+
+_CLIPPABLE_VEHICLE_FEATURES: Final[tuple[str, ...]] = ("veh_power", "veh_value", "veh_weight")
+
+
+@dataclass(frozen=True)
+class QuantileClipper(FeatureTransformer):
+    """Transformateur qui ramène des caractéristiques du véhicule entre deux quantiles.
+
+    Les quantiles sont appris sur l'échantillon d'ajustement seul. Une valeur sous le quantile
+    bas, comme un poids ou une puissance nuls, prend la valeur de ce quantile ; une valeur
+    au-dessus du quantile haut prend la valeur du quantile haut.
+
+    Args:
+        features: Variables traitées, parmi ``veh_power``, ``veh_value`` et ``veh_weight``.
+        lower: Niveau du quantile bas, dans [0, 0.5[.
+        upper: Niveau du quantile haut, dans ]0.5, 1].
+    """
+
+    features: tuple[str, ...] = _CLIPPABLE_VEHICLE_FEATURES
+    lower: float = 0.005
+    upper: float = 0.995
+    _bounds: Optional[Mapping[str, tuple[float, float]]] = None
+    _is_fitted: bool = False
+
+    def __post_init__(self) -> None:
+        """Vérifie les paramètres."""
+        if not self._rep_ok():
+            raise ValueError(f"invalid QuantileClipper: features={self.features!r}, lower={self.lower!r}, upper={self.upper!r}")
+
+    def _rep_ok(self) -> bool:
+        """Variables connues et sans doublon, niveaux ordonnés, bornes présentes une fois ajusté."""
+        ok = (isinstance(self.features, tuple) and len(self.features) > 0 and len(set(self.features)) == len(self.features)
+              and all(f in _CLIPPABLE_VEHICLE_FEATURES for f in self.features)
+              and isinstance(self.lower, float) and isinstance(self.upper, float) and 0.0 <= self.lower < 0.5 < self.upper <= 1.0)
+        if ok and self._is_fitted:
+            ok = self._bounds is not None and set(self._bounds) == set(self.features) and all(lo <= hi for lo, hi in self._bounds.values())
+        return ok
+
+    @property
+    def bounds(self) -> Mapping[str, tuple[float, float]]:
+        """Bornes apprises, par variable.
+
+        Raises:
+            UnfittedModelError: Si le transformateur n'est pas ajusté.
+        """
+        if not self._is_fitted or self._bounds is None:
+            raise UnfittedModelError("QuantileClipper must be fitted before reading its bounds")
+        return self._bounds
+
+    def _fit_impl(self, dataset: PolicyDataset) -> Self:
+        """Apprend les deux quantiles de chaque variable sur l'échantillon d'ajustement."""
+        bounds = {}
+        for feature in self.features:
+            values = np.asarray(dataset.column_array(feature), dtype=np.float64)
+            values = values[np.isfinite(values)]
+            if values.size == 0:
+                raise EmptyDatasetError(f"no finite value for {feature}")
+            bounds[feature] = (float(np.quantile(values, self.lower)), float(np.quantile(values, self.upper)))
+        return dataclasses.replace(self, _bounds=MappingProxyType(bounds), _is_fitted=True)
+
+    def transform_record(self, record: PolicyRecord) -> PolicyRecord:
+        """Renvoie la police avec ses caractéristiques ramenées entre les bornes apprises.
+
+        Args:
+            record: Police à transformer.
+
+        Returns:
+            Police corrigée (la même instance si rien ne change).
+        """
+        if not isinstance(record, PolicyRecord):
+            raise TypeError(f"record must be a PolicyRecord, got {type(record).__name__}")
+        vehicle, changes = record.vehicle, {}
+        for feature, (lo, hi) in self.bounds.items():
+            value = getattr(vehicle, feature)
+            if value is None or not math.isfinite(value):
+                continue
+            clipped = min(max(value, lo), hi)
+            if clipped != value:
+                changes[feature] = type(value)(clipped)
+        return record if not changes else dataclasses.replace(record, vehicle=dataclasses.replace(vehicle, **changes))
 
 
 @dataclass(frozen=True)

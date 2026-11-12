@@ -5,6 +5,7 @@ from .frequency import (
     GAMFrequencyModel,
     GBMFrequencyModel,
     NeuralNetFrequencyModel,
+    PoissonGAMFrequencyModel,
     PoissonGLMFrequencyModel,
     RandomForestFrequencyModel,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "GammaGLMSeverityModel",
     "NeuralNetFrequencyModel",
     "NeuralNetSeverityModel",
+    "PoissonGAMFrequencyModel",
     "PoissonGLMFrequencyModel",
     "RandomForestFrequencyModel",
     "RandomForestSeverityModel",

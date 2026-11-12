@@ -129,6 +129,12 @@ def _normalize_kept_category_levels(
     return MappingProxyType(normalized)
 
 
+def _scaled_rank(x: np.ndarray) -> int:
+    """Rang de la matrice de design, chaque colonne non nulle étant ramenée à une norme de 1."""
+    norms = np.linalg.norm(x, axis=0)
+    return int(np.linalg.matrix_rank(x / np.where(norms > 0.0, norms, 1.0)))
+
+
 def _level_totals(str_vals: Sequence[str], exposures: np.ndarray) -> tuple[dict[str, float], dict[str, int]]:
     """Calcule l'exposition cumulée et l'effectif de chaque modalité."""
     exp_by_lvl: dict[str, float] = {}
@@ -317,7 +323,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             max_iter: Nombre maximal d'itérations (>= 1).
             tol: Tolérance de convergence (> 0.0).
             include_risk_year: Si True, inclut ``admi_risk_year`` comme contrôle temporel.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
+            reference_prediction_year: Exercice appliqué en prédiction aux exercices absents de l'apprentissage.
             base_model: Modèle d'une phase précédente utilisé en offset.
             include_interactions: Si True, ajoute les interactions par défaut.
             interaction_terms: Paires ``(var1, var2)`` d'interactions à inclure.
@@ -328,6 +334,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
 
         Raises:
             ValueError: Si un hyperparamètre est hors bornes.
+            NotImplementedError: Si l1_ratio est strictement positif.
         """
         resolved_features: Optional[Sequence[str]]
         if features is None and base_model is None and isinstance(phase, ModelingPhase):
@@ -373,7 +380,9 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         self._backend = None
         self.dispersion = None
         if not self._rep_ok():
-            raise ValueError("Invalid hyperparameters for PoissonGLMFrequencyModel")
+            raise ValueError(f"Invalid hyperparameters for {type(self).__name__}")
+        if self._l1_ratio > 0.0:
+            raise NotImplementedError("l1_ratio > 0 is not implemented: only the L2 penalty is used")
         assert self._rep_ok()
 
     @property
@@ -845,7 +854,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         se_poisson: Optional[np.ndarray] = None
 
         # Ajustement via statsmodels.api.GLM lorsque le problème est non pénalisé et de plein rang
-        if self._alpha == 0.0 and n > p and int(np.linalg.matrix_rank(X.T @ X)) == p:
+        if self._alpha == 0.0 and n > p and _scaled_rank(X) == p:
             try:
                 glm_mod = sm.GLM(
                     y,
@@ -890,8 +899,9 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         deviance = float(max(0.0, 2.0 * np.sum(dev_terms - (y - mu_hat))))
         mean_deviance = float(deviance / max(n, 1))
 
-        exposures = self._exposure(prepared_dataset)
-        mu_0 = np.clip(exposures * (float(np.sum(y)) / max(float(np.sum(exposures)), 1e-12)), 1e-12, None)
+        # Le modèle nul garde le même offset que le modèle ajusté et n'estime qu'une constante
+        exp_offset = np.exp(np.clip(offset, -30.0, 30.0))
+        mu_0 = np.clip(exp_offset * (float(np.sum(y)) / max(float(np.sum(exp_offset)), 1e-12)), 1e-12, None)
         null_terms = np.zeros(n, dtype=np.float64)
         null_terms[pos_mask] = y[pos_mask] * np.log(y[pos_mask] / mu_0[pos_mask])
         null_deviance = float(max(0.0, 2.0 * np.sum(null_terms - (y - mu_0))))
@@ -1012,7 +1022,9 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         se_qp: np.ndarray = self._backend["std_errors_quasipoisson"]
         pval_qp: np.ndarray = self._backend["p_values_quasipoisson"]
         se_ci = se_qp if use_quasipoisson else se_p
-        z_crit = 1.959963984540054
+        # Quantile de Student en Quasi-Poisson, comme pour les p-valeurs ; quantile normal sinon.
+        df_resid = float(self._backend.get("df_resid", np.inf))
+        z_crit = float(scipy.stats.t.ppf(0.975, df=df_resid)) if use_quasipoisson else 1.959963984540054
         ci_low = np.exp(np.clip(beta - z_crit * se_ci, -30.0, 30.0))
         ci_high = np.exp(np.clip(beta + z_crit * se_ci, -30.0, 30.0))
         return pd.DataFrame(
@@ -1067,7 +1079,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
 
         Raises:
             UnfittedModelError: Si l'un des deux modèles n'est pas entraîné.
-            TypeError: Si ``larger_model`` n'est pas un PoissonGLMFrequencyModel.
+            TypeError: Si ``larger_model`` n'est pas un GLM non pénalisé par des splines.
+            ValueError: Si les deux modèles ne sont pas ajustés sur les mêmes polices.
         """
         if not isinstance(larger_model, PoissonGLMFrequencyModel):
             raise TypeError(
@@ -1075,6 +1088,10 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             )
         if not self._is_fitted or self._backend is None or not larger_model._is_fitted or larger_model._backend is None:
             raise UnfittedModelError("Both models must be fitted before calling compare_nested()")
+        if larger_model._backend.get("edf_total") is not None:
+            raise TypeError("larger_model is a penalized GAM: compare models by cross-validation or AIC instead")
+        if int(self._backend["n_obs"]) != int(larger_model._backend["n_obs"]):
+            raise ValueError("both models must be fitted on the same policies")
 
         delta_df = float(larger_model._backend["df_model"] - self._backend["df_model"])
         delta_deviance = float(self._backend["deviance"] - larger_model._backend["deviance"])

@@ -1,6 +1,6 @@
 # Architecture du Projet de Tarification Non-Vie
 
-Ce document décrit l'architecture du package `actuarial_pricing` et l'organisation du pipeline de tarification automobile, depuis la lecture et le nettoyage de `Data/Database.csv` jusqu'à la prédiction de la prime pure finale.
+Ce document décrit l'architecture du package `actuarial_pricing` et l'organisation du pipeline de tarification automobile, depuis la lecture et le nettoyage de `Data/sample_auto_ulb.csv` jusqu'à la prédiction de la prime pure finale.
 
 ---
 
@@ -9,7 +9,7 @@ Ce document décrit l'architecture du package `actuarial_pricing` et l'organisat
 Le pipeline de tarification suit cinq étapes successives :
 
 1. **Chargement et nettoyage du CSV (`domain/_parsing.py`, `domain/policy.py`, `domain/dataset.py`)** :
-   - Lecture des 170 318 polices de `Data/Database.csv` (127 745 contrats d'entraînement `train` observés entre 2021 et 2024 et 42 573 contrats d'évaluation `game`).
+   - Lecture des 170 318 polices de `Data/sample_auto_ulb.csv` (127 745 contrats d'entraînement `train` observés entre 2021 et 2024 et 42 573 contrats d'évaluation `game`).
    - Réparation automatique des nombres décimaux altérés par des points de séparation de milliers grâce aux fonctions `to_num`, `no_dots` et `reduce_to` (notamment `admi_risk_exposure` avec `limit=2.0`).
    - Normalisation du code postal `geo_postcode_2digits` sur 2 chiffres (`6000 -> 60`).
    - Forçage systématique de `outcome = None` pour toutes les lignes où `purpose == "game"`.
@@ -17,12 +17,12 @@ Le pipeline de tarification suit cinq étapes successives :
    - Découpage en deux sous-ensembles `train_ds` et `game_ds` via `split_by_purpose()`.
    - Identification automatique des variables explicatives constantes ou entièrement manquantes via `degenerate_columns()`.
 3. **Prétraitement et analyse exploratoire (`preprocessing/` et `analytics/`)** :
-   - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), regroupement des modalités catégorielles jamais vues à l'entraînement (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf`.
+   - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), plafonnement entier supérieur (`UpperBoundCapper`), écrêtement par quantiles des variables véhicule (`QuantileClipper`), regroupement des modalités catégorielles rares ou inconnues (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf`.
    - Étude des dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`, `select_extreme_claim_threshold`).
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
-   - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)`.
+   - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (GLM, GAM, Forêt aléatoire, GBM, Réseau de neurones, CANN).
    - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number`.
-   - Évaluation hors échantillon par validation croisée (`cross_validate_model`) et stabilité temporelle (`evaluate_temporal_stability`).
+   - Évaluation hors échantillon par validation croisée (`cross_validate_model`, `out_of_fold_predictions`), mesures de lift (`modeling/lift.py`) et stabilité temporelle (`evaluate_temporal_stability`).
 5. **Calcul de la prime pure et de la prime technique (`pricing/tariff.py`)** :
    - Assemblage des prédictions de fréquence et de sévérité dans `TechnicalTariffEngine` selon la formule `prime_pure = frequence * severite` (avec prise en charge optionnelle d'une couche de grands sinistres et d'un facteur de calibration global).
 
@@ -38,7 +38,7 @@ src/actuarial_pricing/
 │   └── dataset.py           # PolicyDataset (collection de polices et vues NumPy)
 ├── preprocessing/           # Transformateurs de variables explicatives
 │   ├── __init__.py
-│   └── transformers.py      # DriverAgeCapper, CategoryHarmonizer, MissingValueImputer
+│   └── transformers.py      # DriverAgeCapper, UpperBoundCapper, QuantileClipper, CategoryHarmonizer, MissingValueImputer
 ├── analytics/               # Analyse exploratoire et valeurs extrêmes
 │   ├── __init__.py
 │   ├── exposure.py          # Proportionnalité à l'exposition, analyses univariées et croisements annuels
@@ -47,15 +47,18 @@ src/actuarial_pricing/
 ├── modeling/                # Modélisation de la fréquence et de la sévérité
 │   ├── __init__.py
 │   ├── base.py              # ActuarialModel, FrequencyModel, SeverityModel, phases
-│   ├── validation.py        # Validation croisée et stabilité temporelle
+│   ├── validation.py        # Validation croisée, prédictions hors pli et stabilité temporelle
+│   ├── lift.py              # Courbes de concentration/Lorenz, ICC, ILC, ABC et Gini (ordonné)
 │   ├── frequency/           # Dossier Étudiant 1 : Modèles de fréquence
 │   │   ├── __init__.py
+│   │   ├── _tree_features.py # Préparation commune et dépendance partielle pour les arbres
 │   │   ├── baseline.py      # BaselineExposureFrequencyModel (fonctionnel)
-│   │   ├── glm.py           # PoissonGLMFrequencyModel (implémenté et fonctionnel)
-│   │   ├── gam.py           # GAMFrequencyModel (squelette à compléter)
-│   │   ├── random_forest.py # RandomForestFrequencyModel (squelette à compléter)
-│   │   ├── gbm.py           # GBMFrequencyModel (squelette à compléter)
-│   │   └── neural_net.py    # NeuralNetFrequencyModel (squelette à compléter)
+│   │   ├── glm.py           # PoissonGLMFrequencyModel (fonctionnel)
+│   │   ├── gam.py           # PoissonGAMFrequencyModel / GAMFrequencyModel (fonctionnel)
+│   │   ├── random_forest.py # PoissonRandomForestFrequencyModel / RandomForestFrequencyModel (fonctionnel)
+│   │   ├── gbm.py           # GBMFrequencyModel (fonctionnel)
+│   │   ├── neural_network.py # PoissonNeuralNetworkFrequencyModel / NeuralNetFrequencyModel (fonctionnel)
+│   │   └── cann.py          # CANNFrequencyModel (fonctionnel)
 │   ├── severity/            # Dossier Étudiant 2 : Modèles de sévérité
 │   │   ├── __init__.py
 │   │   ├── baseline.py      # BaselineMeanSeverityModel (fonctionnel)
@@ -64,7 +67,7 @@ src/actuarial_pricing/
 │   │   ├── random_forest.py # RandomForestSeverityModel (squelette à compléter)
 │   │   ├── gbm.py           # GBMSeverityModel (squelette à compléter)
 │   │   └── neural_net.py    # NeuralNetSeverityModel (squelette à compléter)
-│   └── families.py          # Façade ré-exportant les 12 classes de modèles
+│   └── families.py          # Façade ré-exportant les classes de modèles
 └── pricing/                 # Assemblage du tarif technique
     ├── __init__.py
     └── tariff.py            # TechnicalTariffEngine
@@ -119,6 +122,8 @@ La classe `PolicyDataset` stocke une collection ordonnée de `PolicyRecord` sans
 Les transformateurs héritent de `FeatureTransformer`. Ils s'ajustent uniquement sur les données d'entraînement via `fit(train_ds)` et produisent un nouveau `PolicyDataset` via `transform_dataset(dataset)` :
 
 - **`DriverAgeCapper(min_age=18, max_age=80)`** : ramène l'âge du conducteur principal (`driv_m_age`) et du jeune conducteur éventuel (`driv_y_age`) dans l'intervalle `[18, 80]`.
+- **`UpperBoundCapper(bounds={"veh_age": 25})`** : plafonne des variables entières (`veh_age`, `cont_seniority`) à une borne supérieure tout en conservant l'indicateur d'origine (`flg_veh_age`).
+- **`QuantileClipper(lower_q=0.005, upper_q=0.995)`** : écrête `veh_power`, `veh_value` et `veh_weight` entre les quantiles appris sur l'échantillon d'entraînement.
 - **`CategoryHarmonizer(min_exposure=0.0, min_frequency=0.0, min_count=1)`** : enregistre l'ensemble des modalités suffisamment fréquentes observées à l'entraînement pour `veh_make`, `veh_fuel`, `veh_type` et `veh_use`. Lors de la transformation, toute modalité rare ou inconnue est remplacée par `"_OTHER_OR_UNSEEN_"`.
 - **`MissingValueImputer()`** : calcule sur l'échantillon d'entraînement la médiane des années sans sinistre (`veh_years_claim_free`) et de l'âge du jeune conducteur (`driv_y_age` conditionnellement à `driv_y_add_flg == 1`), puis remplace les valeurs manquantes tout en conservant intact l'indicateur `flg_missing_ycf` calculé avant imputation.
 - **Indicateurs de plafonnement et de valeurs manquantes** : les fonctions `extract_flg_driv_m_age`, `extract_flg_veh_age`, `extract_flg_missing_ycf` et `extract_capping_and_missingness_indicators` fournissent les variables indicatrices binaires `0.0 / 1.0` associées aux valeurs extrêmes (`driv_m_age` hors `[18, 80]`, `veh_age > 25`) ou manquantes.
@@ -164,18 +169,19 @@ Les modèles peuvent également recevoir un `base_model` entraîné lors d'une p
 
 ### 4.3 Répartition des Fichiers entre les Deux Étudiants
 
-Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement indépendants pour éviter tout conflit Git. Les deux modèles de référence (`baseline.py`) ainsi que le GLM de fréquence (`frequency/glm.py`) sont déjà implémentés et fonctionnels ; les 9 autres fichiers sont des squelettes propres (`< 120` lignes) où il suffit de compléter `_fit_impl` et `_predict_impl` :
+Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement indépendants pour éviter tout conflit Git. L'ensemble des modèles de fréquence ainsi que le modèle de référence de sévérité sont implémentés et fonctionnels :
 
 | Famille de modèle | Étudiant 1 : `modeling/frequency/` | Étudiant 2 : `modeling/severity/` | État actuel |
 | :--- | :--- | :--- | :--- |
 | **Modèle de référence** | `baseline.py` (`BaselineExposureFrequencyModel`) | `baseline.py` (`BaselineMeanSeverityModel`) | Fonctionnel (Fréquence & Sévérité) |
-| **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (`frequency/glm.py`) / Squelette (`severity/glm.py`) |
-| **GAM** | `gam.py` (`GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Squelette à compléter |
-| **Forêt aléatoire** | `random_forest.py` (`RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Squelette à compléter |
-| **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Squelette à compléter |
-| **Réseau de neurones** | `neural_net.py` (`NeuralNetFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Squelette à compléter |
+| **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **GAM** | `gam.py` (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **Réseau de neurones** | `neural_network.py` (`PoissonNeuralNetworkFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **CANN (combiné)** | `cann.py` (`CANNFrequencyModel`) | - | Fonctionnel (Fréquence) |
 
-Le fichier `modeling/families.py` est une simple façade de ré-export regroupant ces 12 classes.
+Le fichier `modeling/families.py` est une façade de ré-export regroupant ces classes de modèles.
 
 ### 4.4 Modèle GLM de Fréquence (`PoissonGLMFrequencyModel`)
 
@@ -221,10 +227,12 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
 - **Déviances théoriques** :
   - `_poisson_deviance` : déviance unitaire moyenne de Poisson sur le nombre de sinistres.
   - `_gamma_deviance` : déviance unitaire moyenne Gamma pondérée par le nombre de sinistres sur le coût moyen.
-- **Validation croisée étanche (`cross_validate_model`)** :
+- **Validation croisée étanche et prédictions hors pli (`cross_validate_model`, `out_of_fold_predictions`)** :
   - Prend en charge deux stratégies : K-fold stratifié par sinistre et année (`"stratified_kfold"`) ou découpage temporel séquentiel (`"forward_temporal"`).
   - Ajuste les transformateurs (`FeatureTransformer`) **uniquement sur le pli d'entraînement** de chaque itération, garantissant l'absence totale de fuite d'information.
-  - Renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`).
+  - Renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`) ou le vecteur des prédictions hors pli aligné sur le portefeuille.
+- **Mesures de lift (`modeling/lift.py`)** :
+  - Calcule les courbes de concentration et de Lorenz pondérées par l'exposition (`lift_curves`, `lift_summary`), leurs intégrales (`ICC`, `ILC`, `ABC`), l'indice de Gini, la courbe de Lorenz ordonnée et le Gini ordonné (`ordered_lorenz`, `ordered_gini`) ainsi que les intervalles de confiance par bootstrap apparié (`bootstrap_lift`).
 - **Stabilité temporelle (`evaluate_temporal_stability`)** :
   - Ajuste le modèle sur une ou plusieurs années d'exercice de référence et mesure la dérive des prédictions et de la déviance sur chaque année `admi_risk_year`.
 
@@ -232,15 +240,16 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
 
 ## 7. Scripts et Couverture des Tests (`scripts/` et `tests/`)
 
-- **Scripts opérationnels** :
-  - `python scripts/generate_eda_figures.py` : charge la base complète `Data/Database.csv` et génère les planches d'analyse exploratoire et les tableaux CSV sous `outputs/figures_eda/`.
-  - `python scripts/run_frequency_glm_diagnostics.py` : exécute la sélection séquentielle des modèles GLM de fréquence (M0 à M3_inter et M_final), la validation croisée à 5 plis, les tests de déviance emboîtés, les diagnostics de Cameron-Trivedi, l'analyse des résidus et la table des relativités.
-  - `python scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
+- **Scripts opérationnels (`scripts/`)** :
+  - `scripts/eda/` (`generate_eda_figures.py`, `inspect_target_claims.py`) : analyse exploratoire, audit des 4 variables cibles et figures associées.
+  - `scripts/severity/` (`run_severity_threshold.py`) : ajustement de la loi de Pareto généralisée (GPD) par seuil, diagnostics de valeurs extrêmes et futurs scripts de sévérité.
+  - `scripts/frequency/` :
+    - `run_frequency_glm_phases.py` et `run_frequency_glm_diagnostics.py` : sélection par phases, tests emboîtés, VIF et diagnostics du GLM de fréquence.
+    - `Run_frequency_gam.py` et `run_frequency_gam2_checks.py` : ajustement du GAM de fréquence et sélection pas à pas de `GAM_2`.
+    - `run_frequency_rf.py`, `run_frequency_gbm.py`, `run_frequency_nn.py` et `run_frequency_ycf_check.py` : calibration et validation croisée de la forêt aléatoire, du GBM et du réseau de neurones (avec et sans années sans sinistre).
+    - `run_frequency_lift.py`, `run_frequency_interpretation.py` et `run_frequency_temporal.py` : comparaison hors pli (déviance et lift à 7 modèles), dépendances partielles, importance par permutation, rapport observé/attendu et validation temporelle (`2021-2023 -> 2024`).
+    - `run_game_audit.py` : prédiction de la fréquence sur le portefeuille `game` et contrôles de cohérence.
+  - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
 - **Suite de tests automatisés (`tests/`)** :
-  - **75 tests automatisés** exécutés via `pytest`, tous passants.
-  - `test_domain.py` (32 tests) : parsing, nettoyage `reduce_to`, normalisation géographique `geo_postcode_2digits`, objets métier et chargement complet des 170 318 lignes.
-  - `test_preprocessing_analytics.py` (12 tests) : transformateurs anti-fuite, imputation conditionnelle, matrices de corrélation, ACP, proportionnalité à l'exposition et seuil d'écrêtement.
-  - `test_modeling.py` (23 tests) : baselines de fréquence et de sévérité, GLM de fréquence (`PoissonGLMFrequencyModel`, relativités, tests emboîtés, regroupement de modalités), conservation de la charge `sum(prime_pure) == sum(claim_amount)`, validation croisée sans fuite, et vérification que les 9 squelettes de modèles restants lèvent `NotImplementedError` sur `fit()` et `_predict_impl()`.
-  - `test_pricing.py` (4 tests) : assemblage dans `TechnicalTariffEngine`, validation des invariants, couche d'excès et recalibration.
-  - `test_architecture_contracts.py` (4 tests) : immuabilité des objets, protection en lecture seule de `column_array`, intégration tarifaire avec modalité inconnue (`"byd"`), et validation globale des 9 squelettes restants.
+  - Exécutée via `pytest` : `test_domain.py`, `test_preprocessing_analytics.py`, `test_modeling.py`, `Test_gam_frequency.py`, `Test_random_forest.py`, `test_pricing.py` et `test_architecture_contracts.py`.
 

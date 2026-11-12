@@ -26,10 +26,12 @@ from .families import (
     GBMSeverityModel,
     NeuralNetFrequencyModel,
     NeuralNetSeverityModel,
+    PoissonGAMFrequencyModel,
     PoissonGLMFrequencyModel,
     RandomForestFrequencyModel,
     RandomForestSeverityModel,
 )
+from .frequency.gam import DEFAULT_SMOOTH_TERMS, SmoothTerm
 from .validation import (
     CrossValidationReport,
     cross_validate_model,
@@ -66,9 +68,12 @@ __all__ = [
     "GammaGLMSeverityModel",
     "NeuralNetFrequencyModel",
     "NeuralNetSeverityModel",
+    "PoissonGAMFrequencyModel",
     "PoissonGLMFrequencyModel",
     "RandomForestFrequencyModel",
     "RandomForestSeverityModel",
+    "DEFAULT_SMOOTH_TERMS",
+    "SmoothTerm",
     # validation croisée et stabilité temporelle
     "CrossValidationReport",
     "cross_validate_model",

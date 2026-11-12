@@ -245,9 +245,8 @@ def test_modeling_fit_predict_and_skeletons() -> None:
     assert [r.policy_id for r in subset_pos] == [records[0].policy_id, records[1].policy_id]
     assert all(r.outcome is not None and r.outcome.claim_number >= 1 for r in subset_pos)
 
-    # 3c. Les 9 squelettes restants rejettent un jeu vide et lèvent NotImplementedError sur fit()
+    # 3c. Les 8 squelettes restants rejettent un jeu vide et lèvent NotImplementedError sur fit()
     for family_cls in (
-        GAMFrequencyModel,
         GBMFrequencyModel,
         GammaGLMSeverityModel,
         GAMSeverityModel,

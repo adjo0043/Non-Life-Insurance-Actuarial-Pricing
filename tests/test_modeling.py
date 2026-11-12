@@ -192,12 +192,11 @@ def test_pure_premium_conservation_on_baselines(train_ds: PolicyDataset):
     assert math.isclose(float(pure_premium.sum()), float(observed_loss.sum()), rel_tol=1e-12)
 
 
-# ------------------------------------- Squelettes des 9 modèles non implémentés --
+# ------------------------------------- Squelettes des 8 modèles non implémentés --
 @pytest.mark.parametrize(
     "cls",
     [
         GammaGLMSeverityModel,
-        GAMFrequencyModel,
         GAMSeverityModel,
         RandomForestFrequencyModel,
         RandomForestSeverityModel,
@@ -393,7 +392,7 @@ def test_skeleton_hyperparameter_validation():
     with pytest.raises(ValueError):
         GammaGLMSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, l1_ratio=1.5)
     with pytest.raises(ValueError):
-        GAMFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, spline_order=3, n_splines=2)
+        GAMFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, include_quadratic_age=True)
     with pytest.raises(ValueError):
         GAMSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, smoothing_lambda=0.0)
     with pytest.raises(ValueError):

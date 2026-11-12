@@ -1,10 +1,4 @@
-"""Analyses de dépendance et de colinéarité entre variables explicatives.
-
-Ce module fournit le calcul des matrices de corrélation de Pearson et de Spearman,
-du V de Cramér pour les variables catégorielles ou discrétisées,
-ainsi qu'une analyse en composantes principales (ACP) normée pour diagnostiquer
-la colinéarité.
-"""
+"""Analyses de dépendance et de colinéarité entre variables explicatives (Pearson, Spearman, V de Cramér et ACP)."""
 
 from __future__ import annotations
 
@@ -496,6 +490,7 @@ def compute_pca_diagnostics(
     n_components: int | None = None,
     *,
     columns: Sequence[str] | None = None,
+    weights: str | np.ndarray | None = None,
 ) -> Mapping[str, np.ndarray]:
     """Réalise une Analyse en Composantes Principales (ACP) normée sur les variables numériques.
 
@@ -509,6 +504,7 @@ def compute_pca_diagnostics(
         numerical_cols: Noms des colonnes numériques à inclure (optionnel).
         n_components: Nombre de composantes principales à retenir (par défaut toutes).
         columns: Alias optionnel pour ``numerical_cols``.
+        weights: Poids des polices (None, ``"exposure"`` ou tableau) pour centrer, réduire et corréler.
 
     Returns:
         Dictionnaire en lecture seule contenant ``eigenvalues``, ``explained_variance_ratio``,
@@ -547,6 +543,7 @@ def compute_pca_diagnostics(
         k = n_components
 
     n = dataset.size()
+    w = _resolve_weights(dataset, weights)
     z_mat = np.zeros((n, p), dtype=np.float64)
     for j, name in enumerate(col_names):
         arr = dataset.column_array(name)
@@ -556,15 +553,15 @@ def compute_pca_diagnostics(
             valid = col_f[~nan_mask]
             med = float(np.median(valid)) if valid.size > 0 else 0.0
             col_f[nan_mask] = med
-        mean_j = float(col_f.mean())
-        std_j = float(col_f.std(ddof=0))
+        mean_j = float(col_f.mean()) if w is None else float(np.average(col_f, weights=w))
+        std_j = float(col_f.std(ddof=0)) if w is None else float(np.sqrt(np.average((col_f - mean_j) ** 2, weights=w)))
         if std_j > 1e-15:
             z_mat[:, j] = (col_f - mean_j) / std_j
         else:
             z_mat[:, j] = 0.0
 
     # Matrice de corrélation / covariance standardisée de taille (p, p)
-    cov = (z_mat.T @ z_mat) / float(max(n, 1))
+    cov = (z_mat.T @ z_mat) / float(max(n, 1)) if w is None else ((z_mat.T * w) @ z_mat) / float(w.sum())
     cov = 0.5 * (cov + cov.T)
     eigvals, eigvecs = np.linalg.eigh(cov)
     order = np.argsort(eigvals)[::-1]

@@ -184,7 +184,8 @@ class PolicyDataset:
 
         Args:
             path: Chemin vers le fichier CSV.
-            delimiter: Caractère séparateur de colonnes (par défaut ``;``).
+            delimiter: Caractère séparateur de colonnes (par défaut ``;``). Si l'en-tête ne le
+                contient pas mais contient une virgule, la virgule est utilisée.
 
         Returns:
             Jeu de données validé.
@@ -196,6 +197,11 @@ class PolicyDataset:
         """
         path = Path(path)
         with path.open("r", encoding=encoding, newline="") as fh:
+            header = fh.readline()
+            # La base corrigée est séparée par des virgules ; l'ancienne par des points-virgules.
+            if delimiter not in header and "," in header:
+                delimiter = ","
+            fh.seek(0)
             return cls._from_lines(fh, delimiter, source=str(path))
 
     @classmethod
@@ -329,6 +335,28 @@ class PolicyDataset:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 < value <= EXPOSURE_UPPER_BOUND):
             raise ValueError(f"value must be a float in (0, {EXPOSURE_UPPER_BOUND}], got {value!r}")
         records = [dataclasses.replace(r, admi_risk_exposure=float(value)) for r in self._records]
+        result = PolicyDataset._from_trusted(records)
+        _propagate_indicator_cache(self, result, range(len(self._records)))
+        return result
+
+    def with_risk_year(self, year: int) -> "PolicyDataset":
+        """Renvoie une copie dont toutes les polices portent l'exercice ``year``.
+
+        Sert à tarifer un portefeuille futur sur un exercice de référence. Les indicateurs
+        d'origine mis en cache (``flg_*``) sont conservés.
+
+        Args:
+            year: Exercice commun.
+
+        Returns:
+            Nouveau PolicyDataset.
+
+        Raises:
+            ValueError: Si ``year`` n'est pas un entier compris entre 1900 et 2100.
+        """
+        if isinstance(year, bool) or not isinstance(year, int) or not (1900 <= year <= 2100):
+            raise ValueError(f"year must be an int in [1900, 2100], got {year!r}")
+        records = [dataclasses.replace(r, admi_risk_year=year) for r in self._records]
         result = PolicyDataset._from_trusted(records)
         _propagate_indicator_cache(self, result, range(len(self._records)))
         return result

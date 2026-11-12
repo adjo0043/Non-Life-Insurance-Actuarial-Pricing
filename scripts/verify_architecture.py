@@ -1,16 +1,7 @@
-#!/usr/bin/env python3
-"""Script de vérification rapide de bout en bout pour le package ``actuarial_pricing``.
+"""Vérification de bout en bout du package actuarial_pricing sur un échantillon du portefeuille.
 
-Étapes vérifiées :
-1. Chargement de 1 000 lignes de ``Data/Database.csv`` dans ``PolicyDataset``
-   et inspection des colonnes dégénérées via ``PolicyDataset.degenerate_columns()``.
-2. Séparation en ``train_ds`` et ``game_ds`` via ``PolicyDataset.split_by_purpose()``.
-3. Ajustement de ``DriverAgeCapper(18, 80)`` et ``CategoryHarmonizer()``
-   sur ``train_ds`` et transformation de ``train_ds`` et ``game_ds``.
-4. Ajustement d'un ``BaselineExposureFrequencyModel`` et d'un
-   ``BaselineMeanSeverityModel`` sur la cible des sinistres.
-5. Instanciation de ``TechnicalTariffEngine``, calcul des primes sur
-   ``train`` et ``game``, et affichage d'un résumé en français.
+Usage :
+    python scripts/verify_architecture.py
 """
 
 from __future__ import annotations
@@ -42,7 +33,7 @@ from actuarial_pricing.preprocessing import (  # noqa: E402
 )
 from actuarial_pricing.pricing import TechnicalTariffEngine  # noqa: E402
 
-DEFAULT_CSV_PATH = _PROJECT_ROOT / "Data" / "Database.csv"
+DEFAULT_CSV_PATH = _PROJECT_ROOT / "Data" / "sample_auto_ulb.csv"
 DEFAULT_SAMPLE_ROWS = 1_000
 
 
@@ -52,7 +43,7 @@ def load_sample_dataset(
 ) -> PolicyDataset:
     """Charge jusqu'à ``max_rows`` lignes depuis ``csv_path`` dans un ``PolicyDataset``.
 
-    Comme ``Data/Database.csv`` place d'abord les polices ``train`` sans sinistre,
+    Comme la base place d'abord les polices ``train`` sans sinistre,
     puis les polices ``train`` sinistrées et enfin les polices ``game``, cette
     fonction prélève les premières lignes ainsi qu'un petit échantillon de lignes
     avec sinistres et de lignes ``game`` pour permettre l'ajustement complet
@@ -70,7 +61,8 @@ def load_sample_dataset(
         if not header:
             raise RuntimeError(f"{csv_path}: fichier CSV vide")
 
-        cols = header.rstrip("\r\n").split(";")
+        sep = ";" if ";" in header else ","
+        cols = [c.strip().strip('"') for c in header.rstrip("\r\n").split(sep)]
         idx_nb_md = cols.index("claim_nb_tpl_md")
         idx_purpose = cols.index("purpose")
 
@@ -86,7 +78,7 @@ def load_sample_dataset(
             if len(leading_rows) < target_leading:
                 leading_rows.append(line)
                 continue
-            parts = line.rstrip("\r\n").split(";")
+            parts = [p.strip().strip('"') for p in line.rstrip("\r\n").split(sep)]
             if len(parts) != len(cols):
                 continue
             purpose = parts[idx_purpose]
@@ -103,7 +95,7 @@ def load_sample_dataset(
                 break
 
         selected_lines = leading_rows + claiming_rows + game_rows
-        return PolicyDataset.from_csv_text("".join([header, *selected_lines[:max_rows]]))
+        return PolicyDataset.from_csv_text("".join([header, *selected_lines[:max_rows]]), delimiter=sep)
 
 
 def ensure_train_and_game_splits(
@@ -135,7 +127,9 @@ def ensure_train_and_game_splits(
 
 def run_verification(csv_path: Path = DEFAULT_CSV_PATH, max_rows: int = DEFAULT_SAMPLE_ROWS) -> TechnicalTariffEngine:
     """Exécute les 5 étapes de vérification et affiche un résumé dans le terminal."""
-    # Étape 1 : Chargement de 1 000 lignes de Data/Database.csv et détection des colonnes dégénérées
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    # Étape 1 : Chargement de 1 000 lignes de Data/sample_auto_ulb.csv et détection des colonnes dégénérées
     dataset = load_sample_dataset(csv_path=csv_path, max_rows=max_rows)
     assert dataset._rep_ok(), "Échec de l'étape 1 : PolicyDataset._rep_ok() a retourné False"
 

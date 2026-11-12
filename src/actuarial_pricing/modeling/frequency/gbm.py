@@ -1,117 +1,256 @@
-"""Squelette du modèle Gradient Boosting (GBM) de Poisson pour la fréquence des sinistres."""
+"""Gradient boosting de Poisson pour la fréquence des sinistres, avec l'exposition en offset."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, ClassVar, Optional, Self
+from typing import Any, ClassVar, Final, Optional, Self
 
 import numpy as np
+import pandas as pd
+from sklearn.tree import DecisionTreeRegressor
 
 from actuarial_pricing.domain.dataset import PolicyDataset
-from actuarial_pricing.domain.exceptions import ModelingPhase
-from actuarial_pricing.modeling.base import ActuarialModel, FrequencyModel, NUMERIC_FEATURES
+from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
+from actuarial_pricing.modeling.base import PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
+from actuarial_pricing.modeling.frequency._tree_features import TreeFeatureMixin, ids_digest, mean_poisson_deviance
 
 __all__ = ["GBMFrequencyModel"]
 
+# Paramètre de la loi a priori Gamma(gamma, gamma) de la correction d'une feuille (valeur 1).
+_LEAF_PRIOR_GAMMA: Final[float] = 1.0
+
 
 def _is_int(x: object, minimum: int = 0) -> bool:
+    """Renvoie True si x est un entier supérieur ou égal à minimum (hors booléen)."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
 
-def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and (low < x if low_open else low <= x) and x <= high
+def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
+    """Renvoie True si x est un réel fini compris dans les bornes indiquées."""
+    if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
+        return False
+    return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
 
 
-class GBMFrequencyModel(FrequencyModel):
-    """Modèle de Gradient Boosting (GBM) de Poisson à lien logarithmique pour la fréquence."""
+def _leaf_corrections(leaf: np.ndarray, y: np.ndarray, mu: np.ndarray, n_nodes: int) -> np.ndarray:
+    """Calcule la correction du score de chaque feuille : log((gamma + sinistres) / (gamma + sinistres prédits))."""
+    claims = np.bincount(leaf, weights=y, minlength=n_nodes)
+    expected = np.bincount(leaf, weights=mu, minlength=n_nodes)
+    return np.log((_LEAF_PRIOR_GAMMA + claims) / (_LEAF_PRIOR_GAMMA + expected))
+
+
+def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator) -> np.ndarray:
+    """Renvoie un masque des polices tenues à l'écart, avec la même part de polices sinistrées."""
+    held = np.zeros(y.size, dtype=bool)
+    for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
+        held[rng.choice(group, size=int(round(fraction * group.size)), replace=False)] = True
+    return held
+
+
+def _boosted_score(initial: float, trees: Sequence[DecisionTreeRegressor], steps: Sequence[np.ndarray], x: np.ndarray) -> np.ndarray:
+    """Calcule le score (logarithme de la fréquence par unité de volume) avant équilibrage."""
+    score = np.full(x.shape[0], initial)
+    for tree, step in zip(trees, steps):
+        score += step[tree.apply(x, check_input=False)]
+    return score
+
+
+class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
+    """Gradient boosting de Poisson à lien logarithmique pour la fréquence.
+
+    Args:
+        phase: Phase de modélisation.
+        features: Variables explicatives (toutes celles jusqu'à la phase par défaut).
+        n_estimators: Nombre maximal d'arbres (>= 1).
+        learning_rate: Taux d'apprentissage dans (0, 1].
+        interaction_depth: Nombre de coupures par arbre (>= 1) ; 1 donne un modèle additif.
+        min_child_samples: Nombre minimal de polices par feuille (>= 1).
+        subsample: Part des polices tirée sans remise pour chaque arbre, dans (0, 1].
+        validation_fraction: Part des polices tenue à l'écart pour choisir le nombre d'arbres, dans (0, 1).
+        n_iter_no_change: Arrêt après ce nombre d'arbres sans amélioration sur la part tenue à l'écart (None : jamais).
+        random_state: Graine aléatoire (>= 0 ou None).
+        include_risk_year: Si True, ajoute l'exercice comme variable.
+        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
+        base_model: Modèle d'une phase précédente utilisé en offset.
+
+    Raises:
+        ValueError: Si un hyperparamètre est invalide.
+    """
 
     objective: ClassVar[str] = "poisson"
     link_function: ClassVar[str] = "log"
+    _backend: Optional[Mapping[str, Any]]
 
     def __init__(
         self,
         phase: ModelingPhase,
         features: Optional[Sequence[str]] = None,
         *,
-        n_estimators: int = 1000,
-        learning_rate: float = 0.05,
-        num_leaves: int = 31,
-        max_depth: int = -1,
-        interaction_depth: Optional[int] = None,
-        min_child_samples: int = 200,
-        subsample: float = 0.8,
-        subsample_freq: int = 1,
-        colsample_bytree: float = 0.8,
-        reg_lambda: float = 1.0,
-        monotone_constraints: Optional[Mapping[str, int]] = None,
+        n_estimators: int = 3000,
+        learning_rate: float = 0.01,
+        interaction_depth: int = 2,
+        min_child_samples: int = 500,
+        subsample: float = 0.5,
+        validation_fraction: float = 0.2,
+        n_iter_no_change: Optional[int] = None,
         random_state: Optional[int] = None,
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
     ) -> None:
-        """Initialise un modèle GBM de fréquence non entraîné.
-
-        Args:
-            phase: Phase de modélisation du tarif.
-            features: Variables explicatives retenues.
-            n_estimators: Nombre d'arbres de boosting (>= 1).
-            learning_rate: Pas d'apprentissage dans (0.0, 1.0].
-            num_leaves: Nombre maximal de feuilles par arbre (>= 2).
-            max_depth: Profondeur maximale des arbres (-1 pour illimitée, ou >= 1).
-            interaction_depth: Alias optionnel pour ``max_depth``.
-            min_child_samples: Effectif minimal dans une feuille (>= 1).
-            subsample: Fraction de sous-échantillonnage des lignes dans (0.0, 1.0].
-            subsample_freq: Fréquence du sous-échantillonnage (>= 0).
-            colsample_bytree: Fraction de colonnes tirées par arbre dans (0.0, 1.0].
-            reg_lambda: Régularisation L2 sur les feuilles (>= 0.0).
-            monotone_constraints: Contraintes de monotonie (-1, 0, +1) par variable numérique.
-            random_state: Graine aléatoire (>= 0 ou None).
-            include_risk_year: Inclut ``admi_risk_year`` comme contrôle temporel si True.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
-            base_model: Modèle d'une phase précédente utilisé en offset.
-
-        Raises:
-            ValueError: Si un hyperparamètre ou une contrainte de monotonie est invalide.
-        """
+        if features is None and isinstance(phase, ModelingPhase):
+            features = cumulative_phase_features(phase) if base_model is None else PHASE_FEATURES[phase]
         super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model)
         self._n_estimators = n_estimators
         self._learning_rate = learning_rate
-        self._num_leaves = num_leaves
-        self._max_depth = interaction_depth if interaction_depth is not None else max_depth
+        self._interaction_depth = interaction_depth
         self._min_child_samples = min_child_samples
         self._subsample = subsample
-        self._subsample_freq = subsample_freq
-        self._colsample_bytree = colsample_bytree
-        self._reg_lambda = reg_lambda
-        self._monotone_constraints = MappingProxyType({}) if monotone_constraints is None else (MappingProxyType(dict(monotone_constraints)) if isinstance(monotone_constraints, Mapping) else monotone_constraints)
+        self._validation_fraction = validation_fraction
+        self._n_iter_no_change = n_iter_no_change
         self._random_state = random_state
+        self._backend = None
         if not self._rep_ok():
-            raise ValueError("Invalid hyperparameters for GBMFrequencyModel")
-        assert self._rep_ok()
+            raise ValueError(f"invalid hyperparameters for {type(self).__name__}")
 
     @property
     def interaction_depth(self) -> int:
-        """Renvoie la profondeur d'interaction maximale des arbres."""
-        return self._max_depth
+        """Nombre de coupures par arbre."""
+        return self._interaction_depth
 
     def _hyperparameters(self) -> Mapping[str, Any]:
-        return {"n_estimators": self._n_estimators, "learning_rate": self._learning_rate, "num_leaves": self._num_leaves, "max_depth": self._max_depth, "min_child_samples": self._min_child_samples, "subsample": self._subsample, "subsample_freq": self._subsample_freq, "colsample_bytree": self._colsample_bytree, "reg_lambda": self._reg_lambda, "monotone_constraints": self._monotone_constraints, "random_state": self._random_state}
+        """Renvoie les hyperparamètres du boosting."""
+        return {
+            "n_estimators": self._n_estimators,
+            "learning_rate": self._learning_rate,
+            "interaction_depth": self._interaction_depth,
+            "min_child_samples": self._min_child_samples,
+            "subsample": self._subsample,
+            "validation_fraction": self._validation_fraction,
+            "n_iter_no_change": self._n_iter_no_change,
+            "random_state": self._random_state,
+        }
+
+    def _require_fitted(self) -> Mapping[str, Any]:
+        """Renvoie les résultats appris ou lève une erreur si le modèle n'est pas ajusté."""
+        if not self._is_fitted or self._backend is None:
+            raise UnfittedModelError("GBMFrequencyModel must be fitted first")
+        return self._backend
+
+    def _unit_frequency(self, x: np.ndarray) -> np.ndarray:
+        """Renvoie la fréquence annuelle prédite, équilibre global compris."""
+        be = self._require_fitted()
+        return be["balance_factor"] * np.exp(_boosted_score(be["initial_score"], be["trees"], be["steps"], x))
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Entraîne le GBM de Poisson avec offset = log(exposition) sur claim_number."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        """Ajuste le boosting et choisit le nombre d'arbres sur la part tenue à l'écart."""
+        y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
+        if float(y.sum()) <= 0.0:
+            raise ValueError("no claim in the training sample: cannot fit GBMFrequencyModel")
+        volumes = self._volume(prepared_dataset)
+        rng = np.random.default_rng(self._random_state)
+        held = _stratified_holdout(y, self._validation_fraction, rng)
+        # L'encodage des modalités n'utilise pas les sinistres de la part qui choisit le nombre d'arbres.
+        fit_rows = np.flatnonzero(~held)
+        schema = self._learn_schema(prepared_dataset.subset_by_indices(fit_rows), y[fit_rows], volumes[fit_rows])
+        x = self._encode(prepared_dataset, schema, fitting=True)
+        xf, yf, vf = x[~held], y[~held], volumes[~held]
+        xv, yv, vv = x[held], y[held], volumes[held]
+        initial = math.log(yf.sum() / vf.sum())
+        score_f, score_v = np.full(yf.size, initial), np.full(yv.size, initial)
+        n_bag = max(1, int(round(self._subsample * yf.size)))
+        trees: list[DecisionTreeRegressor] = []
+        steps: list[np.ndarray] = []
+        dev_fit, dev_valid = [], []
+        best, best_dev = 0, mean_poisson_deviance(yv, vv * np.exp(score_v))
+        for m in range(self._n_estimators):
+            mu_f = vf * np.exp(score_f)
+            bag = rng.choice(yf.size, size=n_bag, replace=False)
+            tree = DecisionTreeRegressor(max_leaf_nodes=self._interaction_depth + 1, min_samples_leaf=self._min_child_samples, random_state=int(rng.integers(0, 2**31 - 1)))
+            tree.fit(xf[bag], yf[bag] - mu_f[bag])
+            step = self._learning_rate * _leaf_corrections(tree.apply(xf[bag], check_input=False), yf[bag], mu_f[bag], tree.tree_.node_count)
+            step.flags.writeable = False
+            score_f += step[tree.apply(xf, check_input=False)]
+            score_v += step[tree.apply(xv, check_input=False)]
+            trees.append(tree)
+            steps.append(step)
+            dev_fit.append(mean_poisson_deviance(yf, vf * np.exp(score_f)))
+            dev_valid.append(mean_poisson_deviance(yv, vv * np.exp(score_v)))
+            if dev_valid[-1] < best_dev:
+                best, best_dev = m + 1, dev_valid[-1]
+            elif self._n_iter_no_change is not None and m + 1 - best >= self._n_iter_no_change:
+                break
+        best = max(best, 1)
+        mu_raw = volumes * np.exp(_boosted_score(initial, trees[:best], steps[:best], x))
+        balance = float(y.sum() / mu_raw.sum())
+        path = {"fit": np.array(dev_fit), "validation": np.array(dev_valid)}
+        for arr in path.values():
+            arr.flags.writeable = False
+        backend = {
+            **schema,
+            "initial_score": initial,
+            "trees": tuple(trees[:best]),
+            "steps": tuple(steps[:best]),
+            "best_iteration": best,
+            "n_iterations_run": len(trees),
+            "validation_mean_deviance": float(dev_valid[best - 1]),
+            "deviance_path": MappingProxyType(path),
+            "balance_factor": balance,
+            "train_mean_deviance": mean_poisson_deviance(y, balance * mu_raw),
+            "n_obs": int(y.size),
+            "ids_digest": ids_digest(prepared_dataset),
+        }
+        return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le nombre attendu de sinistres exp(eta + log(exposition))."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        """Prédit le nombre attendu de sinistres pour chaque police."""
+        be = self._require_fitted()
+        return self._volume(dataset) * self._unit_frequency(self._encode(dataset, be, fitting=False))
+
+    def deviance_path(self) -> pd.DataFrame:
+        """Renvoie la déviance moyenne après chaque arbre, sur la part ajustée et sur la part tenue à l'écart.
+
+        Returns:
+            Tableau n_trees, fit_mean_deviance, validation_mean_deviance.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+        """
+        path = self._require_fitted()["deviance_path"]
+        return pd.DataFrame({"n_trees": np.arange(1, path["fit"].size + 1), "fit_mean_deviance": path["fit"], "validation_mean_deviance": path["validation"]})
+
+    def relative_influence(self) -> pd.DataFrame:
+        """Mesure l'influence relative de chaque variable : baisse des moindres carrés due à ses coupures, sommée sur les arbres.
+
+        Returns:
+            Tableau feature, relative_influence (en %), trié par influence.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+        """
+        be = self._require_fitted()
+        total = np.sum([t.tree_.compute_feature_importances(normalize=False) for t in be["trees"]], axis=0)
+        share = 100.0 * total / max(float(total.sum()), 1e-300)
+        return pd.DataFrame({"feature": be["columns"], "relative_influence": share}).sort_values("relative_influence", ascending=False).reset_index(drop=True)
 
     def _rep_ok(self) -> bool:
-        """Vérifie la validité des hyperparamètres et des contraintes de monotonie du GBM."""
-        if not super()._rep_ok() or not isinstance(self._monotone_constraints, MappingProxyType):
+        """Vérifie les hyperparamètres du boosting puis ceux de la classe parente."""
+        if not (
+            _is_int(getattr(self, "_n_estimators", 1), 1)
+            and _is_real(getattr(self, "_learning_rate", 0.1), 0.0, 1.0, low_open=True)
+            and _is_int(getattr(self, "_interaction_depth", 1), 1)
+            and _is_int(getattr(self, "_min_child_samples", 1), 1)
+            and _is_real(getattr(self, "_subsample", 0.5), 0.0, 1.0, low_open=True)
+            and _is_real(getattr(self, "_validation_fraction", 0.2), 0.0, 1.0, low_open=True, high_open=True)
+            and (getattr(self, "_n_iter_no_change", None) is None or _is_int(self._n_iter_no_change, 1))
+            and (getattr(self, "_random_state", None) is None or _is_int(self._random_state, 0))
+        ):
             return False
-        numeric = frozenset(self._features) & NUMERIC_FEATURES
-        if not all(k in numeric and isinstance(v, int) and not isinstance(v, bool) and v in (-1, 0, 1) for k, v in self._monotone_constraints.items()):
+        if not super()._rep_ok():
             return False
-        return _is_int(self._n_estimators, 1) and _is_real(self._learning_rate, 0.0, 1.0, low_open=True) and _is_int(self._num_leaves, 2) and (self._max_depth == -1 or _is_int(self._max_depth, 1)) and _is_int(self._min_child_samples, 1) and _is_real(self._subsample, 0.0, 1.0, low_open=True) and _is_int(self._subsample_freq, 0) and _is_real(self._colsample_bytree, 0.0, 1.0, low_open=True) and _is_real(self._reg_lambda, 0.0) and (self._random_state is None or _is_int(self._random_state, 0))
+        backend = getattr(self, "_backend", None)
+        if not self._is_fitted:
+            return backend is None
+        return isinstance(backend, Mapping) and len(backend.get("trees", ())) == backend.get("best_iteration", -1) >= 1 and backend["balance_factor"] > 0.0

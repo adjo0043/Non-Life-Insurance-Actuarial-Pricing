@@ -1,19 +1,4 @@
-"""Diagnostics de sinistralité par groupe : exposition, analyses univariées, croisements annuels.
-
-Ce module répond aux trois questions que l'EDA doit trancher avant la modélisation :
-
-1. La fréquence est-elle proportionnelle à l'exposition (offset ``log(exposition)`` à coefficient 1) ?
-   -> ``audit_exposure_proportionality``.
-2. Quelle est la forme de l'effet marginal de chaque variable tarifaire ?
-   -> ``one_way_claims_table``.
-3. Les indicatrices de données manquantes se confondent-elles avec l'année d'exercice ?
-   -> ``claims_by_year_and_level``.
-
-Il fournit aussi l'indice d'inflation des sévérités utilisé par ``analytics.extremes``
-(``severity_inflation_index``).
-
-Toutes les fonctions exigent un jeu de données à cibles observées (``train``).
-"""
+"""Diagnostics de sinistralité par groupe : exposition, analyses univariées et croisements annuels."""
 
 from __future__ import annotations
 
@@ -82,6 +67,19 @@ def _garwood_interval(claims: np.ndarray, exposure: np.ndarray) -> tuple[np.ndar
         return np.where(exposure > 0, lower / exposure, np.nan), np.where(exposure > 0, upper / exposure, np.nan)
 
 
+def _severity_factors(years: np.ndarray, severity_index: Optional[Mapping[int, float]]) -> np.ndarray:
+    """Facteur d'indexation de chaque police selon son exercice (1 partout sans indice)."""
+    if severity_index is None:
+        return np.ones(years.shape, dtype=np.float64)
+    missing = sorted(set(int(y) for y in years.tolist()) - set(int(k) for k in severity_index))
+    if missing:
+        raise ValueError(f"severity_index has no factor for years {missing}.")
+    factors = np.array([float(severity_index[int(y)]) for y in years.tolist()], dtype=np.float64)
+    if not np.all(np.isfinite(factors) & (factors > 0.0)):
+        raise ValueError("severity_index factors must be finite and > 0.")
+    return factors
+
+
 @dataclass(frozen=True)
 class GroupedClaimsTable:
     """Sinistralité agrégée par groupe (une ligne par modalité ou tranche).
@@ -96,6 +94,8 @@ class GroupedClaimsTable:
         freq_ci_low, freq_ci_high: IC exact de Poisson (Garwood) à 95 % de la fréquence.
         severity_mean: Sévérité moyenne pondérée ``sum C_i / sum N_i`` (NaN sans sinistre).
         severity_median: Médiane du coût moyen ``S_i = C_i / N_i`` des polices sinistrées.
+        severity_se: Erreur standard de la sévérité moyenne, pondérée par le nombre de sinistres
+            (NaN avec moins de deux sinistres ; rempli de NaN s'il n'est pas fourni).
     """
 
     variable: str
@@ -108,11 +108,14 @@ class GroupedClaimsTable:
     freq_ci_high: np.ndarray
     severity_mean: np.ndarray
     severity_median: np.ndarray
+    severity_se: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
+        if self.severity_se is None:
+            object.__setattr__(self, "severity_se", np.full(len(self.labels), np.nan))
         for name in (
             "n_policies", "exposure", "claims", "frequency", "freq_ci_low",
-            "freq_ci_high", "severity_mean", "severity_median",
+            "freq_ci_high", "severity_mean", "severity_median", "severity_se",
         ):
             dtype = np.int64 if name == "n_policies" else np.float64
             object.__setattr__(self, name, _freeze(getattr(self, name), dtype))
@@ -126,7 +129,7 @@ class GroupedClaimsTable:
             return False
         arrays = (
             self.n_policies, self.exposure, self.claims, self.frequency,
-            self.freq_ci_low, self.freq_ci_high, self.severity_mean, self.severity_median,
+            self.freq_ci_low, self.freq_ci_high, self.severity_mean, self.severity_median, self.severity_se,
         )
         if any(a.shape != (k,) for a in arrays):
             return False
@@ -146,6 +149,7 @@ class GroupedClaimsTable:
                 "freq_ci_high": float(self.freq_ci_high[i]),
                 "severity_mean": float(self.severity_mean[i]),
                 "severity_median": float(self.severity_median[i]),
+                "severity_se": float(self.severity_se[i]),
             }
             for i in range(len(self.labels))
         ]
@@ -157,6 +161,7 @@ def summarize_claims_by_group(
     *,
     variable: str,
     order: Optional[Sequence[str]] = None,
+    severity_index: Optional[Mapping[int, float]] = None,
 ) -> GroupedClaimsTable:
     """Agrège exposition, sinistres et sévérité selon un vecteur de libellés de groupe.
 
@@ -165,11 +170,16 @@ def summarize_claims_by_group(
         group_labels: Libellé de groupe de chaque police (longueur ``dataset.size()``).
         variable: Nom affiché de la variable de regroupement.
         order: Ordre d'affichage des groupes (par défaut : ordre lexicographique).
+        severity_index: Facteur par exercice appliqué aux montants avant le calcul des sévérités.
 
     Returns:
         GroupedClaimsTable.
+
+    Raises:
+        ValueError: Si ``severity_index`` ne couvre pas un exercice présent ou contient un facteur non positif.
     """
-    e, n, c, _ = _observed_claims(dataset)
+    e, n, c, yr = _observed_claims(dataset)
+    c = c * _severity_factors(yr, severity_index)
     labels_arr = np.asarray([str(v) for v in group_labels], dtype=object)
     if labels_arr.shape != e.shape:
         raise ValueError(f"group_labels must have length {e.size}, got {labels_arr.size}.")
@@ -184,6 +194,7 @@ def summarize_claims_by_group(
     clm = np.zeros(k)
     sev_mean = np.full(k, np.nan)
     sev_med = np.full(k, np.nan)
+    sev_se = np.full(k, np.nan)
     for j, g in enumerate(groups):
         m = labels_arr == g
         n_pol[j] = int(m.sum())
@@ -193,6 +204,9 @@ def summarize_claims_by_group(
         if pos.any():
             sev_mean[j] = float(c[pos].sum() / n[pos].sum())
             sev_med[j] = float(np.median(c[pos] / n[pos]))
+            if n[pos].sum() > 1.0:
+                spread = float(np.sum(n[pos] * (c[pos] / n[pos] - sev_mean[j]) ** 2) / (n[pos].sum() - 1.0))
+                sev_se[j] = math.sqrt(spread / float(n[pos].sum()))
     with np.errstate(divide="ignore", invalid="ignore"):
         freq = np.where(expo > 0.0, clm / expo, np.nan)
     lo, hi = _garwood_interval(clm, expo)
@@ -207,6 +221,7 @@ def summarize_claims_by_group(
         freq_ci_high=hi,
         severity_mean=sev_mean,
         severity_median=sev_med,
+        severity_se=sev_se,
     )
 
 
@@ -366,6 +381,7 @@ def one_way_claims_table(
     *,
     bin_edges: Optional[Sequence[float]] = None,
     values: Optional[np.ndarray] = None,
+    severity_index: Optional[Mapping[int, float]] = None,
 ) -> GroupedClaimsTable:
     """Analyse univariée de la fréquence et de la sévérité selon une variable tarifaire.
 
@@ -375,6 +391,7 @@ def one_way_claims_table(
         bin_edges: Bornes [a, b) pour discrétiser une variable continue ; None pour une
             variable catégorielle ou discrète (une ligne par valeur).
         values: Valeurs explicites (ex. indicatrice calculée par un extracteur).
+        severity_index: Facteur par exercice appliqué aux montants (None : montants bruts).
 
     Returns:
         GroupedClaimsTable.
@@ -384,14 +401,14 @@ def one_way_claims_table(
         raise ValueError(f"values for {column!r} must have length {dataset.size()}.")
     if bin_edges is not None:
         labels, order = _band_labels(arr.astype(np.float64), bin_edges)
-        return summarize_claims_by_group(dataset, labels, variable=column, order=order)
+        return summarize_claims_by_group(dataset, labels, variable=column, order=order, severity_index=severity_index)
     labels = _categorical_labels(arr)
     if arr.dtype.kind not in ("U", "S", "O"):
         numeric = sorted({float(v) for v in labels if v != _MISSING_LABEL})
         order = [str(int(v)) if v.is_integer() else f"{v:g}" for v in numeric] + [_MISSING_LABEL]
     else:
         order = None
-    return summarize_claims_by_group(dataset, labels, variable=column, order=order)
+    return summarize_claims_by_group(dataset, labels, variable=column, order=order, severity_index=severity_index)
 
 
 def claims_by_year_and_level(

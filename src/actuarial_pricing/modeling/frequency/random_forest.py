@@ -1,34 +1,124 @@
-"""Squelette du modèle de forêt aléatoire pour la fréquence des sinistres."""
+"""Forêt aléatoire de Poisson pour la fréquence des sinistres, avec l'exposition en offset."""
 
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Optional, Self
+from types import MappingProxyType
+from typing import Any, ClassVar, Optional, Self
 
 import numpy as np
+import pandas as pd
+from joblib import Parallel, delayed, effective_n_jobs
+from sklearn.tree import DecisionTreeRegressor
 
 from actuarial_pricing.domain.dataset import PolicyDataset
-from actuarial_pricing.domain.exceptions import ModelingPhase
-from actuarial_pricing.modeling.base import ActuarialModel, FrequencyModel
+from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
+from actuarial_pricing.modeling.base import PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
+from actuarial_pricing.modeling.frequency._tree_features import _CATEGORY_PRIOR_GAMMA, TreeFeatureMixin, ids_digest, mean_poisson_deviance
 
-__all__ = ["RandomForestFrequencyModel"]
-
-_RF_CRITERIA: Final[frozenset[str]] = frozenset({"poisson", "squared_error"})
+__all__ = ["PoissonRandomForestFrequencyModel", "RandomForestFrequencyModel"]
 
 
-def _is_int(x: object, minimum: int = 0) -> bool:
+def _is_int(x: object, minimum: int) -> bool:
+    """Renvoie True si x est un entier supérieur ou égal à minimum (hors booléen)."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
 
-def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
-    if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
-        return False
-    return (low < x if low_open else low <= x) and x <= high
+def _bootstrap_counts(seed: int, n: int) -> np.ndarray:
+    """Tire n polices avec remise, chacune avec la même probabilité, et renvoie le nombre de tirages par police."""
+    return np.bincount(np.random.default_rng(seed).integers(0, n, n), minlength=n)
 
 
-class RandomForestFrequencyModel(FrequencyModel):
-    """Modèle de forêt aléatoire (Random Forest) pour la fréquence des sinistres."""
+def _category_tables(x_base: np.ndarray, cat_idx: Sequence[int], n_levels: Sequence[int], y: np.ndarray, volumes: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Fréquence lissée de chaque modalité sur un tirage ; la dernière case sert aux modalités inconnues."""
+    w_y, w_v = y * counts, volumes * counts
+    c0 = float(w_y.sum() / w_v.sum()) if w_v.sum() > 0.0 else 0.0
+    if c0 <= 0.0:
+        c0 = float(y.sum() / volumes.sum())  # tirage sans sinistre : fréquence de tout l'échantillon d'ajustement
+    tables = []
+    for j, k in zip(cat_idx, n_levels):
+        lvl = x_base[:, j].astype(np.int64)
+        n_l = np.bincount(lvl, weights=w_y, minlength=k + 1)
+        e_l = np.bincount(lvl, weights=w_v, minlength=k + 1)
+        tables.append(((_CATEGORY_PRIOR_GAMMA + n_l) / (_CATEGORY_PRIOR_GAMMA / c0 + e_l)).astype(np.float32))
+    return tuple(tables)
+
+
+def _tree_input(x_base: np.ndarray, cat_idx: Sequence[int], tables: Sequence[np.ndarray]) -> np.ndarray:
+    """Remplace les numéros de modalité par les fréquences lissées propres à un arbre."""
+    if not cat_idx:
+        return x_base
+    x = x_base.copy()
+    for j, table in zip(cat_idx, tables):
+        x[:, j] = table[x_base[:, j].astype(np.int64)]
+    return x
+
+
+def _grow_tree(x_base: np.ndarray, y: np.ndarray, volumes: np.ndarray, seed: int, mtry: Optional[int], leaf: int, cat_idx: Sequence[int], n_levels: Sequence[int]) -> tuple[DecisionTreeRegressor, tuple[np.ndarray, ...]]:
+    """Ajuste un arbre de Poisson sur un tirage avec remise ; l'ordre des modalités vient de ce seul tirage."""
+    counts = _bootstrap_counts(seed, y.size)
+    rows = np.flatnonzero(counts)
+    tables = _category_tables(x_base, cat_idx, n_levels, y, volumes, counts)
+    x = _tree_input(x_base[rows], cat_idx, tables)
+    tree = DecisionTreeRegressor(criterion="poisson", max_features=mtry, min_samples_leaf=leaf, random_state=seed)
+    return tree.fit(x, y[rows] / volumes[rows], sample_weight=volumes[rows] * counts[rows]), tables
+
+
+def _chunks(n_items: int, n_jobs: int) -> list[range]:
+    """Découpe range(n_items) en blocs contigus, un par processus."""
+    bounds = np.linspace(0, n_items, min(effective_n_jobs(n_jobs), n_items) + 1).astype(int)
+    return [range(a, b) for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
+
+
+def _sum_tree_predictions(trees: Sequence[DecisionTreeRegressor], tables: Sequence[tuple[np.ndarray, ...]], cat_idx: Sequence[int], x: np.ndarray, n_jobs: int) -> np.ndarray:
+    """Somme les prédictions des arbres sur x (numéros de modalité convertis arbre par arbre)."""
+    def part(idx: range) -> np.ndarray:
+        """Somme partielle sur un bloc d'arbres."""
+        out = np.zeros(x.shape[0])
+        for b in idx:
+            out += trees[b].predict(_tree_input(x, cat_idx, tables[b]), check_input=False)
+        return out
+    return np.sum(Parallel(n_jobs=n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), n_jobs)), axis=0)
+
+
+def _oob_sums(trees: Sequence[DecisionTreeRegressor], tables: Sequence[tuple[np.ndarray, ...]], cat_idx: Sequence[int], seeds: np.ndarray, x: np.ndarray, n_jobs: int) -> tuple[np.ndarray, np.ndarray]:
+    """Somme les prédictions hors sac et compte les arbres hors sac de chaque police."""
+    def part(idx: range) -> tuple[np.ndarray, np.ndarray]:
+        """Sommes partielles sur un bloc d'arbres."""
+        total, seen = np.zeros(x.shape[0]), np.zeros(x.shape[0])
+        for b in idx:
+            oob = _bootstrap_counts(int(seeds[b]), x.shape[0]) == 0
+            total[oob] += trees[b].predict(_tree_input(x[oob], cat_idx, tables[b]), check_input=False)
+            seen[oob] += 1.0
+        return total, seen
+    parts = Parallel(n_jobs=n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), n_jobs))
+    return np.sum([p[0] for p in parts], axis=0), np.sum([p[1] for p in parts], axis=0)
+
+
+class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
+    """Forêt aléatoire de Poisson pour la fréquence, avec l'exposition en offset.
+
+    Args:
+        phase: Phase de modélisation.
+        features: Variables explicatives (toutes celles jusqu'à la phase par défaut).
+        n_estimators: Nombre d'arbres (>= 1).
+        max_features: Nombre de variables tirées à chaque nœud (None pour toutes, soit le bagging).
+        min_samples_leaf: Nombre minimal de polices distinctes par feuille (>= 1).
+        compute_oob: Si True, calcule l'erreur hors sac à l'ajustement.
+        random_state: Graine aléatoire (>= 0 ou None).
+        n_jobs: Nombre de processus (-1 pour tous).
+        include_risk_year: Si True, ajoute l'exercice comme variable.
+        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
+        base_model: Modèle d'une phase précédente utilisé en offset.
+
+    Raises:
+        ValueError: Si un hyperparamètre est invalide.
+    """
+
+    objective: ClassVar[str] = "poisson"
+    _backend: Optional[Mapping[str, Any]]
 
     def __init__(
         self,
@@ -36,61 +126,198 @@ class RandomForestFrequencyModel(FrequencyModel):
         features: Optional[Sequence[str]] = None,
         *,
         n_estimators: int = 500,
-        max_depth: Optional[int] = None,
-        min_samples_leaf: int = 500,
-        max_features: float = 0.33,
-        bootstrap: bool = True,
-        criterion: str = "poisson",
+        max_features: Optional[int] = None,
+        min_samples_leaf: int = 1000,
+        compute_oob: bool = True,
         random_state: Optional[int] = None,
+        n_jobs: int = -1,
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
     ) -> None:
-        """Initialise une forêt aléatoire de fréquence non entraînée.
-
-        Args:
-            phase: Phase de modélisation du tarif.
-            features: Variables explicatives retenues.
-            n_estimators: Nombre d'arbres dans la forêt (>= 1).
-            max_depth: Profondeur maximale des arbres (>= 1 ou None).
-            min_samples_leaf: Nombre minimal d'observations par feuille (>= 1).
-            max_features: Proportion de variables considérées à chaque coupure dans (0.0, 1.0].
-            bootstrap: Active le ré-échantillonnage bootstrap si True.
-            criterion: Critère de coupure (``"poisson"`` ou ``"squared_error"``).
-            random_state: Graine aléatoire (>= 0 ou None).
-            include_risk_year: Inclut ``admi_risk_year`` comme contrôle temporel si True.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
-            base_model: Modèle d'une phase précédente utilisé en offset.
-
-        Raises:
-            ValueError: Si un hyperparamètre est invalide.
-        """
-        super().__init__(
-            phase, features, include_risk_year=include_risk_year,
-            reference_prediction_year=reference_prediction_year, base_model=base_model,
-        )
+        if features is None and isinstance(phase, ModelingPhase):
+            features = cumulative_phase_features(phase) if base_model is None else PHASE_FEATURES[phase]
+        super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model)
         self._n_estimators = n_estimators
-        self._max_depth = max_depth
-        self._min_samples_leaf = min_samples_leaf
         self._max_features = max_features
-        self._bootstrap = bootstrap
-        self._criterion = criterion
+        self._min_samples_leaf = min_samples_leaf
+        self._compute_oob = compute_oob
         self._random_state = random_state
+        self._n_jobs = n_jobs
+        self._backend = None
         if not self._rep_ok():
-            raise ValueError("Invalid hyperparameters for RandomForestFrequencyModel")
-        assert self._rep_ok()
+            raise ValueError(f"invalid hyperparameters for {type(self).__name__}")
 
     def _hyperparameters(self) -> Mapping[str, Any]:
-        return {"n_estimators": self._n_estimators, "max_depth": self._max_depth, "min_samples_leaf": self._min_samples_leaf, "max_features": self._max_features, "bootstrap": self._bootstrap, "criterion": self._criterion, "random_state": self._random_state}
+        """Renvoie les hyperparamètres de la forêt."""
+        return {
+            "n_estimators": self._n_estimators,
+            "max_features": self._max_features,
+            "min_samples_leaf": self._min_samples_leaf,
+            "compute_oob": self._compute_oob,
+            "random_state": self._random_state,
+            "n_jobs": self._n_jobs,
+        }
+
+    def _require_fitted(self) -> Mapping[str, Any]:
+        """Renvoie les résultats appris ou lève une erreur si le modèle n'est pas ajusté."""
+        if not self._is_fitted or self._backend is None:
+            raise UnfittedModelError("PoissonRandomForestFrequencyModel must be fitted first")
+        return self._backend
+
+    def _learn_schema(self, dataset: PolicyDataset, counts: np.ndarray, volumes: np.ndarray) -> dict[str, Any]:
+        """Fige l'encodage : chaque modalité reçoit un numéro, converti en fréquence arbre par arbre."""
+        schema = super()._learn_schema(dataset, counts, volumes)
+        codes = {col: MappingProxyType({lvl: float(k) for k, lvl in enumerate(sorted(freq))}) for col, freq in schema["category_codes"].items()}
+        defaults = {col: float(len(code)) for col, code in codes.items()}
+        cat_idx = tuple(schema["columns"].index(col) for col in codes)
+        return {**schema, "category_codes": MappingProxyType(codes), "category_defaults": MappingProxyType(defaults),
+                "categorical_positions": cat_idx, "n_levels": tuple(len(codes[schema["columns"][j]]) for j in cat_idx)}
+
+    def _forest_mean(self, x: np.ndarray) -> np.ndarray:
+        """Renvoie la moyenne des prédictions des arbres (fréquence par unité de volume)."""
+        be = self._require_fitted()
+        return _sum_tree_predictions(be["trees"], be["category_tables"], be["categorical_positions"], x, self._n_jobs) / len(be["trees"])
+
+    def _unit_frequency(self, x: np.ndarray) -> np.ndarray:
+        """Renvoie la fréquence annuelle prédite, équilibre global compris."""
+        return self._require_fitted()["balance_factor"] * self._forest_mean(x)
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste la forêt aléatoire sur la fréquence annualisée en tenant compte de log(exposition)."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        """Ajuste la forêt sur toutes les polices d'entraînement."""
+        y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
+        if float(y.sum()) <= 0.0:
+            raise ValueError("no claim in the training sample: cannot fit PoissonRandomForestFrequencyModel")
+        volumes = self._volume(prepared_dataset)
+        schema = self._learn_schema(prepared_dataset, y, volumes)
+        x = self._encode(prepared_dataset, schema, fitting=True)
+        mtry = None if self._max_features is None else min(self._max_features, x.shape[1])
+        seeds = np.random.default_rng(self._random_state).integers(0, 2**31 - 1, size=self._n_estimators)
+        seeds.flags.writeable = False
+        cat_idx, n_levels = schema["categorical_positions"], schema["n_levels"]
+        grown = Parallel(n_jobs=self._n_jobs, prefer="threads")(delayed(_grow_tree)(x, y, volumes, int(s), mtry, self._min_samples_leaf, cat_idx, n_levels) for s in seeds)
+        trees = tuple(t for t, _ in grown)
+        tables = tuple(tb for _, tb in grown)
+        mu_raw = volumes * _sum_tree_predictions(trees, tables, cat_idx, x, self._n_jobs) / len(trees)
+        balance = float(y.sum() / mu_raw.sum())
+        oob_dev, oob_share = math.nan, math.nan
+        if self._compute_oob:
+            total, seen = _oob_sums(trees, tables, cat_idx, seeds, x, self._n_jobs)
+            ok = seen > 0.0
+            oob_share = float(seen.mean() / len(trees))
+            if ok.any():
+                oob_dev = mean_poisson_deviance(y[ok], balance * volumes[ok] * total[ok] / seen[ok])
+            else:
+                warnings.warn("aucune police hors sac : l'erreur hors sac n'est pas calculée", RuntimeWarning, stacklevel=2)
+        backend = {
+            **schema,
+            "trees": trees,
+            "category_tables": tables,
+            "seeds": seeds,
+            "max_features_used": x.shape[1] if mtry is None else mtry,
+            "balance_factor": balance,
+            "train_mean_deviance": mean_poisson_deviance(y, balance * mu_raw),
+            "oob_mean_deviance": oob_dev,
+            "oob_mean_share": oob_share,
+            "mean_leaves": float(np.mean([t.get_n_leaves() for t in trees])),
+            "n_obs": int(y.size),
+            "ids_digest": ids_digest(prepared_dataset),
+        }
+        return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le nombre attendu de sinistres en multipliant par exp(log(exposition))."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        """Prédit le nombre attendu de sinistres pour chaque police."""
+        be = self._require_fitted()
+        return be["balance_factor"] * self._volume(dataset) * self._forest_mean(self._encode(dataset, be, fitting=False))
+
+    def _oob_inputs(self, dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Renvoie la matrice, les sinistres et les moyennes unitaires de l'échantillon d'ajustement."""
+        be = self._require_fitted()
+        if dataset.size() != be["n_obs"] or ids_digest(dataset) != be["ids_digest"]:
+            raise ValueError("dataset must be the training sample passed to fit()")
+        x = self._encode(dataset, be, fitting=True)
+        y = np.asarray(self._claim_counts(dataset), dtype=np.float64)
+        return x, y, be["balance_factor"] * self._volume(dataset)
+
+    def oob_deviance_path(self, dataset: PolicyDataset) -> pd.DataFrame:
+        """Calcule l'erreur hors sac en fonction du nombre d'arbres.
+
+        Args:
+            dataset: Échantillon passé à fit(), après les mêmes transformations.
+
+        Returns:
+            Tableau n_trees, oob_mean_deviance, oob_share (part des polices déjà hors sac).
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+            ValueError: Si dataset n'est pas l'échantillon d'ajustement.
+        """
+        x, y, unit = self._oob_inputs(dataset)
+        be = self._backend
+        total, seen, rows = np.zeros(y.size), np.zeros(y.size), []
+        cat_idx = be["categorical_positions"]
+        for b, (tree, tables, seed) in enumerate(zip(be["trees"], be["category_tables"], be["seeds"]), start=1):
+            oob = _bootstrap_counts(int(seed), y.size) == 0
+            total[oob] += tree.predict(_tree_input(x[oob], cat_idx, tables), check_input=False)
+            seen[oob] += 1.0
+            ok = seen > 0.0
+            rows.append({"n_trees": b, "oob_mean_deviance": mean_poisson_deviance(y[ok], unit[ok] * total[ok] / seen[ok]), "oob_share": float(ok.mean())})
+        return pd.DataFrame(rows)
+
+    def permutation_importance(self, dataset: PolicyDataset, *, random_state: int = 0) -> pd.DataFrame:
+        """Mesure l'importance de chaque variable par permutation sur les polices hors sac de chaque arbre.
+
+        Args:
+            dataset: Échantillon passé à fit(), après les mêmes transformations.
+            random_state: Graine des permutations.
+
+        Returns:
+            Tableau feature, importance (hausse moyenne de la déviance), importance_pct, trié par importance.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+            ValueError: Si dataset n'est pas l'échantillon d'ajustement.
+        """
+        x, y, unit = self._oob_inputs(dataset)
+        be = self._backend
+        trees, seeds, cat_idx = be["trees"], be["seeds"], be["categorical_positions"]
+        def part(idx: range) -> np.ndarray:
+            """Hausses de déviance d'un bloc d'arbres."""
+            rng = np.random.default_rng([random_state, idx.start])
+            gains = np.zeros((len(idx), x.shape[1]))
+            for k, b in enumerate(idx):
+                oob = _bootstrap_counts(int(seeds[b]), y.size) == 0
+                xo, yo, uo = _tree_input(x[oob], cat_idx, be["category_tables"][b]), y[oob], unit[oob]
+                base = mean_poisson_deviance(yo, uo * trees[b].predict(xo, check_input=False))
+                for j in range(x.shape[1]):
+                    xp = xo.copy()
+                    xp[:, j] = rng.permutation(xp[:, j])
+                    gains[k, j] = mean_poisson_deviance(yo, uo * trees[b].predict(xp, check_input=False)) - base
+            return gains
+        gains = np.vstack(Parallel(n_jobs=self._n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), self._n_jobs)))
+        imp = gains.mean(axis=0)
+        pos = np.clip(imp, 0.0, None)
+        table = pd.DataFrame({"feature": self.feature_names, "importance": imp, "importance_pct": 100.0 * pos / max(float(pos.sum()), 1e-300)})
+        return table.sort_values("importance", ascending=False).reset_index(drop=True)
 
     def _rep_ok(self) -> bool:
-        """Vérifie la validité des hyperparamètres de la forêt aléatoire."""
-        return super()._rep_ok() and _is_int(self._n_estimators, 1) and (self._max_depth is None or _is_int(self._max_depth, 1)) and _is_int(self._min_samples_leaf, 1) and _is_real(self._max_features, 0.0, 1.0, low_open=True) and isinstance(self._bootstrap, bool) and self._criterion in _RF_CRITERIA and (self._random_state is None or _is_int(self._random_state, 0))
+        """Vérifie les hyperparamètres de la forêt puis ceux de la classe parente."""
+        if not (
+            _is_int(getattr(self, "_n_estimators", 1), 1)
+            and (getattr(self, "_max_features", None) is None or _is_int(self._max_features, 1))
+            and _is_int(getattr(self, "_min_samples_leaf", 1), 1)
+            and isinstance(getattr(self, "_compute_oob", True), bool)
+            and (getattr(self, "_random_state", None) is None or _is_int(self._random_state, 0))
+            and isinstance(getattr(self, "_n_jobs", -1), int)
+            and getattr(self, "_n_jobs", -1) != 0
+        ):
+            return False
+        if not super()._rep_ok():
+            return False
+        backend = getattr(self, "_backend", None)
+        if not self._is_fitted:
+            return backend is None
+        return isinstance(backend, Mapping) and len(backend.get("trees", ())) == self._n_estimators and backend["balance_factor"] > 0.0
+
+
+RandomForestFrequencyModel = PoissonRandomForestFrequencyModel

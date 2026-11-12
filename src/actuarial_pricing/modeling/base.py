@@ -1,14 +1,4 @@
-"""Classes de base pour les modèles de fréquence et de sévérité des sinistres.
-
-Ce module définit la structure commune des modèles de tarification ainsi que
-la répartition des variables explicatives selon les trois phases de modélisation :
-- Phase 1 : caractéristiques du conducteur et du véhicule.
-- Phase 2 : ancienneté du contrat et historique sans sinistre.
-- Phase 3 : zone géographique (code postal à 2 chiffres).
-
-L'exposition en fréquence peut être traitée en offset (``exposure_treatment="offset"``,
-où le coefficient de ``log(exposition)`` vaut 1) ou comme régresseur libre (``"free"``).
-"""
+"""Classes de base et répartition par phase des variables pour les modèles de fréquence et de sévérité."""
 
 from __future__ import annotations
 
@@ -259,7 +249,7 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
             phase: Phase de modélisation du tarif.
             features: Liste optionnelle des variables explicatives à utiliser.
             include_risk_year: Si True, inclut ``admi_risk_year`` comme variable de contrôle temporel.
-            reference_prediction_year: Année de référence utilisée en prédiction pour l'échantillon "game".
+            reference_prediction_year: Exercice appliqué en prédiction aux polices d'un exercice absent de l'apprentissage.
             base_model: Modèle d'une phase précédente servant d'offset séquentiel.
 
         Raises:
@@ -304,7 +294,7 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
 
     @property
     def reference_prediction_year(self) -> int:
-        """Année de référence (par défaut 2024) appliquée aux polices "game" lors de la prédiction."""
+        """Exercice (par défaut 2024) appliqué en prédiction aux polices d'un exercice absent de l'apprentissage."""
         return self._reference_prediction_year
 
     @property
@@ -522,7 +512,13 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
         return clone
 
     def _effective_risk_years(self, dataset: PolicyDataset, *, fitting: bool = False) -> np.ndarray:
-        """Renvoie le vecteur des années de souscription utilisé pour le contrôle temporel."""
+        """Renvoie le vecteur des années de souscription utilisé pour le contrôle temporel.
+
+        Chaque police garde son exercice observé, qu'elle vienne de train ou de game. Seul un exercice
+        absent de l'apprentissage est remplacé par l'exercice de référence. Pour tarifer un portefeuille
+        futur sur l'exercice de référence, il faut donc le fixer dans les données
+        (voir ``PolicyDataset.with_risk_year``).
+        """
         raw_years = np.array(dataset.column_array(_YEAR_COLUMN), dtype=np.int64, copy=True)
         if fitting or not self._training_years:
             return raw_years
@@ -531,10 +527,8 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
             if self._reference_prediction_year in self._training_years
             else max(self._training_years)
         )
-        purposes = dataset.column_array("purpose")
-        is_game = purposes == "game"
         unseen_year = ~np.isin(raw_years, list(self._training_years))
-        raw_years[is_game | unseen_year] = int(ref_year)
+        raw_years[unseen_year] = int(ref_year)
         return raw_years
 
     def _base_log_offset(self, dataset: PolicyDataset) -> np.ndarray:

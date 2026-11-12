@@ -1,0 +1,409 @@
+"""Réseau de neurones à propagation avant pour la fréquence des sinistres, avec l'exposition en offset."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, ClassVar, Final, Optional, Self
+
+import numpy as np
+import pandas as pd
+
+from actuarial_pricing.domain.dataset import PolicyDataset
+from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
+from actuarial_pricing.modeling.base import CATEGORICAL_FEATURES, PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
+from actuarial_pricing.modeling.frequency._tree_features import YEAR_COLUMN, category_labels, mean_poisson_deviance
+
+__all__ = [
+    "PoissonNeuralNetworkFrequencyModel",
+    "NeuralNetworkFrequencyModel",
+    "NeuralNetFrequencyModel",
+]
+
+_ACTIVATIONS: Final[tuple[str, ...]] = ("tanh", "sigmoid")
+_OPTIMIZERS: Final[tuple[str, ...]] = ("adam", "momentum")
+_OUTPUT_INITS: Final[tuple[str, ...]] = ("random", "zero")
+_RARE_LEVEL: Final[str] = "_RARE_OR_UNSEEN_"
+_ADAM_BETA1: Final[float] = 0.9
+_ADAM_BETA2: Final[float] = 0.999
+_ADAM_EPS: Final[float] = 1e-8
+
+
+def _is_int(x: object, minimum: int) -> bool:
+    """Renvoie True si x est un entier supérieur ou égal à minimum (hors booléen)."""
+    return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
+
+
+def _is_real(x: object, low: float, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
+    """Renvoie True si x est un réel fini compris dans les bornes indiquées."""
+    if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
+        return False
+    return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
+
+
+def _activate(z: np.ndarray, name: str) -> np.ndarray:
+    """Applique la fonction d'activation."""
+    return np.tanh(z) if name == "tanh" else 1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
+
+
+def _activation_slope(a: np.ndarray, name: str) -> np.ndarray:
+    """Dérivée de l'activation, exprimée avec sa sortie a."""
+    return 1.0 - a * a if name == "tanh" else a * (1.0 - a)
+
+
+def _forward(weights: Sequence[tuple[np.ndarray, np.ndarray]], x: np.ndarray, activation: str) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Propage x dans le réseau ; renvoie le score de sortie et les sorties de chaque couche."""
+    outputs = [x]
+    for w, b in weights[:-1]:
+        outputs.append(_activate(outputs[-1] @ w + b, activation))
+    w, b = weights[-1]
+    return (outputs[-1] @ w + b)[:, 0], outputs
+
+
+def _gradients(weights: Sequence[tuple[np.ndarray, np.ndarray]], x: np.ndarray, y: np.ndarray, log_v: np.ndarray, activation: str, l2: float) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Calcule le gradient de la déviance de Poisson moyenne (plus la pénalité L2) par rapport aux poids."""
+    score, outputs = _forward(weights, x, activation)
+    delta = (2.0 * (np.exp(np.clip(score + log_v, -30.0, 30.0)) - y) / y.size)[:, None]
+    grads: list[tuple[np.ndarray, np.ndarray]] = []
+    for layer in range(len(weights) - 1, -1, -1):
+        w, _ = weights[layer]
+        grads.append((outputs[layer].T @ delta + 2.0 * l2 * w, delta.sum(axis=0)))
+        if layer > 0:
+            delta = (delta @ w.T) * _activation_slope(outputs[layer], activation)
+    return grads[::-1]
+
+
+def _init_weights(n_in: int, hidden: Sequence[int], intercept: float, rng: np.random.Generator) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Tire des poids gaussiens de variance 1 / nombre d'entrées ; le biais de sortie part de la fréquence moyenne."""
+    sizes = [n_in, *hidden, 1]
+    weights = [(rng.normal(0.0, 1.0 / math.sqrt(a), size=(a, b)), np.zeros(b)) for a, b in zip(sizes[:-1], sizes[1:])]
+    weights[-1] = (weights[-1][0], np.array([intercept]))
+    return weights
+
+
+def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator) -> np.ndarray:
+    """Renvoie un masque des polices tenues à l'écart, avec la même part de polices sinistrées."""
+    held = np.zeros(y.size, dtype=bool)
+    for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
+        held[rng.choice(group, size=int(round(fraction * group.size)), replace=False)] = True
+    return held
+
+
+class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
+    """Réseau de neurones de Poisson pour la fréquence, avec l'exposition en offset.
+
+    Args:
+        phase: Phase de modélisation.
+        features: Variables explicatives (toutes celles jusqu'à la phase par défaut).
+        hidden_layers: Nombre de neurones de chaque couche cachée.
+        activation: Fonction d'activation des couches cachées ("tanh" ou "sigmoid").
+        optimizer: Méthode de descente ("adam" ou "momentum").
+        learning_rate: Pas de la descente de gradient (> 0).
+        momentum: Coefficient d'inertie de la méthode du moment, dans [0, 1).
+        batch_size: Nombre de polices par lot (>= 1).
+        max_epochs: Nombre de passages sur les données (maximal si une part est tenue à l'écart) (>= 1).
+        patience: Nombre d'époques sans amélioration avant l'arrêt (>= 1).
+        l2_penalty: Pénalité sur le carré des poids, hors biais (>= 0).
+        validation_fraction: Part des polices tenue à l'écart pour l'arrêt, dans (0, 1) ; None pour apprendre sur toutes les polices pendant max_epochs époques.
+        n_networks: Nombre de réseaux moyennés (>= 1).
+        min_category_exposure: Exposition minimale d'une modalité gardée à part (>= 0).
+        random_state: Graine aléatoire (>= 0 ou None).
+        include_risk_year: Si True, ajoute l'exercice comme variable.
+        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
+        base_model: Modèle d'une phase précédente utilisé en offset.
+        output_init: Poids de la couche de sortie au départ : "random" (tirés au hasard) ou "zero" (le réseau part alors exactement du modèle de base).
+
+    Raises:
+        ValueError: Si un hyperparamètre est invalide.
+    """
+
+    objective: ClassVar[str] = "poisson"
+    link_function: ClassVar[str] = "log"
+    _backend: Optional[Mapping[str, Any]]
+
+    def __init__(
+        self,
+        phase: ModelingPhase,
+        features: Optional[Sequence[str]] = None,
+        *,
+        hidden_layers: Sequence[int] = (20,),
+        activation: str = "tanh",
+        optimizer: str = "adam",
+        learning_rate: float = 0.002,
+        momentum: float = 0.9,
+        batch_size: int = 5000,
+        max_epochs: int = 300,
+        patience: int = 20,
+        l2_penalty: float = 0.0,
+        validation_fraction: Optional[float] = 0.15,
+        n_networks: int = 1,
+        min_category_exposure: float = 100.0,
+        random_state: Optional[int] = None,
+        include_risk_year: bool = True,
+        reference_prediction_year: int = 2024,
+        base_model: Optional[ActuarialModel] = None,
+        output_init: str = "random",
+    ) -> None:
+        if features is None and isinstance(phase, ModelingPhase):
+            features = cumulative_phase_features(phase) if base_model is None else PHASE_FEATURES[phase]
+        super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model)
+        self._hidden_layers = tuple(hidden_layers) if isinstance(hidden_layers, Sequence) and not isinstance(hidden_layers, str) else hidden_layers
+        self._activation = activation
+        self._optimizer = optimizer
+        self._learning_rate = learning_rate
+        self._momentum = momentum
+        self._batch_size = batch_size
+        self._max_epochs = max_epochs
+        self._patience = patience
+        self._l2_penalty = l2_penalty
+        self._validation_fraction = validation_fraction
+        self._n_networks = n_networks
+        self._min_category_exposure = min_category_exposure
+        self._random_state = random_state
+        self._output_init = output_init
+        self._backend = None
+        if not self._rep_ok():
+            raise ValueError(f"invalid hyperparameters for {type(self).__name__}")
+
+    def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie les hyperparamètres du réseau."""
+        return {
+            "hidden_layers": self._hidden_layers,
+            "activation": self._activation,
+            "optimizer": self._optimizer,
+            "learning_rate": self._learning_rate,
+            "momentum": self._momentum,
+            "batch_size": self._batch_size,
+            "max_epochs": self._max_epochs,
+            "patience": self._patience,
+            "l2_penalty": self._l2_penalty,
+            "validation_fraction": self._validation_fraction,
+            "n_networks": self._n_networks,
+            "min_category_exposure": self._min_category_exposure,
+            "random_state": self._random_state,
+            "output_init": self._output_init,
+        }
+
+    def _require_fitted(self) -> Mapping[str, Any]:
+        """Renvoie les résultats appris ou lève une erreur si le modèle n'est pas ajusté."""
+        if not self._is_fitted or self._backend is None:
+            raise UnfittedModelError("PoissonNeuralNetworkFrequencyModel must be fitted first")
+        return self._backend
+
+    def _volume(self, dataset: PolicyDataset) -> np.ndarray:
+        """Renvoie le volume de chaque police : exposition fois prédiction du modèle de base."""
+        return np.exp(np.asarray(self._total_log_offset(dataset), dtype=np.float64))
+
+    def _columns(self, dataset: PolicyDataset) -> tuple[str, ...]:
+        """Renvoie les colonnes utilisées, l'exercice en dernier s'il est retenu."""
+        columns = [f for f in self._features if f != YEAR_COLUMN]
+        if (self._include_risk_year or YEAR_COLUMN in self._features) and np.unique(dataset.column_array(YEAR_COLUMN)).size > 1:
+            columns.append(YEAR_COLUMN)
+        return tuple(columns)
+
+    def _raw_values(self, dataset: PolicyDataset, columns: Sequence[str], *, fitting: bool) -> dict[str, np.ndarray]:
+        """Lit les colonnes brutes : modalités textuelles pour les catégorielles et l'exercice, réels sinon."""
+        raw: dict[str, np.ndarray] = {}
+        for col in columns:
+            if col == YEAR_COLUMN:
+                raw[col] = np.array([str(int(v)) for v in self._effective_risk_years(dataset, fitting=fitting).tolist()], dtype=object)
+            elif col in CATEGORICAL_FEATURES:
+                raw[col] = category_labels(dataset, col)
+            else:
+                raw[col] = np.asarray(dataset.column_array(col), dtype=np.float64)
+        return raw
+
+    def _learn_schema(self, raw: Mapping[str, np.ndarray], columns: Sequence[str], exposures: np.ndarray) -> dict[str, Any]:
+        """Fige les bornes des variables numériques et les modalités des indicatrices."""
+        scaling: dict[str, tuple[float, float, float]] = {}
+        levels: dict[str, tuple[str, ...]] = {}
+        references: dict[str, str] = {}
+        names: list[str] = []
+        for col in columns:
+            values = raw[col]
+            if values.dtype == object:
+                lv, inverse = np.unique(values, return_inverse=True)
+                expo = np.bincount(inverse, weights=exposures, minlength=lv.size)
+                kept = [str(l) for l, e in zip(lv.tolist(), expo.tolist()) if e >= self._min_category_exposure or col == YEAR_COLUMN]
+                if not kept:
+                    # Aucune modalité assez exposée : toutes sont gardées, sans regroupement.
+                    kept = [str(l) for l in lv.tolist()]
+                if len(kept) < lv.size:
+                    kept.append(_RARE_LEVEL)
+                expo_kept = {l: float(expo[lv.tolist().index(l)]) for l in kept if l != _RARE_LEVEL}
+                reference = max(expo_kept, key=lambda l: (expo_kept[l], l))
+                references[col] = reference
+                levels[col] = tuple(l for l in kept if l != reference)
+                names.extend(f"{col}[{l}]" for l in levels[col])
+            else:
+                finite = values[np.isfinite(values)]
+                lo, hi = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
+                scaling[col] = (float(np.median(finite)) if finite.size else 0.0, lo, hi if hi > lo else lo + 1.0)
+                names.append(col)
+        return {"columns": tuple(columns), "scaling": MappingProxyType(scaling), "levels": MappingProxyType(levels), "references": MappingProxyType(references), "input_names": tuple(names)}
+
+    @staticmethod
+    def _design(raw: Mapping[str, np.ndarray], schema: Mapping[str, Any]) -> np.ndarray:
+        """Construit la matrice d'entrée : variables numériques sur [0, 1] et indicatrices."""
+        blocks: list[np.ndarray] = []
+        for col in schema["columns"]:
+            values = raw[col]
+            if col in schema["levels"]:
+                kept = schema["levels"][col]
+                # La modalité de référence reste connue : elle garde le vecteur nul.
+                known = set(kept) | {schema.get("references", {}).get(col)}
+                labels = np.array([v if v in known or _RARE_LEVEL not in kept else _RARE_LEVEL for v in values.tolist()], dtype=object)
+                blocks.append(np.column_stack([(labels == l).astype(np.float64) for l in kept]) if kept else np.empty((values.size, 0)))
+            else:
+                med, lo, hi = schema["scaling"][col]
+                filled = np.where(np.isfinite(values), values, med)
+                blocks.append(((filled - lo) / (hi - lo))[:, None])
+        return np.hstack(blocks)
+
+    def _train_one(self, x: np.ndarray, y: np.ndarray, log_v: np.ndarray, rng: np.random.Generator) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+        """Ajuste un réseau avec arrêt sur la part tenue à l'écart ; renvoie les meilleurs poids et la trajectoire."""
+        held = np.zeros(y.size, dtype=bool) if self._validation_fraction is None else _stratified_holdout(y, self._validation_fraction, rng)
+        xf, yf, lf = x[~held], y[~held], log_v[~held]
+        xv, yv, lv = x[held], y[held], log_v[held]
+        weights = _init_weights(x.shape[1], self._hidden_layers, math.log(yf.sum() / np.exp(lf).sum()), rng)
+        if self._output_init == "zero":
+            weights[-1] = (np.zeros_like(weights[-1][0]), weights[-1][1])
+        moments = [(np.zeros_like(w), np.zeros_like(b), np.zeros_like(w), np.zeros_like(b)) for w, b in weights]
+        def valid_dev(ws: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
+            """Déviance moyenne sur la part tenue à l'écart (sur la part ajustée s'il n'y en a pas)."""
+            xe, ye, le = (xv, yv, lv) if yv.size else (xf, yf, lf)
+            return mean_poisson_deviance(ye, np.exp(np.clip(_forward(ws, xe, self._activation)[0] + le, -30.0, 30.0)))
+        best = [(w.copy(), b.copy()) for w, b in weights]
+        best_dev, best_epoch, step, path = valid_dev(weights), 0, 0, []
+        for epoch in range(1, self._max_epochs + 1):
+            order = rng.permutation(yf.size)
+            for start in range(0, yf.size, self._batch_size):
+                idx = order[start:start + self._batch_size]
+                grads = _gradients(weights, xf[idx], yf[idx], lf[idx], self._activation, self._l2_penalty)
+                step += 1
+                for k, ((w, b), (gw, gb)) in enumerate(zip(weights, grads)):
+                    mw, mb, vw, vb = moments[k]
+                    if self._optimizer == "momentum":
+                        mw, mb = self._momentum * mw - self._learning_rate * gw, self._momentum * mb - self._learning_rate * gb
+                        w, b = w + mw, b + mb
+                    else:
+                        mw, mb = _ADAM_BETA1 * mw + (1 - _ADAM_BETA1) * gw, _ADAM_BETA1 * mb + (1 - _ADAM_BETA1) * gb
+                        vw, vb = _ADAM_BETA2 * vw + (1 - _ADAM_BETA2) * gw**2, _ADAM_BETA2 * vb + (1 - _ADAM_BETA2) * gb**2
+                        c1, c2 = 1 - _ADAM_BETA1**step, 1 - _ADAM_BETA2**step
+                        w = w - self._learning_rate * (mw / c1) / (np.sqrt(vw / c2) + _ADAM_EPS)
+                        b = b - self._learning_rate * (mb / c1) / (np.sqrt(vb / c2) + _ADAM_EPS)
+                    weights[k], moments[k] = (w, b), (mw, mb, vw, vb)
+            dev = valid_dev(weights)
+            path.append(dev)
+            if not yv.size:
+                best, best_dev, best_epoch = weights, dev, epoch
+            elif dev < best_dev:
+                best, best_dev, best_epoch = [(w.copy(), b.copy()) for w, b in weights], dev, epoch
+            elif epoch - best_epoch >= self._patience:
+                break
+        best = [(w.copy(), b.copy()) for w, b in best]
+        for w, b in best:
+            w.flags.writeable = False
+            b.flags.writeable = False
+        trace = np.array(path)
+        trace.flags.writeable = False
+        return best, {"best_epoch": best_epoch, "validation_mean_deviance": best_dev if yv.size else math.nan, "validation_path": trace, "uses_holdout": bool(yv.size)}
+
+    def _network_mean(self, x: np.ndarray) -> np.ndarray:
+        """Renvoie la moyenne des fréquences annuelles des réseaux, avant équilibrage."""
+        be = self._require_fitted()
+        return np.mean([np.exp(np.clip(_forward(ws, x, be["activation"])[0], -30.0, 30.0)) for ws in be["networks"]], axis=0)
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste le ou les réseaux sur toutes les polices d'entraînement."""
+        y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
+        if float(y.sum()) <= 0.0:
+            raise ValueError("no claim in the training sample: cannot fit PoissonNeuralNetworkFrequencyModel")
+        volumes = self._volume(prepared_dataset)
+        columns = self._columns(prepared_dataset)
+        raw = self._raw_values(prepared_dataset, columns, fitting=True)
+        schema = self._learn_schema(raw, columns, np.asarray(self._exposure(prepared_dataset), dtype=np.float64))
+        x = self._design(raw, schema)
+        rng = np.random.default_rng(self._random_state)
+        networks, traces = [], []
+        for _ in range(self._n_networks):
+            ws, trace = self._train_one(x, y, np.log(volumes), np.random.default_rng(rng.integers(0, 2**31 - 1)))
+            networks.append(tuple(ws))
+            traces.append(MappingProxyType(trace))
+        backend: dict[str, Any] = {**schema, "activation": self._activation, "networks": tuple(networks), "traces": tuple(traces)}
+        mu_raw = volumes * np.mean([np.exp(np.clip(_forward(ws, x, self._activation)[0], -30.0, 30.0)) for ws in networks], axis=0)
+        backend["balance_factor"] = float(y.sum() / mu_raw.sum())
+        backend["train_mean_deviance"] = mean_poisson_deviance(y, backend["balance_factor"] * mu_raw)
+        backend["n_weights"] = int(sum(w.size + b.size for w, b in networks[0]))
+        return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
+
+    def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit le nombre attendu de sinistres pour chaque police."""
+        be = self._require_fitted()
+        x = self._design(self._raw_values(dataset, be["columns"], fitting=False), be)
+        return be["balance_factor"] * self._volume(dataset) * self._network_mean(x)
+
+    def partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, *, max_rows: int = 20000, random_state: int = 0) -> pd.DataFrame:
+        """Calcule la dépendance partielle de la fréquence annuelle à une variable.
+
+        Args:
+            dataset: Polices sur lesquelles on moyenne les autres variables.
+            feature: Variable étudiée.
+            grid: Valeurs (ou modalités) à évaluer ; toutes les valeurs observées par défaut.
+            max_rows: Nombre maximal de polices tirées pour la moyenne.
+            random_state: Graine du tirage des polices.
+
+        Returns:
+            Tableau value, annual_frequency.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+            KeyError: Si la variable n'est pas utilisée par le réseau.
+        """
+        be = self._require_fitted()
+        if feature not in be["columns"]:
+            raise KeyError(f"unknown feature {feature!r}; available: {list(be['columns'])}")
+        if dataset.size() > max_rows:
+            dataset = dataset.subset_by_indices(np.sort(np.random.default_rng(random_state).choice(dataset.size(), size=max_rows, replace=False)))
+        raw = self._raw_values(dataset, be["columns"], fitting=False)
+        categorical = raw[feature].dtype == object
+        if grid is None:
+            grid = sorted(set(raw[feature].tolist())) if categorical else np.unique(raw[feature][np.isfinite(raw[feature])]).tolist()
+        rows = []
+        for value in grid:
+            changed = dict(raw)
+            changed[feature] = np.full(dataset.size(), str(value) if categorical else float(value), dtype=object if categorical else np.float64)
+            rows.append({"value": value, "annual_frequency": be["balance_factor"] * float(self._network_mean(self._design(changed, be)).mean())})
+        return pd.DataFrame(rows)
+
+    def _rep_ok(self) -> bool:
+        """Vérifie les hyperparamètres du réseau puis ceux de la classe parente."""
+        hidden = getattr(self, "_hidden_layers", (1,))
+        if not (
+            isinstance(hidden, tuple) and len(hidden) >= 1 and all(_is_int(h, 1) for h in hidden)
+            and getattr(self, "_activation", "tanh") in _ACTIVATIONS
+            and getattr(self, "_optimizer", "adam") in _OPTIMIZERS
+            and getattr(self, "_output_init", "random") in _OUTPUT_INITS
+            and _is_real(getattr(self, "_learning_rate", 0.001), 0.0, low_open=True)
+            and _is_real(getattr(self, "_momentum", 0.9), 0.0, 1.0, high_open=True)
+            and _is_int(getattr(self, "_batch_size", 1), 1)
+            and _is_int(getattr(self, "_max_epochs", 1), 1)
+            and _is_int(getattr(self, "_patience", 1), 1)
+            and _is_real(getattr(self, "_l2_penalty", 0.0), 0.0)
+            and (getattr(self, "_validation_fraction", 0.15) is None or _is_real(self._validation_fraction, 0.0, 1.0, low_open=True, high_open=True))
+            and _is_int(getattr(self, "_n_networks", 1), 1)
+            and _is_real(getattr(self, "_min_category_exposure", 0.0), 0.0)
+            and (getattr(self, "_random_state", None) is None or _is_int(self._random_state, 0))
+        ):
+            return False
+        if not super()._rep_ok():
+            return False
+        backend = getattr(self, "_backend", None)
+        if not self._is_fitted:
+            return backend is None
+        return isinstance(backend, Mapping) and len(backend.get("networks", ())) == self._n_networks and backend["balance_factor"] > 0.0
+
+
+NeuralNetworkFrequencyModel = PoissonNeuralNetworkFrequencyModel
+NeuralNetFrequencyModel = PoissonNeuralNetworkFrequencyModel

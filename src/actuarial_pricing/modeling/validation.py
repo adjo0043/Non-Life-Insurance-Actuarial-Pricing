@@ -1,8 +1,4 @@
-"""Validation croisée hors échantillon et stabilité temporelle.
-
-Ce module fournit la validation croisée (K-fold stratifié ou temporel)
-ainsi que l'analyse de stabilité par année de souscription.
-"""
+"""Validation croisée hors échantillon et analyse de stabilité temporelle par exercice."""
 
 from __future__ import annotations
 
@@ -24,6 +20,7 @@ __all__ = [
     "CrossValidationReport",
     "cross_validate_model",
     "evaluate_temporal_stability",
+    "out_of_fold_predictions",
 ]
 
 _VALID_CV_STRATEGIES: frozenset[str] = frozenset({"stratified_kfold", "forward_temporal"})
@@ -384,3 +381,56 @@ def evaluate_temporal_stability(
                 results[int(yr)] = float(dev)
 
     return MappingProxyType(results)
+
+
+def out_of_fold_predictions(
+    model: FrequencyModel,
+    dataset: PolicyDataset,
+    n_splits: int = 5,
+    transformers: Sequence[FeatureTransformer] = (),
+    *,
+    random_state: Optional[int] = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Prédit chaque police par le modèle ajusté sans elle (validation croisée).
+
+    Les plis sont ceux de ``cross_validate_model`` avec la même graine. Les
+    transformateurs sont ajustés sur le pli d'entraînement seulement.
+
+    Args:
+        model: Modèle de fréquence non ajusté.
+        dataset: Jeu de données d'entraînement non vide.
+        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
+        transformers: Transformateurs à ajuster dans chaque pli.
+        random_state: Graine des plis.
+
+    Returns:
+        Couple (prédictions, numéro du pli) en lecture seule, dans l'ordre de ``dataset``.
+
+    Raises:
+        TypeError: Si ``model`` n'est pas un modèle de fréquence.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si ``n_splits`` est hors bornes.
+    """
+    if not isinstance(model, FrequencyModel):
+        raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot predict out of fold on an empty PolicyDataset.")
+    if not _is_int(n_splits) or n_splits < 2 or n_splits > dataset.size():
+        raise ValueError(f"n_splits must be an int in [2, {dataset.size()}], got {n_splits!r}.")
+    preds = np.full(dataset.size(), np.nan)
+    fold_id = np.full(dataset.size(), -1, dtype=np.int64)
+    for k, (train_idx, val_idx) in enumerate(_build_stratified_folds(dataset, n_splits, random_state)):
+        train_fold = dataset.subset_by_indices(train_idx)
+        val_fold = dataset.subset_by_indices(val_idx)
+        for transformer in transformers:
+            fitted_transformer = transformer.fit(train_fold)
+            train_fold = fitted_transformer.transform_dataset(train_fold)
+            val_fold = fitted_transformer.transform_dataset(val_fold)
+        preds[val_idx] = model.fit(train_fold).predict(val_fold)
+        fold_id[val_idx] = k
+    assert np.all(np.isfinite(preds)) and np.all(fold_id >= 0), "every policy must be predicted exactly once"
+    preds.setflags(write=False)
+    fold_id.setflags(write=False)
+    return preds, fold_id

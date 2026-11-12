@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
-"""Script de visualisation exploratoire (EDA) pour le projet de tarification Non-Vie.
+"""Analyse exploratoire et génération des figures et tableaux de diagnostic du portefeuille.
 
-S'appuie sur les structures immuables et les fonctions testées du package ``actuarial_pricing``
-(``domain``, ``preprocessing``, ``analytics``, ``modeling``, ``pricing``).
+Usage :
+    python scripts/eda/generate_eda_figures.py -i Data/sample_auto_ulb.csv -o outputs/eda_figures
 """
 
 from __future__ import annotations
@@ -12,14 +11,17 @@ import os
 import sys
 from pathlib import Path
 
-import matplotlib.gridspec as gridspec
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import seaborn as sns
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.gridspec as gridspec  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import seaborn as sns  # noqa: E402
 
 # Permet d'importer le package src/actuarial_pricing lorsque le script est exécuté directement.
-_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SRC_DIR = _PROJECT_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
@@ -62,6 +64,7 @@ from actuarial_pricing.analytics.exposure import (  # noqa: E402
     one_way_claims_table,
     severity_inflation_index,
 )
+from actuarial_pricing.preprocessing.transformers import QuantileClipper  # noqa: E402
 
 # ==============================================================================
 # 0. PARAMÈTRES DE L'ANALYSE
@@ -207,17 +210,55 @@ def build_dataframe_from_dataset(dataset: PolicyDataset, *, is_train: bool = Tru
 # ==============================================================================
 # 3. CHARGEMENT OFFICIEL VIA POLICYDATASET & SÉPARATION TRAIN / GAME
 # ==============================================================================
+def _verify_csv_integrity(filepath: str, sep: str, train_ds: PolicyDataset, game_ds: PolicyDataset) -> None:
+    """Vérifie que la lecture par PolicyDataset n'altère aucune valeur de la base corrigée."""
+    for col in ("admi_risk_exposure", "claim_number", "claim_amount"):
+        arr = train_ds.column_array(col)
+        if not bool(np.all(np.isfinite(arr))):
+            sys.exit(f"[ERREUR] Valeurs manquantes ou non finies détectées dans '{col}' sur train.")
+    for col in ("claim_number", "claim_amount"):
+        if game_ds.size() > 0 and not bool(np.all(np.isnan(game_ds.column_array(col)))):
+            sys.exit(f"[ERREUR] Cible '{col}' non manquante sur game dans PolicyDataset.")
+
+    raw = pd.read_csv(filepath, sep=sep, encoding="utf-8", low_memory=False)
+    if "claim_amt_cut_md" in raw.columns and "claim_amt_cut_tpl_md" not in raw.columns:
+        raw["claim_amt_cut_tpl_md"] = raw["claim_amt_cut_md"]
+    purpose = raw["purpose"].astype(str).str.strip().str.lower()
+    raw_tr = raw.loc[purpose == "train"]
+    raw_ga = raw.loc[purpose == "game"]
+    for col in ("claim_nb_tpl_md", "claim_nb_tpl_bi", "claim_amt_cut_tpl_md", "claim_amt_cut_tpl_bi"):
+        if col in raw_ga.columns and int(raw_ga[col].notna().sum()) > 0:
+            sys.exit(f"[ERREUR] Cible '{col}' non manquante sur game dans le CSV brut.")
+
+    exp_ds = float(train_ds.column_array("admi_risk_exposure").sum())
+    amt_ds = float(train_ds.column_array("claim_amount").sum())
+    exp_csv = float(pd.to_numeric(raw_tr["admi_risk_exposure"], errors="coerce").sum())
+    amt_csv = float(pd.to_numeric(raw_tr["claim_amt_cut_tpl_md"], errors="coerce").sum())
+    if abs(exp_ds - exp_csv) > 1e-6:
+        sys.exit(f"[ERREUR] Écart sur admi_risk_exposure : PolicyDataset={exp_ds:.8f} vs CSV={exp_csv:.8f}.")
+    if abs(amt_ds - amt_csv) > 1e-6:
+        sys.exit(f"[ERREUR] Écart sur claim_amount : PolicyDataset={amt_ds:.8f} vs CSV={amt_csv:.8f}.")
+    print(
+        f"[INFO] Contrôle d'intégrité CSV vs PolicyDataset réussi : 0 valeur non finie sur train, "
+        f"cibles game 100 % manquantes, écart exposition = {abs(exp_ds - exp_csv):.2e} AP, "
+        f"écart sinistres = {abs(amt_ds - amt_csv):.2e} €."
+    )
+
 def load_and_filter_train_data(
-    filepath: str = "Data/Database.csv",
+    filepath: str = "Data/sample_auto_ulb.csv",
 ) -> tuple[PolicyDataset, PolicyDataset, pd.DataFrame, pd.DataFrame]:
-    """Charge le portefeuille via ``PolicyDataset.from_csv_file``, sépare ``train`` et ``game``
-    via ``split_by_purpose()``, inspecte ``degenerate_columns()`` et construit les vues Pandas
-    légères pour l'affichage graphique.
+    """Charge le portefeuille via PolicyDataset, sépare train et game et vérifie l'intégrité.
+
+    Args:
+        filepath: Chemin vers le fichier CSV du portefeuille.
+
+    Returns:
+        Tuple contenant train_ds, game_ds, df_train et df_game.
     """
     if not os.path.exists(filepath):
         sys.exit(
             f"[ERREUR] Fichier '{filepath}' introuvable depuis '{os.getcwd()}'.\n"
-            f"Veuillez vérifier le chemin ou passer --input chemin/vers/Database.csv"
+            f"Veuillez vérifier le chemin ou passer --input chemin/vers/sample_auto_ulb.csv"
         )
 
     print(f"[INFO] Lecture et validation du portefeuille via PolicyDataset.from_csv_file('{filepath}')...")
@@ -231,6 +272,7 @@ def load_and_filter_train_data(
 
     train_ds, game_ds = dataset.split_by_purpose()
     assert train_ds._rep_ok() and game_ds._rep_ok()
+    _verify_csv_integrity(filepath, sep, train_ds, game_ds)
     n_tot = max(dataset.size(), 1)
     print(
         f"[INFO] Séparation officielle split_by_purpose() : "
@@ -411,6 +453,39 @@ def print_complementary_eda_diagnostics(
         f"flg_veh_age = {int(extract_flg_veh_age(train_imputed, max_veh_age=VEHICLE_AGE_CAP).sum()):,} | "
         f"flg_missing_ycf = {int(extract_flg_missing_ycf(train_imputed).sum()):,}"
     )
+    ycf_tr = train_ds.column_array("veh_years_claim_free")
+    vage_tr = train_ds.column_array("veh_age")
+    obs_tr = ~np.isnan(ycf_tr)
+    eq_tr = int(np.sum(ycf_tr[obs_tr] == vage_tr[obs_tr]))
+    n_obs_tr = int(np.sum(obs_tr))
+    if game_ds.size() > 0:
+        ycf_ga = game_ds.column_array("veh_years_claim_free")
+        vage_ga = game_ds.column_array("veh_age")
+        obs_ga = ~np.isnan(ycf_ga)
+        eq_ga = int(np.sum(ycf_ga[obs_ga] == vage_ga[obs_ga]))
+        n_obs_ga = int(np.sum(obs_ga))
+    else:
+        ycf_ga = np.array([], dtype=np.float64)
+        eq_ga, n_obs_ga = 0, 0
+    print(
+        f"      - Contrôle veh_years_claim_free == veh_age (polices renseignées) : "
+        f"train = {eq_tr:,} sur {n_obs_tr:,} | game = {eq_ga:,} sur {n_obs_ga:,}"
+    )
+    print("      - Part de veh_years_claim_free manquant par exercice (polices et exposition) :")
+    for yr in sorted(int(y) for y in np.unique(yr_tr)):
+        m_tr = yr_tr == yr
+        na_m_tr = np.isnan(ycf_tr[m_tr])
+        pol_pct_tr = float(na_m_tr.mean() * 100.0)
+        exp_pct_tr = float(exp_tr[m_tr][na_m_tr].sum() / max(exp_tr[m_tr].sum(), 1e-12) * 100.0)
+        m_ga = yr_ga == yr
+        if int(np.sum(m_ga)) > 0:
+            na_m_ga = np.isnan(ycf_ga[m_ga])
+            pol_pct_ga = float(na_m_ga.mean() * 100.0)
+            exp_pct_ga = float(exp_ga[m_ga][na_m_ga].sum() / max(exp_ga[m_ga].sum(), 1e-12) * 100.0)
+            ga_str = f"game : {pol_pct_ga:>6.2f}% polices, {exp_pct_ga:>6.2f}% expo"
+        else:
+            ga_str = "game : n/a"
+        print(f"        * {yr} : train = {pol_pct_tr:>6.2f}% polices, {exp_pct_tr:>6.2f}% expo | {ga_str}")
 
     print(
         f"\n   c) Modalités inédites ou rares (< {RARE_LEVEL_MIN_EXPOSURE:.0f} AP sur train -> {UNSEEN_CATEGORY_TOKEN}) :"
@@ -491,7 +566,7 @@ def print_complementary_eda_diagnostics(
     print(f"   - severity_bar = sum(C) / sum(N)              : {base_sev.severity_bar:,.2f} €")
     print(f"   - Somme des primes pures = somme des coûts    : {float(pure_prem.sum()):,.2f} € "
           f"(charge observée {float(train_ds.column_array('claim_amount').sum()):,.2f} €)")
-    print(f"   - Validation croisée 5 plis (déviance Poisson): {cv_report.mean_score:.4f} ± {cv_report.std_score:.4f}")
+    print(f"   - Validation croisée 5 plis (déviance Poisson): {cv_report.mean_score:.4f} +/- {cv_report.std_score:.4f}")
     print("   - Déviance Poisson par année                  : "
           + ", ".join(f"{yr}: {dev:.4f}" for yr, dev in sorted(temporal_dev.items())))
 
@@ -568,6 +643,48 @@ def print_complementary_eda_diagnostics(
         print(f"   {col:<22} | {str(grp.index[0]):>12} | {grp.iloc[0]:>12,.1f} AP | {grp.iloc[0] / total_exp * 100:>6.2f} %")
     print(f"   -> admi_risk_year : la référence tarifaire retenue est {REFERENCE_YEAR} (choix prospectif, "
           "et non la modalité la plus exposée si elles diffèrent).")
+
+    # ------------------------------------------------------------------
+    # BLOC 8 : Valeurs aberrantes et quantiles extrêmes du véhicule
+    # ------------------------------------------------------------------
+    print("\n8. VALEURS ABERRANTES ET QUANTILES EXTRÊMES (0,5 % / 99,5 %) DES VARIABLES VÉHICULE")
+    print("-" * 95)
+    w_tr = train_ds.column_array("veh_weight")
+    p_tr = train_ds.column_array("veh_power")
+    v_tr = train_ds.column_array("veh_value")
+    w_ga = game_ds.column_array("veh_weight") if game_ds.size() > 0 else np.array([], dtype=np.float64)
+    p_ga = game_ds.column_array("veh_power") if game_ds.size() > 0 else np.array([], dtype=np.float64)
+    v_ga = game_ds.column_array("veh_value") if game_ds.size() > 0 else np.array([], dtype=np.float64)
+    print(
+        f"   - veh_weight == 0    : train = {int(np.sum(w_tr == 0)):>6,} | game = {int(np.sum(w_ga == 0)):>6,}\n"
+        f"   - veh_weight > 5000  : train = {int(np.sum(w_tr > 5000)):>6,} | game = {int(np.sum(w_ga > 5000)):>6,}\n"
+        f"   - veh_power == 0     : train = {int(np.sum(p_tr == 0)):>6,} | game = {int(np.sum(p_ga == 0)):>6,}\n"
+        f"   - veh_value == 0     : train = {int(np.sum(v_tr == 0)):>6,} | game = {int(np.sum(v_ga == 0)):>6,}"
+    )
+    print(f"   {'Variable':<14} | {'Q 0,5% (train)':>14} | {'Q 99,5% (train)':>15} | {'< Q 0,5%':>10} | {'> Q 99,5%':>10}")
+    outlier_rows: list[dict[str, float | int | str]] = []
+    veh_bounds: dict[str, tuple[int | float, int | float]] = {}
+    for col, arr_t, arr_g in (("veh_power", p_tr, p_ga), ("veh_value", v_tr, v_ga), ("veh_weight", w_tr, w_ga)):
+        q005, q995 = (float(x) for x in np.quantile(arr_t[np.isfinite(arr_t)], [0.005, 0.995]))
+        n_low = int(np.sum(arr_t < q005))
+        n_high = int(np.sum(arr_t > q995))
+        b_low: int | float = int(q005) if q005.is_integer() else q005
+        b_high: int | float = int(q995) if q995.is_integer() else q995
+        veh_bounds[col] = (b_low, b_high)
+        print(f"   {col:<14} | {q005:>14,.1f} | {q995:>15,.1f} | {n_low:>10,} | {n_high:>10,}")
+        outlier_rows.append({
+            "variable": col,
+            "n_zero_train": int(np.sum(arr_t == 0)),
+            "n_zero_game": int(np.sum(arr_g == 0)),
+            "n_gt_5000_train": int(np.sum(arr_t > 5000)) if col == "veh_weight" else 0,
+            "n_gt_5000_game": int(np.sum(arr_g > 5000)) if col == "veh_weight" else 0,
+            "q005_train": q005,
+            "q995_train": q995,
+            "n_below_q005_train": n_low,
+            "n_above_q995_train": n_high,
+        })
+    results["vehicle_outliers"] = pd.DataFrame(outlier_rows)
+    results["vehicle_bounds"] = veh_bounds
     print("=" * 95)
     return results
 
@@ -578,7 +695,18 @@ def print_complementary_eda_diagnostics(
 _INTEGER_HIST_COLUMNS = frozenset({"driv_m_age", "veh_age", "cont_seniority"})
 
 
-def plot_fig1_data_quality(df: pd.DataFrame, out_dir: str) -> None:
+def plot_fig1_data_quality(
+    df: pd.DataFrame,
+    out_dir: str,
+    veh_bounds: dict[str, tuple[int | float, int | float]] | None = None,
+) -> None:
+    """Trace la grille 2x3 d'audit des valeurs manquantes et des distributions numériques.
+
+    Args:
+        df: DataFrame d'entraînement issu de PolicyDataset.
+        out_dir: Dossier de sauvegarde de la figure.
+        veh_bounds: Bornes quantiles optionnelles pour veh_value et veh_power.
+    """
     fig = plt.figure(figsize=(15.5, 9.2))
     gs = gridspec.GridSpec(2, 3, height_ratios=[1, 1.15], hspace=0.38, wspace=0.28)
 
@@ -615,11 +743,12 @@ def plot_fig1_data_quality(df: pd.DataFrame, out_dir: str) -> None:
     sns.despine(ax=ax_miss)
 
     # Panneaux B-F : Distributions numériques & bornes officielles (DRIVER_AGE_CAPPING_BOUNDS, VEHICLE_AGE_CAP)
+    vb = veh_bounds or {}
     num_specs = [
         ("driv_m_age", "B. Âge conducteur principal (driv_m_age)", "Âge (années)", OKABE_ITO["blue"], DRIVER_AGE_CAPPING_BOUNDS),
         ("veh_age", "C. Âge du véhicule (veh_age)", "Âge (années)", OKABE_ITO["green"], (0, VEHICLE_AGE_CAP)),
-        ("veh_value", "D. Valeur véhicule (arrondie 1 000 €)", "Valeur (€)", OKABE_ITO["purple"], None),
-        ("veh_power", "E. Puissance moteur (pics de discrétisation kW)", "Puissance (kW)", OKABE_ITO["orange"], None),
+        ("veh_value", "D. Valeur véhicule (arrondie 1 000 €)", "Valeur (€)", OKABE_ITO["purple"], vb.get("veh_value")),
+        ("veh_power", "E. Puissance moteur (pics de discrétisation kW)", "Puissance (kW)", OKABE_ITO["orange"], vb.get("veh_power")),
         ("cont_seniority", "F. Ancienneté du contrat (cont_seniority)", "Ancienneté (années)", OKABE_ITO["sky"], None),
     ]
     positions = [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
@@ -682,7 +811,7 @@ def plot_fig2_categorical_temporal(df: pd.DataFrame, out_dir: str) -> None:
     ax.set_ylim(0, max(yr_counts.values) * 1.18)
     ax.set_ylabel("Part du portefeuille d'entraînement (%)")
     ax.set_xlabel("Année d'observation (admi_risk_year)")
-    ax.set_title("A. Répartition temporelle du portefeuille (2021–2024)")
+    ax.set_title("A. Répartition temporelle du portefeuille (2021-2024)")
     sns.despine(ax=ax)
 
     # Panneau B : Exposition cumulée par marque de véhicule (veh_make)
@@ -747,8 +876,8 @@ def plot_fig2_categorical_temporal(df: pd.DataFrame, out_dir: str) -> None:
         ax.text(
             0.97,
             0.18,
-            f"Audit veh_seats ({int(seats.min())}–{int(seats.max())} places) :\n"
-            f"• 5 places : {s5_pct:.1f}% des polices\n• Vans en 2–3 places : {s23_van_pct:.1f}%",
+            f"Audit veh_seats ({int(seats.min())}-{int(seats.max())} places) :\n"
+            f"- 5 places : {s5_pct:.1f}% des polices\n- Vans en 2-3 places : {s23_van_pct:.1f}%",
             transform=ax.transAxes,
             ha="right",
             va="bottom",
@@ -1142,7 +1271,7 @@ def plot_fig6_spatial_postcode2(train_ds: PolicyDataset, out_dir: str) -> None:
     e_grid = np.geomspace(max(tab.exposure.min(), 1.0), tab.exposure.max() * 1.05, 200)
     for z, ls in ((1.96, "--"), (3.0, ":")):
         band = z * np.sqrt(lam / e_grid)
-        ax_f.plot(e_grid, 100 * (lam + band), ls, color=OKABE_ITO["grey"], lw=1.1, label=f"lambda ± {z:g} sqrt(lambda/E)")
+        ax_f.plot(e_grid, 100 * (lam + band), ls, color=OKABE_ITO["grey"], lw=1.1, label=f"lambda +/- {z:g} sqrt(lambda/E)")
         ax_f.plot(e_grid, 100 * np.maximum(lam - band, 0.0), ls, color=OKABE_ITO["grey"], lw=1.1)
     z_scores = (tab.frequency - lam) / np.sqrt(lam / tab.exposure)
     colors = np.where(np.abs(z_scores) > 1.96, OKABE_ITO["orange"], OKABE_ITO["blue"])
@@ -1199,7 +1328,7 @@ def plot_fig7_exposure_proportionality(audit, out_dir: str) -> None:
     ax.set_ylabel("sum N / sum e (%, échelle log)")
     ax.set_title(
         f"A. Fréquence annualisée par tranche (IC exact 95 %)\n"
-        f"[b(log(e)) = {audit.beta_log_exposure:.3f} ± {1.96 * audit.se_beta_log_exposure:.3f} ; offset : b = 1]"
+        f"[b(log(e)) = {audit.beta_log_exposure:.3f} +/- {1.96 * audit.se_beta_log_exposure:.3f} ; offset : b = 1]"
     )
     ax.legend(fontsize=8)
     sns.despine(ax=ax)
@@ -1231,21 +1360,30 @@ def plot_fig7_exposure_proportionality(audit, out_dir: str) -> None:
 # ==============================================================================
 # FIGURE 8 : ANALYSES UNIVARIÉES DE FRÉQUENCE
 # ==============================================================================
-def compute_one_way_tables(train_ds: PolicyDataset) -> list[GroupedClaimsTable]:
-    """Analyses univariées des variables tarifaires et des indicatrices de collecte."""
+def compute_one_way_tables(train_ds: PolicyDataset, severity_index: dict[int, float] | None = None) -> list[GroupedClaimsTable]:
+    """Analyses univariées des variables tarifaires et des indicatrices de collecte.
+
+    Args:
+        train_ds: Jeu de données d'entraînement.
+        severity_index: Facteur par exercice appliqué aux montants (None : montants bruts).
+
+    Returns:
+        Un tableau par variable, dans l'ordre d'affichage des figures 8 et 8b.
+    """
     tables: list[GroupedClaimsTable] = []
     for col, continuous in ONE_WAY_VARIABLES:
         if continuous:
             vals = np.asarray(train_ds.column_array(col), dtype=np.float64)
-            tables.append(one_way_claims_table(train_ds, col, bin_edges=_quantile_edges(vals, N_QUANTILE_BINS)))
+            edges = _quantile_edges(vals, N_QUANTILE_BINS)
+            tables.append(one_way_claims_table(train_ds, col, bin_edges=edges, severity_index=severity_index))
         else:
-            tables.append(one_way_claims_table(train_ds, col))
+            tables.append(one_way_claims_table(train_ds, col, severity_index=severity_index))
     min_age, max_age = DRIVER_AGE_CAPPING_BOUNDS
     flags = extract_capping_and_missingness_indicators(
         train_ds, min_driver_age=min_age, max_driver_age=max_age, max_veh_age=VEHICLE_AGE_CAP,
     )
     for name, arr in flags.items():
-        tables.append(one_way_claims_table(train_ds, name, values=np.asarray(arr, dtype=np.int64)))
+        tables.append(one_way_claims_table(train_ds, name, values=np.asarray(arr, dtype=np.int64), severity_index=severity_index))
     return tables
 
 
@@ -1277,6 +1415,201 @@ def plot_fig8_one_way(tables: list[GroupedClaimsTable], lambda_hat: float, out_d
     save_figure(fig, os.path.join(out_dir, "fig8_eda_frequence_univariee.png"))
 
 
+def plot_fig8b_severity_one_way(tables: list[GroupedClaimsTable], mean_severity: float, out_dir: str) -> None:
+    """Grille des sévérités univariées indexées (+/- 1,96 erreur standard) avec le nombre de sinistres en barres."""
+    n = len(tables)
+    ncol = 4
+    nrow = int(np.ceil(n / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(4.6 * ncol, 3.6 * nrow), squeeze=False)
+    plt.subplots_adjust(hspace=0.95, wspace=0.42, top=0.93)
+    for idx, tab in enumerate(tables):
+        ax = axes[idx // ncol, idx % ncol]
+        x = np.arange(len(tab.labels))
+        ax2 = ax.twinx()
+        ax2.bar(x, tab.claims, color=OKABE_ITO["sky"], alpha=0.35, width=0.7)
+        ax2.set_yticks([])
+        ax.errorbar(x, tab.severity_mean, yerr=1.96 * np.nan_to_num(tab.severity_se),
+                    fmt="-o", color=OKABE_ITO["green"], ecolor=OKABE_ITO["grey"], capsize=2, markersize=4, zorder=3)
+        ax.axhline(mean_severity, color=OKABE_ITO["orange"], lw=1.0, linestyle="--")
+        ax.set_zorder(ax2.get_zorder() + 1)
+        ax.patch.set_visible(False)
+        ax.set_xticks(x)
+        ax.set_xticklabels(tab.labels, rotation=55, ha="right", fontsize=6.8)
+        ax.set_title(tab.variable, fontsize=9.5)
+        ax.set_ylabel(f"Sév. indexée {REFERENCE_YEAR} (€)", fontsize=8)
+    for idx in range(n, nrow * ncol):
+        axes[idx // ncol, idx % ncol].set_visible(False)
+    save_figure(fig, os.path.join(out_dir, "fig8b_eda_severite_one_way.png"))
+
+
+# ==============================================================================
+# COMPLÉMENTS : ACP PONDÉRÉE PAR L'EXPOSITION ET AUDIT D'ÉCRÊTEMENT DES MONTANTS
+# ==============================================================================
+def _weighted_pca_table(train_ds: PolicyDataset) -> pd.DataFrame:
+    """Compare l'ACP de la figure 4 à l'ACP pondérée par l'exposition sur les variables véhicule écrêtées."""
+    cols = list(DEFAULT_PCA_FEATURES)
+    clipped = QuantileClipper().fit(train_ds).transform_dataset(train_ds)
+    plain = compute_pca_diagnostics(train_ds, columns=cols)
+    weighted = compute_pca_diagnostics(clipped, columns=cols, weights="exposure")
+    table = pd.DataFrame({
+        "axe": np.arange(1, len(plain["eigenvalues"]) + 1),
+        "valeur_propre": plain["eigenvalues"], "part_variance": plain["explained_variance_ratio"],
+        "valeur_propre_ponderee": weighted["eigenvalues"], "part_variance_ponderee": weighted["explained_variance_ratio"],
+    })
+    print("\n[INFO] ACP de la figure 4 contre ACP pondérée par l'exposition (puissance, valeur et poids écrêtés) :")
+    for row in table.itertuples(index=False):
+        print(f"       - axe {row.axe} : valeur propre {row.valeur_propre:.3f} ({100 * row.part_variance:.1f} %) | "
+              f"pondérée {row.valeur_propre_ponderee:.3f} ({100 * row.part_variance_ponderee:.1f} %)")
+    return table
+
+
+def _censoring_row(label: str, costs: np.ndarray) -> dict[str, float | int | str]:
+    """Résume la queue haute d'un vecteur de coûts : maximum, effectif au maximum et valeur la plus fréquente."""
+    top = float(costs.max())
+    values, counts = np.unique(np.round(costs, 2), return_counts=True)
+    mode = int(np.argmax(counts))
+    return {
+        "garantie": label, "n_sinistres": int(costs.size), "maximum": top, "n_au_maximum": int(np.sum(np.abs(costs - top) <= 1e-6)),
+        "part_charge_au_maximum": float(costs[np.abs(costs - top) <= 1e-6].sum() / costs.sum()),
+        "n_top_0_1_pct": int(np.sum(costs >= np.quantile(costs, 0.999))), "valeur_la_plus_frequente": float(values[mode]),
+        "n_valeur_la_plus_frequente": int(counts[mode]),
+    }
+
+
+def _audit_amount_censoring(filepath: str, train_ds: PolicyDataset) -> pd.DataFrame:
+    """Cherche une accumulation de coûts au maximum observé, signe d'un écrêtement des montants."""
+    n = train_ds.column_array("claim_number")
+    c = train_ds.column_array("claim_amount")
+    rows = [_censoring_row("dommages matériels", c[n >= 1] / n[n >= 1])]
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+        sep = ";" if ";" in f.readline() else ","
+    raw = pd.read_csv(filepath, sep=sep, usecols=["purpose", "claim_nb_tpl_bi", "claim_amt_cut_tpl_bi"], encoding="utf-8", low_memory=False)
+    raw = raw[raw["purpose"] == "train"]
+    n_bi = pd.to_numeric(raw["claim_nb_tpl_bi"], errors="coerce").to_numpy(dtype=np.float64)
+    c_bi = pd.to_numeric(raw["claim_amt_cut_tpl_bi"], errors="coerce").to_numpy(dtype=np.float64)
+    hit = np.isfinite(n_bi) & np.isfinite(c_bi) & (n_bi >= 1)
+    if hit.any():
+        rows.append(_censoring_row("dommages corporels", c_bi[hit] / n_bi[hit]))
+    table = pd.DataFrame(rows)
+    print("\n[INFO] Audit d'écrêtement des montants (coût moyen par sinistre, train) :")
+    for row in table.itertuples(index=False):
+        print(f"       - {row.garantie:<19} : maximum {row.maximum:,.2f} € atteint {row.n_au_maximum} fois "
+              f"({100 * row.part_charge_au_maximum:.2f} % de la charge) | {row.n_top_0_1_pct} coûts dans les 0,1 % supérieurs | "
+              f"valeur la plus fréquente {row.valeur_la_plus_frequente:,.2f} € ({row.n_valeur_la_plus_frequente} fois)")
+    return table
+
+
+# ==============================================================================
+# FIGURE 9 : REDONDANCE GÉOGRAPHIQUE (CODE POSTAL, RÉGION, PROVINCE, COMMUNE, COORDONNÉES)
+# ==============================================================================
+def _quantile_bin_codes(values: np.ndarray, n_bins: int = 5) -> np.ndarray:
+    """Découpe un vecteur numérique en codes entiers selon ses quantiles empiriques."""
+    arr = np.asarray(values, dtype=np.float64)
+    valid = ~np.isnan(arr)
+    codes = np.zeros(arr.size, dtype=np.int64)
+    if np.any(valid):
+        edges = np.unique(np.quantile(arr[valid], np.linspace(0.0, 1.0, n_bins + 1)))[1:-1]
+        codes[valid] = np.digitize(arr[valid], bins=edges, right=True) + 1
+    return codes
+
+def compute_geo_redundancy(filepath: str, train_ds: PolicyDataset) -> pd.DataFrame:
+    """Aligne les variables géographiques du CSV sur train et calcule la matrice de V de Cramér.
+
+    Args:
+        filepath: Chemin vers le fichier CSV contenant les colonnes géographiques.
+        train_ds: Jeu de données d'entraînement servant de référence d'alignement.
+
+    Returns:
+        DataFrame de la matrice symétrique du V de Cramér entre variables géographiques.
+    """
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+        sep = ";" if ";" in f.readline() else ","
+    geo_cols = ["id", "geo_region_fr", "geo_province_fr", "geo_munty_fr", "geo_postcode_lng", "geo_postcode_lat"]
+    raw_geo = pd.read_csv(filepath, sep=sep, usecols=geo_cols, encoding="utf-8", low_memory=False)
+    raw_geo["id"] = pd.to_numeric(raw_geo["id"], errors="coerce").astype(np.int64)
+    train_ids = train_ds.column_array("id").astype(np.int64)
+    aligned = raw_geo.set_index("id").loc[train_ids].reset_index()
+
+    pc2 = pd.Series(train_ds.column_array("geo_postcode_2digits").astype(np.int64), name="geo_postcode_2digits")
+    nesting = (
+        pd.DataFrame({
+            "geo_postcode_2digits": pc2,
+            "geo_region_fr": aligned["geo_region_fr"].fillna("Missing").astype(str),
+            "geo_province_fr": aligned["geo_province_fr"].fillna("Missing").astype(str),
+        })
+        .groupby("geo_postcode_2digits")
+        .agg(n_regions=("geo_region_fr", "nunique"), n_provinces=("geo_province_fr", "nunique"))
+    )
+    print("\n9. REDONDANCE SPATIALE ET EMBOÎTEMENT GÉOGRAPHIQUE (TRAIN)")
+    print("-" * 95)
+    print("   Nombre de régions et de provinces distinctes par zone postale (geo_postcode_2digits) :")
+    for zone, row in nesting.iterrows():
+        print(f"      Zone {int(zone):>4d} : {int(row['n_regions'])} région(s), {int(row['n_provinces'])} province(s)")
+    print(
+        f"   -> Max régions par zone = {int(nesting['n_regions'].max())} | "
+        f"Max provinces par zone = {int(nesting['n_provinces'].max())} "
+        "(1 partout = région et province exactement emboîtées dans geo_postcode_2digits)."
+    )
+
+    lng_codes = _quantile_bin_codes(pd.to_numeric(aligned["geo_postcode_lng"], errors="coerce").to_numpy(), n_bins=5)
+    lat_codes = _quantile_bin_codes(pd.to_numeric(aligned["geo_postcode_lat"], errors="coerce").to_numpy(), n_bins=5)
+    cramer_geo = compute_cramers_v_matrix(
+        train_ds,
+        columns=["geo_postcode_2digits"],
+        include_discretized_numeric=False,
+        extra_arrays={
+            "geo_region_fr": aligned["geo_region_fr"].fillna("Missing").astype(str).to_numpy(),
+            "geo_province_fr": aligned["geo_province_fr"].fillna("Missing").astype(str).to_numpy(),
+            "geo_munty_fr": aligned["geo_munty_fr"].fillna("Missing").astype(str).to_numpy(),
+            "geo_postcode_lng": lng_codes,
+            "geo_postcode_lat": lat_codes,
+        },
+    )
+    df_geo = pd.DataFrame(cramer_geo.matrix, index=cramer_geo.feature_names, columns=cramer_geo.feature_names)
+    print("\n   Matrice du V de Cramér géographique (longitude et latitude en 5 quantiles) :")
+    print(df_geo.round(4).to_string())
+    print("=" * 95)
+    return df_geo
+
+def plot_fig9_geo_redundancy(df_geo: pd.DataFrame, out_dir: str) -> None:
+    """Trace la carte de chaleur du V de Cramér entre les variables géographiques.
+
+    Args:
+        df_geo: Matrice symétrique du V de Cramér entre variables géographiques.
+        out_dir: Dossier de sauvegarde de la figure.
+    """
+    fig, ax = plt.subplots(figsize=(7.8, 6.4))
+    label_map = {
+        "geo_postcode_2digits": "geo_postcode_2digits",
+        "geo_region_fr": "geo_region_fr",
+        "geo_province_fr": "geo_province_fr",
+        "geo_munty_fr": "geo_munty_fr",
+        "geo_postcode_lng": "geo_postcode_lng (Q5)",
+        "geo_postcode_lat": "geo_postcode_lat (Q5)",
+    }
+    labels = [label_map.get(c, c) for c in df_geo.columns]
+    plot_df = pd.DataFrame(df_geo.to_numpy(), index=labels, columns=labels)
+    mask = np.triu(np.ones_like(plot_df, dtype=bool), k=1)
+    sns.heatmap(
+        plot_df,
+        mask=mask,
+        cmap="YlGnBu",
+        vmin=0.0,
+        vmax=1.0,
+        annot=True,
+        fmt=".3f",
+        square=True,
+        linewidths=0.6,
+        annot_kws={"size": 9, "fontweight": "bold"},
+        cbar_kws={"label": "V de Cramér", "shrink": 0.82},
+        ax=ax,
+    )
+    ax.set_title("Redondance spatiale - V de Cramér entre découpages administratifs et coordonnées")
+    plt.xticks(rotation=30, ha="right")
+    plt.yticks(rotation=0)
+    save_figure(fig, os.path.join(out_dir, "fig9_eda_geographie_redondance.png"))
+
+
 # ==============================================================================
 # EXPORT DES TABLEAUX
 # ==============================================================================
@@ -1302,6 +1635,17 @@ def export_tables(results: dict[str, object], one_way: list[GroupedClaimsTable],
     pd.Series(dict(results["inflation_index"]), name="factor").rename_axis("admi_risk_year").to_csv(
         os.path.join(tab_dir, "severity_inflation_index.csv"), sep=";", encoding="utf-8"
     )
+    if "vehicle_outliers" in results:
+        results["vehicle_outliers"].to_csv(os.path.join(tab_dir, "outliers_vehicule.csv"), sep=";", index=False, encoding="utf-8")
+    if "geo_redundancy" in results:
+        results["geo_redundancy"].to_csv(os.path.join(tab_dir, "geo_redundancy.csv"), sep=";", encoding="utf-8")
+    if "one_way_indexed" in results:
+        pd.DataFrame([r for t in results["one_way_indexed"] for r in t.to_records()]).to_csv(
+            os.path.join(tab_dir, "severite_one_way_indexee.csv"), sep=";", index=False, encoding="utf-8"
+        )
+    for key, name in (("weighted_pca", "acp_ponderee.csv"), ("censoring_audit", "audit_ecretement.csv")):
+        if key in results:
+            results[key].to_csv(os.path.join(tab_dir, name), sep=";", index=False, encoding="utf-8")
     print(f"[SAUVEGARDÉ] tableaux CSV dans {tab_dir}")
 
 
@@ -1312,8 +1656,8 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="Génère les 8 figures EDA, les diagnostics et les tableaux CSV.")
-    parser.add_argument("--input", "-i", type=str, default="Data/Database.csv", help="Chemin du fichier CSV")
+    parser = argparse.ArgumentParser(description="Génère les 10 figures EDA, les diagnostics et les tableaux CSV.")
+    parser.add_argument("--input", "-i", type=str, default="Data/sample_auto_ulb.csv", help="Chemin du fichier CSV")
     parser.add_argument("--outdir", "-o", type=str, default="outputs/figures_eda", help="Dossier de sortie")
     parser.add_argument("--no-index", action="store_true",
                         help="Ne pas indexer les sévérités pour l'analyse des valeurs extrêmes")
@@ -1325,9 +1669,16 @@ def main() -> None:
     train_ds, game_ds, df_train, df_game = load_and_filter_train_data(args.input)
     print_yearly_summary(train_ds)
     results = print_complementary_eda_diagnostics(train_ds, game_ds, df_train, df_game)
+    results["geo_redundancy"] = compute_geo_redundancy(args.input, train_ds)
     one_way = compute_one_way_tables(train_ds)
+    index = dict(results["inflation_index"])
+    results["one_way_indexed"] = compute_one_way_tables(train_ds, severity_index=index)
+    years = train_ds.column_array("admi_risk_year").astype(int)
+    indexed_amounts = train_ds.column_array("claim_amount") * np.array([index[int(y)] for y in years])
+    mean_indexed_severity = float(indexed_amounts.sum() / train_ds.column_array("claim_number").sum())
+    print(f"\n[INFO] Sévérité moyenne indexée au niveau de {REFERENCE_YEAR} : {mean_indexed_severity:,.2f} €")
 
-    plot_fig1_data_quality(df_train, args.outdir)
+    plot_fig1_data_quality(df_train, args.outdir, veh_bounds=results.get("vehicle_bounds"))
     plot_fig2_categorical_temporal(df_train, args.outdir)
     plot_fig3_actuarial_age_profile(df_train, args.outdir)
     plot_fig4_collinearity_and_pca(train_ds, df_train, args.outdir)
@@ -1335,9 +1686,13 @@ def main() -> None:
     plot_fig6_spatial_postcode2(train_ds, args.outdir)
     plot_fig7_exposure_proportionality(results["exposure_audit"], args.outdir)
     plot_fig8_one_way(one_way, results["exposure_audit"].lambda_hat, args.outdir)
+    plot_fig8b_severity_one_way(results["one_way_indexed"], mean_indexed_severity, args.outdir)
+    plot_fig9_geo_redundancy(results["geo_redundancy"], args.outdir)
+    results["weighted_pca"] = _weighted_pca_table(train_ds)
+    results["censoring_audit"] = _audit_amount_censoring(args.input, train_ds)
     export_tables(results, one_way, args.outdir)
 
-    print(f"\n[TERMINÉ] 8 figures et tableaux CSV générés dans './{args.outdir}/'")
+    print(f"\n[TERMINÉ] 10 figures et tableaux CSV générés dans './{args.outdir}/'")
 
 
 if __name__ == "__main__":

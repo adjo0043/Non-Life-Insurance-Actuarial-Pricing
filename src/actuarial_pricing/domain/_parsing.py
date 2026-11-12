@@ -1,9 +1,4 @@
-"""Fonctions utilitaires pour lire et nettoyer les valeurs brutes du fichier CSV.
-
-Ce module gère les valeurs manquantes et répare les nombres décimaux altérés par des
-points de séparation de milliers lors de l'export CSV (``to_num``, ``no_dots``,
-``reduce_to`` et ``parse_amount``).
-"""
+"""Fonctions utilitaires pour lire et nettoyer les valeurs brutes du fichier CSV."""
 
 from __future__ import annotations
 
