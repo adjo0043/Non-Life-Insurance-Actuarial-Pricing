@@ -29,9 +29,11 @@ Le pipeline prend déjà en charge :
 │   │   ├── generate_eda_figures.py  # Figures et tableaux d'analyse exploratoire (EDA)
 │   │   └── inspect_target_claims.py # Audit statistique des 4 variables cibles (MD et BI)
 │   ├── frequency/
+│   │   ├── run_all_frequency.py             # Exécute l'ensemble des scripts de fréquence dans l'ordre
 │   │   ├── run_frequency_glm_phases.py      # Spécifications GLM par phases, tests emboîtés et VIF
 │   │   ├── run_frequency_glm_diagnostics.py # Sélection séquentielle et diagnostics du GLM
 │   │   ├── Run_frequency_gam.py             # Comparaison GLM M_final vs GAM et effets lissés
+│   │   ├── run_frequency_cann.py            # Modèle combiné GAM + réseau (CANN) et sélection de GAM_2
 │   │   ├── run_frequency_gam2_checks.py     # Sélection pas à pas de la spécification GAM_2
 │   │   ├── run_frequency_rf.py              # Calibration hors sac et validation croisée de la RF
 │   │   ├── run_frequency_gbm.py             # Calibration et validation croisée du gradient boosting
@@ -58,7 +60,8 @@ Le pipeline prend déjà en charge :
 │       │   └── families.py          # Façade ré-exportant les modèles
 │       └── pricing/
 │           └── tariff.py            # Assemblage final (TechnicalTariffEngine)
-└── tests/                           # Suite complète de tests unitaires pytest
+├── tests/                           # Suite complète de tests unitaires pytest
+└── requirements.txt                 # Dépendances Python du projet
 ```
 
 ---
@@ -82,9 +85,8 @@ source .venv/bin/activate
 ### Étape 2 : Installer les dépendances
 
 ```bash
-pip install numpy pandas scipy statsmodels scikit-learn lightgbm matplotlib seaborn pytest
+pip install -r requirements.txt
 ```
-*(ou `pip install -e .` si un fichier de configuration d'installation locale est ajouté).*
 
 ### Étape 3 : Placer les données
 
@@ -141,10 +143,16 @@ python scripts/eda/generate_eda_figures.py -i Data/sample_auto_ulb.csv -o output
 python scripts/severity/run_severity_threshold.py -i Data/sample_auto_ulb.csv -o outputs/severite_seuil
 ```
 
-Exécuter les scripts de modélisation, de comparaison et d'audit de la fréquence :
+Exécuter tous les scripts de fréquence à la fois (ou individuellement) :
+```bash
+python scripts/frequency/run_all_frequency.py -i Data/sample_auto_ulb.csv -o outputs --jobs 2
+```
+
+Commandes individuelles de modélisation, de comparaison et d'audit de la fréquence :
 ```bash
 python scripts/frequency/run_frequency_glm_phases.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
 python scripts/frequency/Run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
+python scripts/frequency/run_frequency_cann.py -i Data/sample_auto_ulb.csv -o outputs/frequence_cann
 python scripts/frequency/run_frequency_gam2_checks.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam2
 python scripts/frequency/run_frequency_rf.py -i Data/sample_auto_ulb.csv -o outputs/frequence_rf
 python scripts/frequency/run_frequency_gbm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gbm

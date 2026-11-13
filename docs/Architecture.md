@@ -244,8 +244,9 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
   - `scripts/eda/` (`generate_eda_figures.py`, `inspect_target_claims.py`) : analyse exploratoire, audit des 4 variables cibles et figures associées.
   - `scripts/severity/` (`run_severity_threshold.py`) : ajustement de la loi de Pareto généralisée (GPD) par seuil, diagnostics de valeurs extrêmes et futurs scripts de sévérité.
   - `scripts/frequency/` :
+    - `run_all_frequency.py` : exécute séquentiellement l'ensemble des scripts de fréquence dans l'ordre des dépendances.
     - `run_frequency_glm_phases.py` et `run_frequency_glm_diagnostics.py` : sélection par phases, tests emboîtés, VIF et diagnostics du GLM de fréquence.
-    - `Run_frequency_gam.py` et `run_frequency_gam2_checks.py` : ajustement du GAM de fréquence et sélection pas à pas de `GAM_2`.
+    - `Run_frequency_gam.py`, `run_frequency_cann.py` et `run_frequency_gam2_checks.py` : ajustement du GAM de fréquence, modèle combiné GAM + réseau (CANN) et sélection pas à pas de `GAM_2`.
     - `run_frequency_rf.py`, `run_frequency_gbm.py`, `run_frequency_nn.py` et `run_frequency_ycf_check.py` : calibration et validation croisée de la forêt aléatoire, du GBM et du réseau de neurones (avec et sans années sans sinistre).
     - `run_frequency_lift.py`, `run_frequency_interpretation.py` et `run_frequency_temporal.py` : comparaison hors pli (déviance et lift à 7 modèles), dépendances partielles, importance par permutation, rapport observé/attendu et validation temporelle (`2021-2023 -> 2024`).
     - `run_game_audit.py` : prédiction de la fréquence sur le portefeuille `game` et contrôles de cohérence.

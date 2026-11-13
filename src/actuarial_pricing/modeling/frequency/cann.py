@@ -25,20 +25,7 @@ _RESERVED_OPTIONS: Final[frozenset[str]] = frozenset(
 
 
 class CANNFrequencyModel(FrequencyModel):
-    """Modèle de base complété par un réseau de neurones qui part de zéro.
-
-    Args:
-        phase: Phase de modélisation.
-        features: Variables vues par le réseau (toutes celles jusqu'à la phase par défaut).
-        base: Modèle de fréquence non ajusté qui sert de point de départ.
-        network_options: Hyperparamètres du réseau (couches, pas, époques, pénalité, etc.).
-        include_risk_year: Si True, le réseau voit aussi l'exercice.
-        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
-
-    Raises:
-        TypeError: Si base n'est pas un modèle de fréquence.
-        ValueError: Si base est déjà ajusté ou si une option du réseau est invalide ou réservée.
-    """
+    """Modèle de base complété par un réseau de neurones qui part de zéro."""
 
     objective: ClassVar[str] = "poisson"
     link_function: ClassVar[str] = "log"
@@ -117,14 +104,7 @@ class CANNFrequencyModel(FrequencyModel):
         return self._require_fitted()["network"].predict(dataset)
 
     def correction(self, dataset: PolicyDataset) -> np.ndarray:
-        """Renvoie le facteur multiplicatif que le réseau applique au modèle de base, police par police.
-
-        Args:
-            dataset: Polices à évaluer.
-
-        Returns:
-            Tableau des rapports prédiction combinée / prédiction du modèle de base.
-        """
+        """Renvoie le facteur multiplicatif que le réseau applique au modèle de base, police par police."""
         be = self._require_fitted()
         return be["network"].predict(dataset) / be["base"].predict(dataset)
 
@@ -146,25 +126,7 @@ class CANNFrequencyModel(FrequencyModel):
         return np.log(net._backend["balance_factor"] * net._network_mean(x))
 
     def correction_importance(self, dataset: PolicyDataset, *, n_repeats: int = 3, random_state: int = 0) -> pd.DataFrame:
-        """Mesure ce que chaque variable apporte au travers du réseau, par permutation.
-
-        Les valeurs d'une variable sont mélangées entre les polices dans l'entrée du réseau seulement :
-        le modèle de base garde les vraies valeurs. La hausse de déviance mesure donc ce que
-        le réseau a appris sur cette variable, au-delà du modèle de base.
-
-        Args:
-            dataset: Polices évaluées, de préférence non vues à l'ajustement.
-            n_repeats: Nombre de permutations moyennées par variable (>= 1).
-            random_state: Graine des permutations.
-
-        Returns:
-            Tableau feature, deviance_increase, share (part du total des hausses positives),
-            trié par hausse décroissante. Les attributs base_deviance et model_deviance
-            donnent la déviance moyenne du modèle de base et du modèle combiné.
-
-        Raises:
-            ValueError: Si n_repeats < 1.
-        """
+        """Mesure l'apport de chaque variable au travers du réseau par permutation."""
         if n_repeats < 1:
             raise ValueError(f"n_repeats must be >= 1, got {n_repeats}")
         be = self._require_fitted()
@@ -189,40 +151,12 @@ class CANNFrequencyModel(FrequencyModel):
         return table
 
     def correction_partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, **kwargs: Any) -> pd.DataFrame:
-        """Dépendance partielle du facteur de correction à une variable.
-
-        Args:
-            dataset: Polices sur lesquelles on moyenne les autres variables.
-            feature: Variable étudiée.
-            grid: Valeurs (ou modalités) à évaluer ; toutes les valeurs observées par défaut.
-            **kwargs: Options de la dépendance partielle du réseau (max_rows, random_state).
-
-        Returns:
-            Tableau value, correction : facteur moyen appliqué au modèle de base
-            quand la variable vaut value pour toutes les polices.
-        """
+        """Calcule la dépendance partielle du facteur de correction à une variable."""
         table = self.network.partial_dependence(dataset, feature, grid, **kwargs)
         return table.rename(columns={"annual_frequency": "correction"})
 
     def correction_interactions(self, dataset: PolicyDataset, features: Sequence[str], *, max_rows: int = 500, random_state: int = 0) -> pd.DataFrame:
-        """Statistique H d'interaction de chaque paire de variables dans la correction du réseau.
-
-        Pour une paire (j, k), H² est la part de la variance de la dépendance partielle jointe
-        qui n'est pas la somme des deux dépendances partielles simples (toutes centrées).
-        H vaut 0 sans interaction et croît avec la part d'interaction.
-
-        Args:
-            dataset: Polices utilisées (un tirage de max_rows polices au plus).
-            features: Variables dont on étudie toutes les paires.
-            max_rows: Nombre de polices tirées.
-            random_state: Graine du tirage.
-
-        Returns:
-            Tableau feature_1, feature_2, h_statistic, trié par H décroissant.
-
-        Raises:
-            KeyError: Si une variable n'est pas vue par le réseau.
-        """
+        """Calcule la statistique H d'interaction de chaque paire de variables dans la correction du réseau."""
         if dataset.size() > max_rows:
             dataset = dataset.subset_by_indices(np.sort(np.random.default_rng(random_state).choice(dataset.size(), size=max_rows, replace=False)))
         x, blocks = self._inputs(dataset)
