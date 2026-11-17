@@ -29,7 +29,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_model  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import (  # noqa: E402
+    build_cv_signature,
+    cached_cross_validate,
+    resolve_oof_cache_dir,
+    save_cached_oof_cv,
+)
+from actuarial_pricing.modeling.validation import (  # noqa: E402
+    build_cv_report,
+    cross_validate_frequency_with_oof,
+    prepare_cv_folds,
+)
 from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _plot_pdp, _transformers  # noqa: E402
 
 DEPTH_GRID: tuple[int, ...] = (1, 2, 4, 6, 8)
@@ -45,13 +55,20 @@ def _gbm(depth: int, min_leaf: int, seed: int) -> GBMFrequencyModel:
     return GBMFrequencyModel(PHASE, RF_FEATURES, n_estimators=MAX_TREES, learning_rate=LEARNING_RATE, interaction_depth=depth, min_child_samples=min_leaf, subsample=BAG_FRACTION, validation_fraction=0.2, n_iter_no_change=PATIENCE, random_state=seed, include_risk_year=True)
 
 
-def _cv_config(depth: int, min_leaf: int, seed: int, train: PolicyDataset) -> dict:
-    """Évalue un couple (ID, taille minimale des feuilles) en validation croisée."""
+def _cv_config(depth: int, min_leaf: int, seed: int, train: PolicyDataset, prepared_folds=None) -> tuple[dict, object, object]:
+    """Évalue un couple (ID, taille minimale des feuilles) en validation croisée et renvoie (ligne, oof, plis)."""
     start = time.time()
-    cv = cross_validate_model(_gbm(depth, min_leaf, seed), train, n_splits=5, transformers=_transformers())
+    cv, oof, fids = cross_validate_frequency_with_oof(
+        _gbm(depth, min_leaf, seed),
+        train,
+        n_splits=5,
+        transformers=_transformers(),
+        random_state=42,
+        prepared_folds=prepared_folds,
+    )
     row = {"interaction_depth": depth, "min_leaf": min_leaf, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score, "temps_cv_s": time.time() - start, **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)}}
     print(f"ID={depth}  feuilles>={min_leaf:5d}  déviance 5-CV={cv.mean_score:.6f}  ({row['temps_cv_s']:.0f} s)", flush=True)
-    return row
+    return row, oof, fids
 
 
 def _plot_path(path_df: pd.DataFrame, best: int, path: str) -> None:
@@ -91,31 +108,57 @@ def main() -> None:
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(args.outdir)
     grid_path = os.path.join(args.outdir, "grille_gbm_cv.csv")
     if args.reuse_grid and os.path.exists(grid_path):
         grid = pd.read_csv(grid_path, sep=";", encoding="utf-8")
         old = grid.loc[grid["dev_cv"].idxmin()]
         depth, min_leaf = int(old["interaction_depth"]), int(old["min_leaf"])
-        best = pd.Series(_cv_config(depth, min_leaf, args.seed, train))
+        best_row, best_oof, best_fids = _cv_config(depth, min_leaf, args.seed, train, prepared_folds=prepared_folds)
+        best = pd.Series(best_row)
         print(f"Couple relu dans la grille ; déviance 5-CV avant {old['dev_cv']:.6f}, refaite {best['dev_cv']:.6f}", flush=True)
     else:
         configs = [(d, m) for m in MIN_LEAF_GRID for d in DEPTH_GRID]
-        rows = Parallel(n_jobs=args.jobs)(delayed(_cv_config)(d, m, args.seed, train) for d, m in configs)
+        results = Parallel(n_jobs=args.jobs)(delayed(_cv_config)(d, m, args.seed, train, prepared_folds=prepared_folds) for d, m in configs)
+        rows = [r for r, _, _ in results]
         grid = pd.DataFrame(rows).sort_values(["min_leaf", "interaction_depth"])
         grid.to_csv(grid_path, sep=";", index=False, encoding="utf-8")
         best = grid.loc[grid["dev_cv"].idxmin()]
         depth, min_leaf = int(best["interaction_depth"]), int(best["min_leaf"])
+        best_pos = next(i for i, (d, m) in enumerate(configs) if d == depth and m == min_leaf)
+        _, best_oof, best_fids = results[best_pos]
+
+    best_model = _gbm(depth, min_leaf, args.seed)
+    best_scores = tuple(float(best[f"pli_{k}"]) for k in range(1, 6))
+    save_cached_oof_cv(
+        cache_dir,
+        "GBM",
+        build_cv_signature(train, best_model, _transformers(), n_splits=5, random_state=42),
+        build_cv_report(best_scores),
+        best_oof,
+        best_fids,
+    )
     print(f"GBM retenu : ID={depth}, feuilles>={min_leaf}, déviance 5-CV={best['dev_cv']:.6f}", flush=True)
     prepared = train
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
     start = time.time()
-    gbm = _gbm(depth, min_leaf, args.seed).fit(prepared)
+    gbm = best_model.fit(prepared)
     fit_time = time.time() - start
     glm_start = time.time()
     glm = PoissonGLMFrequencyModel(PHASE, features=M_FINAL_FEATURES, include_risk_year=True, interaction_terms=INTERACTIONS, kept_category_levels=M_FINAL_KEPT_LEVELS, include_quadratic_age=True)
     glm_fit = glm.fit(prepared)
-    glm_cv = cross_validate_model(glm, train, n_splits=5, transformers=_transformers())
+    glm_cv = cached_cross_validate(
+        glm,
+        train,
+        cache_dir=cache_dir,
+        model_key="M_final",
+        n_splits=5,
+        transformers=_transformers(),
+        random_state=42,
+        prepared_folds=prepared_folds,
+    )
     be = gbm._backend
     table = pd.DataFrame([
         {"modele": "M_final (GLM)", "dev_cv": glm_cv.mean_score, "dev_cv_sd": glm_cv.std_score, "temps_s": time.time() - glm_start, **{f"pli_{k + 1}": s for k, s in enumerate(glm_cv.fold_scores)}},

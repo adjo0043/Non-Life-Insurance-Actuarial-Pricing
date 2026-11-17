@@ -10,19 +10,19 @@ Le pipeline de tarification suit cinq étapes successives :
 
 1. **Chargement et nettoyage du CSV (`domain/_parsing.py`, `domain/policy.py`, `domain/dataset.py`)** :
    - Lecture des 170 318 polices de `Data/sample_auto_ulb.csv` (127 745 contrats d'entraînement `train` observés entre 2021 et 2024 et 42 573 contrats d'évaluation `game`).
-   - Réparation automatique des nombres décimaux altérés par des points de séparation de milliers grâce aux fonctions `to_num`, `no_dots` et `reduce_to` (notamment `admi_risk_exposure` avec `limit=2.0`).
+   - Réparation automatique des nombres décimaux altérés par des points de séparation de milliers grâce aux fonctions `to_num`, `no_dots` et `reduce_to` (notamment `admi_risk_exposure` avec `limit=1.01`, correspondant à `EXPOSURE_UPPER_BOUND`).
    - Normalisation du code postal `geo_postcode_2digits` sur 2 chiffres (`6000 -> 60`).
    - Forçage systématique de `outcome = None` pour toutes les lignes où `purpose == "game"`.
 2. **Séparation et inspection du portefeuille (`PolicyDataset`)** :
    - Découpage en deux sous-ensembles `train_ds` et `game_ds` via `split_by_purpose()`.
    - Identification automatique des variables explicatives constantes ou entièrement manquantes via `degenerate_columns()`.
 3. **Prétraitement et analyse exploratoire (`preprocessing/` et `analytics/`)** :
-   - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), plafonnement entier supérieur (`UpperBoundCapper`), écrêtement par quantiles des variables véhicule (`QuantileClipper`), regroupement des modalités catégorielles rares ou inconnues (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf`.
-   - Étude des dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`, `select_extreme_claim_threshold`).
+   - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), plafonnement entier supérieur (`UpperBoundCapper`), écrêtement par quantiles des variables véhicule (`QuantileClipper`), regroupement des modalités catégorielles rares ou inconnues (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf` (tous ré-exportés par `preprocessing/__init__.py`).
+   - Étude de la proportionnalité à l'exposition (`audit_exposure_proportionality`), tables de sinistralité univariées et croisements annuels (`one_way_claims_table`, `claims_by_year_and_level`, `summarize_claims_by_group`, `severity_inflation_index`), dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP pondérée par l'exposition), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`, `select_extreme_claim_threshold`) — ré-exportés par `analytics/__init__.py`.
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
    - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (GLM, GAM, Forêt aléatoire, GBM, Réseau de neurones, CANN).
    - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number`.
-   - Évaluation hors échantillon par validation croisée (`cross_validate_model`, `out_of_fold_predictions`), mesures de lift (`modeling/lift.py`) et stabilité temporelle (`evaluate_temporal_stability`).
+   - Évaluation hors échantillon par validation croisée (`cross_validate_model`, `cross_validate_frequency_with_oof`), mesures de lift (`modeling/lift.py`) et stabilité temporelle (`evaluate_temporal_stability`).
 5. **Calcul de la prime pure et de la prime technique (`pricing/tariff.py`)** :
    - Assemblage des prédictions de fréquence et de sévérité dans `TechnicalTariffEngine` selon la formule `prime_pure = frequence * severite` (avec prise en charge optionnelle d'une couche de grands sinistres et d'un facteur de calibration global).
 
@@ -86,7 +86,7 @@ Certaines valeurs décimales de `Data/Database.csv` contiennent plusieurs points
 - `reduce_to(val, limit)` : récupère l'entier `y = no_dots(val)`, calcule la plus petite puissance de 10 permettant de ramener la valeur sous le plafond `limit` (`exp = max(math.ceil(math.log10(y / limit)), 0)`), et renvoie `y / (10 ** exp)`.
 
 Règles appliquées lors de la lecture d'une ligne CSV :
-- **`admi_risk_exposure`** : `parse_exposure` tente d'abord `to_num(raw)`, puis appelle `reduce_to(raw, limit=2.0)` si la chaîne contient plusieurs points.
+- **`admi_risk_exposure`** : `parse_exposure` tente d'abord `to_num(raw)`, puis appelle `reduce_to(raw, limit=1.01)` si la chaîne contient plusieurs points (afin de respecter `EXPOSURE_UPPER_BOUND = 1.01`).
 - **`geo_postcode_2digits`** : converti en entier via `to_num`, puis ramené sur 2 chiffres par division entière `val // 100` lorsque le code postal comporte 4 chiffres (`6000 -> 60`, compris dans `[10, 99]`).
 - **Contrat d'évaluation (`purpose == "game"`)** : l'attribut `outcome` est systématiquement forcé à `None`.
 
@@ -126,20 +126,26 @@ Les transformateurs héritent de `FeatureTransformer`. Ils s'ajustent uniquement
 - **`QuantileClipper(lower_q=0.005, upper_q=0.995)`** : écrête `veh_power`, `veh_value` et `veh_weight` entre les quantiles appris sur l'échantillon d'entraînement.
 - **`CategoryHarmonizer(min_exposure=0.0, min_frequency=0.0, min_count=1)`** : enregistre l'ensemble des modalités suffisamment fréquentes observées à l'entraînement pour `veh_make`, `veh_fuel`, `veh_type` et `veh_use`. Lors de la transformation, toute modalité rare ou inconnue est remplacée par `"_OTHER_OR_UNSEEN_"`.
 - **`MissingValueImputer()`** : calcule sur l'échantillon d'entraînement la médiane des années sans sinistre (`veh_years_claim_free`) et de l'âge du jeune conducteur (`driv_y_age` conditionnellement à `driv_y_add_flg == 1`), puis remplace les valeurs manquantes tout en conservant intact l'indicateur `flg_missing_ycf` calculé avant imputation.
-- **Indicateurs de plafonnement et de valeurs manquantes** : les fonctions `extract_flg_driv_m_age`, `extract_flg_veh_age`, `extract_flg_missing_ycf` et `extract_capping_and_missingness_indicators` fournissent les variables indicatrices binaires `0.0 / 1.0` associées aux valeurs extrêmes (`driv_m_age` hors `[18, 80]`, `veh_age > 25`) ou manquantes.
+- **Indicateurs de plafonnement et de valeurs manquantes** : les fonctions `extract_flg_driv_m_age`, `extract_flg_veh_age`, `extract_flg_missing_ycf` et `extract_capping_and_missingness_indicators` fournissent les variables indicatrices binaires `0.0 / 1.0` associées aux valeurs extrêmes (`driv_m_age` hors `[18, 80]`, `veh_age > 25`) ou manquantes. L'ensemble de ces transformateurs et extracteurs est ré-exporté dans `preprocessing/__init__.py`.
 
 ### 3.2 Analyse Exploratoire et Valeurs Extrêmes (`analytics/`)
 
+Tous les objets et fonctions d'analyse ci-dessous sont exposés par `analytics/__init__.py` :
+
+- **Sinistralité par groupe, proportionnalité à l'exposition et inflation (`analytics/exposure.py`)** :
+  - `summarize_claims_by_group` et `one_way_claims_table` construisent un `GroupedClaimsTable` contenant l'exposition cumulée, le nombre de sinistres, la fréquence annualisée avec intervalle de confiance exact de Poisson (Garwood à 95 %), ainsi que la sévérité moyenne pondérée, sa médiane et son erreur-type (calculée avec $m - 1$ degrés de liberté sur les $m \ge 2$ polices sinistrées).
+  - `audit_exposure_proportionality(dataset, band_edges)` teste l'hypothèse d'offset unitaire $\mathbb{E}[N_i] = \lambda e_i$ par tranche d'exposition et par régression de Poisson en $\log(e_i)$ (`ExposureProportionalityAudit`).
+  - `claims_by_year_and_level(dataset, column)` croise l'exercice `admi_risk_year` avec une variable ou indicatrice (`flg_missing_ycf`, `driv_y_add_flg`), et `severity_inflation_index(dataset, base_year=2024)` calcule les facteurs d'indexation annuels des coûts moyens.
 - **Corrélations, colinéarité et audit démographique (`analytics/correlation.py`)** :
-  - `compute_correlation_matrix`, `compute_pearson_matrix` et `compute_spearman_matrix` calculent les matrices de corrélation linéaire (Pearson) et des rangs (Spearman) entre variables numériques dans `CorrelationMatrixResult`.
-  - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées.
-  - `compute_pca_diagnostics(dataset, numerical_cols, n_components)` effectue une Analyse en Composantes Principales normée et renvoie les valeurs propres, parts de variance expliquée, coordonnées du cercle des corrélations (`loadings`), qualités de représentation (`cos2`) et indices de conditionnement.
+  - `compute_correlation_matrix`, `compute_pearson_matrix` et `compute_spearman_matrix` calculent les matrices de corrélation linéaire (Pearson) et des rangs (Spearman), avec prise en charge de la pondération par l'exposition (`weights="exposure"`), dans `CorrelationMatrixResult`.
+  - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér corrigé du biais dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées (en excluant les `NaN` paire par paire).
+  - `compute_pca_diagnostics(dataset, numerical_cols, n_components, weights="exposure")` effectue une Analyse en Composantes Principales normée (pondérée ou non par l'exposition) et renvoie les valeurs propres, parts de variance expliquée, coordonnées du cercle des corrélations (`loadings`), qualités de représentation (`cos2`) et indices de conditionnement.
   - `audit_driver_age_by_year(dataset, min_age=18, max_age=80)` détaille par année d'exercice (`admi_risk_year`) la distribution de `driv_m_age` et `driv_y_age`, les trois états de `driv_y_add_flg` et les taux d'écrêtement.
 - **Queues de sévérité, surdispersion et seuil d'écrêtement (`analytics/extremes.py`)** :
   - `cameron_trivedi_test(dataset, mu_hat, form="linear")` exécute le test de surdispersion par régression auxiliaire de Cameron et Trivedi sous forme linéaire (NB1) ou quadratique (NB2) et renvoie un `CameronTrivediTestResult` (`alpha_hat`, `std_error`, `t_statistic`, `p_value_one_sided`, `p_value_two_sided`, `pearson_phi`, `var_mean_ratio`, `is_overdispersed`).
-  - `compute_mean_excess(dataset, thresholds, min_exceedances=30)` et `compute_hill_estimator(dataset, min_k=30, max_k=400)` calculent l'excès moyen empirique (avec IC à 95 %) et l'indice de queue de Hill sur les sinistres positifs.
+  - `compute_mean_excess(dataset, thresholds, min_exceedances=30, inflation_index=...)` et `compute_hill_estimator(dataset, min_k=30, max_k=400, inflation_index=...)` calculent l'excès moyen empirique (avec IC à 95 % masqué lorsque $\hat{\xi} \ge 0.5$) et l'indice de queue de Hill sur les sinistres positifs.
   - `audit_claim_to_value_ratio(dataset, ratio_threshold=1.0)` audite le ratio `average_severity / veh_value` et identifie les sinistrés dépassant la valeur assurée du véhicule.
-  - `select_extreme_claim_threshold(dataset, candidate_thresholds, min_exceedances=30)` renvoie dans `ExtremeThresholdDiagnostics` le seuil d'écrêtement recommandé `u*` présentant la meilleure stabilité de queue.
+  - `select_extreme_claim_threshold(dataset, candidate_thresholds, min_exceedances=30, inflation_index=...)` renvoie dans `ExtremeThresholdDiagnostics` le seuil d'écrêtement recommandé `u*` présentant la meilleure stabilité de queue.
 
 ---
 
@@ -176,12 +182,12 @@ Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement 
 | **Modèle de référence** | `baseline.py` (`BaselineExposureFrequencyModel`) | `baseline.py` (`BaselineMeanSeverityModel`) | Fonctionnel (Fréquence & Sévérité) |
 | **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **GAM** | `gam.py` (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
-| **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
-| **Réseau de neurones** | `neural_network.py` (`PoissonNeuralNetworkFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **Réseau de neurones** | `neural_network.py` (`PoissonNeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **CANN (combiné)** | `cann.py` (`CANNFrequencyModel`) | - | Fonctionnel (Fréquence) |
 
-Le fichier `modeling/families.py` est une façade de ré-export regroupant ces classes de modèles.
+Le fichier `modeling/families.py` est une façade de ré-export regroupant l'ensemble de ces classes de modèles (`BaselineExposureFrequencyModel`, `BaselineMeanSeverityModel`, `PoissonGLMFrequencyModel`, `GammaGLMSeverityModel`, `PoissonGAMFrequencyModel`, `GAMFrequencyModel`, `GAMSeverityModel`, `PoissonRandomForestFrequencyModel`, `RandomForestFrequencyModel`, `RandomForestSeverityModel`, `GBMFrequencyModel`, `GBMSeverityModel`, `PoissonNeuralNetworkFrequencyModel`, `NeuralNetFrequencyModel`, `NeuralNetSeverityModel`, `CANNFrequencyModel`).
 
 ### 4.4 Modèle GLM de Fréquence (`PoissonGLMFrequencyModel`)
 
@@ -227,10 +233,10 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
 - **Déviances théoriques** :
   - `_poisson_deviance` : déviance unitaire moyenne de Poisson sur le nombre de sinistres.
   - `_gamma_deviance` : déviance unitaire moyenne Gamma pondérée par le nombre de sinistres sur le coût moyen.
-- **Validation croisée étanche et prédictions hors pli (`cross_validate_model`, `out_of_fold_predictions`)** :
+- **Validation croisée étanche et prédictions hors pli (`cross_validate_model`, `cross_validate_frequency_with_oof`)** :
   - Prend en charge deux stratégies : K-fold stratifié par sinistre et année (`"stratified_kfold"`) ou découpage temporel séquentiel (`"forward_temporal"`).
   - Ajuste les transformateurs (`FeatureTransformer`) **uniquement sur le pli d'entraînement** de chaque itération, garantissant l'absence totale de fuite d'information.
-  - Renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`) ou le vecteur des prédictions hors pli aligné sur le portefeuille.
+  - Renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`) ainsi que, pour `cross_validate_frequency_with_oof`, le vecteur des prédictions hors pli et l'identifiant du pli alignés sur le portefeuille.
 - **Mesures de lift (`modeling/lift.py`)** :
   - Calcule les courbes de concentration et de Lorenz pondérées par l'exposition (`lift_curves`, `lift_summary`), leurs intégrales (`ICC`, `ILC`, `ABC`), l'indice de Gini, la courbe de Lorenz ordonnée et le Gini ordonné (`ordered_lorenz`, `ordered_gini`) ainsi que les intervalles de confiance par bootstrap apparié (`bootstrap_lift`).
 - **Stabilité temporelle (`evaluate_temporal_stability`)** :
@@ -241,7 +247,13 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
 ## 7. Scripts et Couverture des Tests (`scripts/` et `tests/`)
 
 - **Scripts opérationnels (`scripts/`)** :
-  - `scripts/eda/` (`generate_eda_figures.py`, `inspect_target_claims.py`) : analyse exploratoire, audit des 4 variables cibles et figures associées.
+  - `scripts/eda/` : pipeline modulaire d'analyse exploratoire et d'audit des cibles :
+    - `generate_eda_figures.py` : point d'entrée CLI orchestrant les audits, l'export des tableaux CSV et la génération des figures (`fig1` à `fig9`, dont `fig8b`).
+    - `_eda_style.py` : palette graphique, configuration Matplotlib, formatage des étiquettes et sauvegarde sécurisée des figures et tableaux CSV.
+    - `_eda_audits.py` : chargement via `PolicyDataset`, préparation analytique (`prepare_eda_data`) et audits tabulaires (`audit_capping`, `audit_vehicle_outliers`, `audit_year_confounding`, `audit_exposure`, `audit_one_way`, `compute_geo_redundancy`).
+    - `_eda_plots_portfolio.py` : figures de qualité des données, distributions catégorielles/temporelles, profil d'âge actuariel et corrélations/ACP (`fig1` à `fig4`).
+    - `_eda_plots_claims.py` : figures de sévérité et valeurs extrêmes, analyse spatiale, proportionnalité à l'exposition, analyses univariées fréquence/sévérité et redondance géographique (`fig5` à `fig9`, `fig8b`).
+    - `inspect_target_claims.py` : audit statistique et graphique des 4 variables cibles (`claim_nb_tpl_md`, `claim_nb_tpl_bi`, `claim_amt_cut_tpl_md`, `claim_amt_cut_tpl_bi`).
   - `scripts/severity/` (`run_severity_threshold.py`) : ajustement de la loi de Pareto généralisée (GPD) par seuil, diagnostics de valeurs extrêmes et futurs scripts de sévérité.
   - `scripts/frequency/` :
     - `run_all_frequency.py` : exécute séquentiellement l'ensemble des scripts de fréquence dans l'ordre des dépendances.

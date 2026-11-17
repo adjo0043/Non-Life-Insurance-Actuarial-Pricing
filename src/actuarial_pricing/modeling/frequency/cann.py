@@ -13,7 +13,7 @@ import pandas as pd
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import FrequencyModel
-from actuarial_pricing.modeling.frequency._tree_features import mean_poisson_deviance
+from actuarial_pricing.modeling.frequency._tree_features import YEAR_COLUMN, mean_poisson_deviance
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel
 
 __all__ = ["CANNFrequencyModel"]
@@ -78,10 +78,9 @@ class CANNFrequencyModel(FrequencyModel):
         """Réseau ajusté, avec le modèle de base en offset."""
         return self._require_fitted()["network"]
 
-    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste le modèle de base, puis le réseau avec le modèle de base en offset."""
-        base = self._base_spec.fit(prepared_dataset)
-        network = PoissonNeuralNetworkFrequencyModel(
+    def _network_spec(self, base: FrequencyModel) -> PoissonNeuralNetworkFrequencyModel:
+        """Construit le réseau non ajusté greffé en offset sur ``base``."""
+        return PoissonNeuralNetworkFrequencyModel(
             self._phase,
             self._features,
             base_model=base,
@@ -89,7 +88,31 @@ class CANNFrequencyModel(FrequencyModel):
             include_risk_year=self._include_risk_year,
             reference_prediction_year=self._reference_prediction_year,
             **self._network_options,
-        ).fit(prepared_dataset)
+        )
+
+    def _validate_fitted_base(self, base: FrequencyModel, subset: PolicyDataset) -> FrequencyModel:
+        """Vérifie qu'un modèle de base pré-ajusté correspond à la spécification du CANN et à ``subset``."""
+        if not isinstance(base, FrequencyModel):
+            raise TypeError(f"fitted_base must be a FrequencyModel, got {type(base).__name__}")
+        if not base.is_fitted or not base._rep_ok():
+            raise ValueError("fitted_base must be a valid fitted FrequencyModel")
+        if (
+            type(base) is not type(self._base_spec)
+            or base.phase != self._base_spec.phase
+            or base.hyperparameters != self._base_spec.hyperparameters
+        ):
+            raise ValueError("fitted_base does not match the CANN base specification")
+        years = frozenset(int(y) for y in np.unique(subset.column_array(YEAR_COLUMN)).tolist())
+        if base.training_years != years:
+            raise ValueError("fitted_base training years do not match the current training subset")
+        base_be = getattr(base, "_backend", None)
+        if isinstance(base_be, Mapping) and "n_obs" in base_be and base_be["n_obs"] != subset.size():
+            raise ValueError("fitted_base observation count does not match the current training subset")
+        return base
+
+    def _fit_with_resolved_base(self, prepared_dataset: PolicyDataset, base: FrequencyModel) -> Self:
+        """Ajuste uniquement la composante réseau en réutilisant le modèle de base ``base``."""
+        network = self._network_spec(base).fit(prepared_dataset)
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         backend = {
             "base": base,
@@ -98,6 +121,75 @@ class CANNFrequencyModel(FrequencyModel):
             "train_mean_deviance": mean_poisson_deviance(y, network.predict(prepared_dataset)),
         }
         return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste le modèle de base, puis le réseau avec le modèle de base en offset."""
+        base = (
+            self._validate_fitted_base(self._base_spec, prepared_dataset)
+            if self._base_spec.is_fitted
+            else self._base_spec.fit(prepared_dataset)
+        )
+        return self._fit_with_resolved_base(prepared_dataset, base)
+
+    def fit_with_fitted_base(self, dataset: PolicyDataset, fitted_base: FrequencyModel) -> Self:
+        """Entraîne le CANN sur ``dataset`` sans réajuster le modèle de base déjà appris sur ce même jeu.
+
+        Args:
+            dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
+            fitted_base: Instance du modèle de base déjà ajustée sur le même sous-ensemble.
+
+        Returns:
+            Nouvelle instance entraînée du CANN.
+        """
+        working_self, subset = self._prepare_fit_subset(dataset)
+        n_before = dataset.size()
+        base = working_self._validate_fitted_base(fitted_base, subset)
+        fitted_model = working_self._fit_with_resolved_base(subset, base)
+        return self._check_fitted_instance(fitted_model, dataset, n_before)
+
+    def fit_epoch_checkpoints(
+        self,
+        dataset: PolicyDataset,
+        epochs_list: Sequence[int],
+        *,
+        fitted_base: Optional[FrequencyModel] = None,
+    ) -> dict[int, Self]:
+        """Entraîne la composante réseau une seule fois jusqu'à ``max(epochs_list)`` et renvoie un CANN par époque.
+
+        Args:
+            dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
+            epochs_list: Nombres d'époques fixes demandés (>= 0) ; ``validation_fraction`` doit être ``None``.
+            fitted_base: Modèle de base optionnel déjà ajusté sur le même jeu d'entraînement.
+
+        Returns:
+            Dictionnaire ``{ep: modele_cann_ajuste}`` équivalent à des appels séparés à ``fit()``.
+        """
+        working_self, subset = self._prepare_fit_subset(dataset)
+        n_before = dataset.size()
+        base = (
+            working_self._validate_fitted_base(fitted_base, subset)
+            if fitted_base is not None
+            else (
+                working_self._validate_fitted_base(working_self._base_spec, subset)
+                if working_self._base_spec.is_fitted
+                else working_self._base_spec.fit(subset)
+            )
+        )
+        nets_by_ep = working_self._network_spec(base).fit_epoch_checkpoints(subset, epochs_list)
+        y = np.asarray(working_self._claim_counts(subset), dtype=np.float64)
+        base_dev = mean_poisson_deviance(y, base.predict(subset))
+        out: dict[int, Self] = {}
+        for ep, net in nets_by_ep.items():
+            backend = {
+                "base": base,
+                "network": net,
+                "base_train_mean_deviance": base_dev,
+                "train_mean_deviance": mean_poisson_deviance(y, net.predict(subset)),
+            }
+            opts = MappingProxyType({**working_self._network_options, "max_epochs": max(1, ep)})
+            fitted = working_self._fitted_copy(subset, _network_options=opts, _backend=MappingProxyType(backend))
+            out[ep] = self._check_fitted_instance(fitted, dataset, n_before)
+        return out
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le nombre attendu de sinistres pour chaque police."""
@@ -165,13 +257,15 @@ class CANNFrequencyModel(FrequencyModel):
             raise KeyError(f"features not seen by the network: {missing}")
 
         def partial(cols: Sequence[str]) -> np.ndarray:
-            """Dépendance partielle centrée, évaluée aux valeurs de chaque police tirée."""
+            """Dépendance partielle centrée, évaluée aux combinaisons distinctes des variables."""
             idx = np.concatenate([blocks[c] for c in cols])
-            out = np.empty(x.shape[0])
-            for i in range(x.shape[0]):
-                xi = x.copy()
-                xi[:, idx] = x[i, idx]
-                out[i] = self._log_correction(xi).mean()
+            uniq, inv = np.unique(x[:, idx], axis=0, return_inverse=True)
+            u_vals = np.empty(uniq.shape[0])
+            xi = x.copy()
+            for k, row in enumerate(uniq):
+                xi[:, idx] = row
+                u_vals[k] = self._log_correction(xi).mean()
+            out = u_vals[inv]
             return out - out.mean()
 
         single = {f: partial([f]) for f in features}

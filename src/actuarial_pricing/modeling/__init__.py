@@ -34,8 +34,11 @@ from .families import (
 from .frequency.gam import DEFAULT_SMOOTH_TERMS, SmoothTerm
 from .validation import (
     CrossValidationReport,
+    build_cv_report,
+    cross_validate_frequency_with_oof,
     cross_validate_model,
     evaluate_temporal_stability,
+    prepare_cv_folds,
 )
 
 __all__ = [
@@ -76,6 +79,9 @@ __all__ = [
     "SmoothTerm",
     # validation croisée et stabilité temporelle
     "CrossValidationReport",
+    "build_cv_report",
+    "cross_validate_frequency_with_oof",
     "cross_validate_model",
     "evaluate_temporal_stability",
+    "prepare_cv_folds",
 ]

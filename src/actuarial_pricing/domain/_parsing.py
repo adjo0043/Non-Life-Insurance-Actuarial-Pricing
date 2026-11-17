@@ -108,7 +108,7 @@ def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> flo
     """Lit et répare la durée d'exposition ``admi_risk_exposure``.
 
     Tente d'abord ``to_num`` ; si la chaîne contient plusieurs points, applique
-    ``reduce_to(raw, limit=2.0)`` comme le script R.
+    ``reduce_to(raw, limit=1.01)`` pour respecter la borne supérieure ``EXPOSURE_UPPER_BOUND = 1.01``.
 
     Args:
         raw: Valeur texte brute de l'exposition.
@@ -124,7 +124,7 @@ def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> flo
         raise DataQualityError(f"{field}: mandatory number is missing ({raw!r})")
     exp_val = to_num(raw)
     if exp_val is None:
-        exp_val = reduce_to(raw, limit=2.0)
+        exp_val = reduce_to(raw, limit=1.01)
     if exp_val is None or exp_val <= 0.0:
         raise DataQualityError(f"{field}: invalid exposure value ({raw!r})")
     return exp_val

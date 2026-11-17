@@ -13,6 +13,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import matplotlib
 
@@ -30,7 +31,8 @@ from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.lift import bootstrap_lift, lift_curves, lift_summary, ordered_gini, ordered_lorenz  # noqa: E402
-from actuarial_pricing.modeling.validation import _poisson_deviance, out_of_fold_predictions  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import cached_out_of_fold, resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import _poisson_deviance, prepare_cv_folds  # noqa: E402
 from run_frequency_gbm import _gbm  # noqa: E402
 from run_frequency_nn import _nn  # noqa: E402
 from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, _rf, _transformers  # noqa: E402
@@ -49,37 +51,51 @@ SAMPLES = {"apprentissage": "Apprentissage", "hors_pli": "Hors pli (5 plis)"}
 INK, MUTED = "#0b0b0b", "#52514e"
 
 
-def _best_forest(path: str = "outputs/frequence_rf/grille_rf_oob.csv") -> tuple[int, int]:
+def _best_forest(path: str = "outputs/frequence_rf/grille_rf_oob.csv", outputs_root: Optional[Path] = None) -> tuple[int, int]:
     """Couple (mtry, taille minimale des feuilles) retenu par run_frequency_rf.py ; (3, 100) à défaut."""
-    if not os.path.exists(path):
+    target = path
+    if outputs_root is not None and not os.path.exists(target):
+        sibling = outputs_root / "frequence_rf" / "grille_rf_oob.csv"
+        if sibling.exists():
+            target = str(sibling)
+    elif outputs_root is not None:
+        sibling = outputs_root / "frequence_rf" / "grille_rf_oob.csv"
+        if sibling.exists():
+            target = str(sibling)
+    if not os.path.exists(target):
         return 3, 100
-    grid = pd.read_csv(path, sep=";", encoding="utf-8")
+    grid = pd.read_csv(target, sep=";", encoding="utf-8")
     best = grid.loc[grid["dev_oob"].idxmin()]
     return int(best["mtry"]), int(best["nodesize"])
 
 
-def _best_gbm(path: str = "outputs/frequence_gbm/grille_gbm_cv.csv") -> tuple[int, int]:
+def _best_gbm(path: str = "outputs/frequence_gbm/grille_gbm_cv.csv", outputs_root: Optional[Path] = None) -> tuple[int, int]:
     """Couple (profondeur, taille minimale des feuilles) retenu par run_frequency_gbm.py ; (4, 500) à défaut."""
-    if not os.path.exists(path):
+    target = path
+    if outputs_root is not None:
+        sibling = outputs_root / "frequence_gbm" / "grille_gbm_cv.csv"
+        if sibling.exists():
+            target = str(sibling)
+    if not os.path.exists(target):
         return 4, 500
-    grid = pd.read_csv(path, sep=";", encoding="utf-8")
+    grid = pd.read_csv(target, sep=";", encoding="utf-8")
     best = grid.loc[grid["dev_cv"].idxmin()]
     return int(best["interaction_depth"]), int(best["min_leaf"])
 
 
-def _models(seed: int) -> dict:
+def _models(seed: int, outputs_root: Optional[Path] = None) -> dict:
     """Construit les cinq modèles retenus en validation croisée."""
     common = dict(features=M_FINAL_FEATURES, include_risk_year=True, interaction_terms=INTERACTIONS, kept_category_levels=M_FINAL_KEPT_LEVELS)
     return {
         "GLM": PoissonGLMFrequencyModel(PHASE, include_quadratic_age=True, **common),
         "GAM": PoissonGAMFrequencyModel(PHASE, **common),
-        "Forêt": _rf(*_best_forest(), 500, seed, oob=False),
-        "GBM": _gbm(*_best_gbm(), seed),
+        "Forêt": _rf(*_best_forest(outputs_root=outputs_root), 500, seed, oob=False),
+        "GBM": _gbm(*_best_gbm(outputs_root=outputs_root), seed),
         "Réseau": _nn((20, 10), 1e-4, 40, seed),
     }
 
 
-def _predict_all(train: PolicyDataset, seed: int) -> pd.DataFrame:
+def _predict_all(train: PolicyDataset, seed: int, outdir: str = "outputs/frequence_lift") -> pd.DataFrame:
     """Calcule les prédictions sur l'apprentissage et hors pli de chaque modèle."""
     prepared = train
     for tr in _transformers():
@@ -88,10 +104,31 @@ def _predict_all(train: PolicyDataset, seed: int) -> pd.DataFrame:
     assert ids == [r.policy_id for r in prepared], "le prétraitement doit garder l'ordre des polices"
     out = pd.DataFrame({"id": ids, "claims": train.column_array("claim_number"), "exposure": train.column_array("admi_risk_exposure"),
                         "year": train.column_array("admi_risk_year").astype(int)})
-    for name, model in _models(seed).items():
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(outdir)
+    outputs_root = Path(outdir).resolve().parent
+    cache_keys = {
+        "GLM": ("M_final", frozenset()),
+        "GAM": ("GAM_final", frozenset()),
+        "Forêt": ("RF", frozenset({"compute_oob"})),
+        "GBM": ("GBM", frozenset()),
+        "Réseau": ("NN", frozenset()),
+    }
+    for name, model in _models(seed, outputs_root=outputs_root).items():
         start = time.time()
         out[f"apprentissage__{name}"] = model.fit(prepared).predict(prepared)
-        preds, folds = out_of_fold_predictions(model, train, n_splits=5, transformers=_transformers(), random_state=42)
+        m_key, ig = cache_keys[name]
+        preds, folds = cached_out_of_fold(
+            model,
+            train,
+            cache_dir=cache_dir,
+            model_key=m_key,
+            n_splits=5,
+            transformers=_transformers(),
+            random_state=42,
+            prepared_folds=prepared_folds,
+            ignore_hyperparams=ig,
+        )
         out[f"hors_pli__{name}"] = preds
         out["fold"] = folds
         print(f"{name:7s} prédit en {time.time() - start:.0f} s", flush=True)
@@ -363,7 +400,7 @@ def main() -> None:
         preds = pd.read_csv(pred_path, sep=";", encoding="utf-8")
     else:
         train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
-        preds = _predict_all(train, args.seed)
+        preds = _predict_all(train, args.seed, args.outdir)
         preds.to_csv(pred_path, sep=";", index=False, encoding="utf-8")
     y = preds["claims"].to_numpy()
     for name in STYLE:
@@ -381,8 +418,13 @@ def main() -> None:
     _plot_icc_abc(summary, os.path.join(args.outdir, "fig_lift_icc_abc.png"))
     _plot_alpha(preds, os.path.join(args.outdir, "fig_lift_alpha.png"))
     _plot_ordered(preds, os.path.join(args.outdir, "fig_lift_lorenz_ordonnee.png"))
-    if os.path.exists(args.cann_predictions):
-        _seven_models(preds, args.cann_predictions, args.boot, args.seed, args.outdir)
+    cann_predictions = args.cann_predictions
+    if cann_predictions == "outputs/frequence_cann/predictions_hors_pli_cann_gam2.csv" and not os.path.exists(cann_predictions):
+        sibling_cann = Path(args.outdir).resolve().parent / "frequence_cann" / "predictions_hors_pli_cann_gam2.csv"
+        if sibling_cann.exists():
+            cann_predictions = str(sibling_cann)
+    if os.path.exists(cann_predictions):
+        _seven_models(preds, cann_predictions, args.boot, args.seed, args.outdir)
     print(f"[TERMINÉ] sorties dans {args.outdir}")
 
 

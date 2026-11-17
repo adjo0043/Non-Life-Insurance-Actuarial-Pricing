@@ -25,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_model  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import cross_validate_model, prepare_cv_folds  # noqa: E402
 from run_frequency_gbm import BAG_FRACTION, LEARNING_RATE, MAX_TREES, PATIENCE  # noqa: E402
 from run_frequency_nn import COMMON, N_NETWORKS  # noqa: E402
 from run_frequency_rf import PHASE, RF_FEATURES, RF_FEATURES_WITH_YCF, _rf, _transformers  # noqa: E402
@@ -61,11 +62,28 @@ def main() -> None:
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(args.outdir)
+    cache_keys = {"Forêt": ("RF", frozenset({"compute_oob"})), "GBM": ("GBM", frozenset()), "Réseau": ("NN", frozenset())}
     rows = []
     for label, features in (("avec", RF_FEATURES_WITH_YCF), ("sans", RF_FEATURES)):
         for name, model in _models(features, args.outputs, args.seed).items():
             start = time.time()
-            cv = cross_validate_model(model, train, n_splits=5, transformers=_transformers())
+            if label == "sans" and name in cache_keys:
+                m_key, ig = cache_keys[name]
+                cv = cached_cross_validate(
+                    model,
+                    train,
+                    cache_dir=cache_dir,
+                    model_key=m_key,
+                    n_splits=5,
+                    transformers=_transformers(),
+                    random_state=42,
+                    prepared_folds=prepared_folds,
+                    ignore_hyperparams=ig,
+                )
+            else:
+                cv = cross_validate_model(model, train, n_splits=5, transformers=_transformers(), prepared_folds=prepared_folds)
             rows.append({"modele": name, "annees_sans_sinistre": label, "dev_cv": cv.mean_score, **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)}})
             print(f"{name:7s} {label} : déviance 5-CV = {cv.mean_score:.6f} ({time.time() - start:.0f} s)", flush=True)
     table = pd.DataFrame(rows)

@@ -2,11 +2,14 @@
 
 from .frequency import (
     BaselineExposureFrequencyModel,
+    CANNFrequencyModel,
     GAMFrequencyModel,
     GBMFrequencyModel,
     NeuralNetFrequencyModel,
     PoissonGAMFrequencyModel,
     PoissonGLMFrequencyModel,
+    PoissonNeuralNetworkFrequencyModel,
+    PoissonRandomForestFrequencyModel,
     RandomForestFrequencyModel,
 )
 from .severity import (
@@ -21,6 +24,7 @@ from .severity import (
 __all__ = [
     "BaselineExposureFrequencyModel",
     "BaselineMeanSeverityModel",
+    "CANNFrequencyModel",
     "GAMFrequencyModel",
     "GAMSeverityModel",
     "GBMFrequencyModel",
@@ -30,6 +34,8 @@ __all__ = [
     "NeuralNetSeverityModel",
     "PoissonGAMFrequencyModel",
     "PoissonGLMFrequencyModel",
+    "PoissonNeuralNetworkFrequencyModel",
+    "PoissonRandomForestFrequencyModel",
     "RandomForestFrequencyModel",
     "RandomForestSeverityModel",
 ]

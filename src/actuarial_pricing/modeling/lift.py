@@ -270,6 +270,12 @@ class _SortedTariff:
         y = _cumulative_shares(y_values[self.order], self.starts)
         return _area(x, y)
 
+    def area_from_ordered(self, x_ordered: np.ndarray, y_ordered: np.ndarray) -> float:
+        """Aire sous la courbe à partir de tableaux déjà ordonnés selon ``self.order``."""
+        x = _cumulative_shares(x_ordered, self.starts)
+        y = _cumulative_shares(y_ordered, self.starts)
+        return _area(x, y)
+
 
 def bootstrap_lift(
     claims: np.ndarray,
@@ -310,20 +316,36 @@ def bootstrap_lift(
     tariffs = {name: _SortedTariff(_rank_score(mu, e)) for name, (_, mu, _) in checked.items()}
     terms = {name: poisson_deviance_terms(y, mu) for name, (_, mu, _) in checked.items()}
     rel = {name: _SortedTariff(_rank_score(mu, checked[base][1])) for name, (_, mu, _) in checked.items() if base is not None and name != base}
+    y_ord = {name: y[t.order] for name, t in tariffs.items()}
+    e_ord = {name: e[t.order] for name, t in tariffs.items()}
+    mu_ord = {name: checked[name][1][t.order] for name, t in tariffs.items()}
+    if base is not None:
+        base_mu = checked[base][1]
+        rel_base_ord = {name: base_mu[t.order] for name, t in rel.items()}
+        rel_y_ord = {name: y[t.order] for name, t in rel.items()}
+    else:
+        rel_base_ord = {}
+        rel_y_ord = {}
     rng = np.random.default_rng(random_state)
     rows = []
     for b in range(n_boot):
         counts = np.bincount(rng.integers(0, n, n), minlength=n).astype(np.float64)
-        yc, ec = y * counts, e * counts
-        if yc.sum() <= 0.0:
+        if np.dot(y, counts) <= 0.0:
             continue
-        for name, (_, mu, _) in checked.items():
-            mc = mu * counts
-            icc = tariffs[name].area(ec, yc)
-            ilc = tariffs[name].area(ec, mc)
+        for name in checked:
+            t = tariffs[name]
+            c_ord = counts[t.order]
+            ec_ord = e_ord[name] * c_ord
+            yc_ord = y_ord[name] * c_ord
+            mc_ord = mu_ord[name] * c_ord
+            icc = t.area_from_ordered(ec_ord, yc_ord)
+            ilc = t.area_from_ordered(ec_ord, mc_ord)
             row = {"replicate": b, "model": name, "deviance": float(np.dot(counts, terms[name]) / n),
                    "icc": icc, "ilc": ilc, "abc": icc - ilc, "gini": 1.0 - 2.0 * ilc}
             if name in rel:
-                row["ordered_gini"] = 2.0 * (0.5 - rel[name].area(checked[base][1] * counts, yc))
+                rc_ord = counts[rel[name].order]
+                row["ordered_gini"] = 2.0 * (
+                    0.5 - rel[name].area_from_ordered(rel_base_ord[name] * rc_ord, rel_y_ord[name] * rc_ord)
+                )
             rows.append(row)
     return pd.DataFrame(rows)

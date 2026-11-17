@@ -23,8 +23,11 @@ _CATEGORY_PRIOR_GAMMA: Final[float] = 1.0
 
 def mean_poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     """Calcule la déviance de Poisson moyenne."""
-    with np.errstate(divide="ignore", invalid="ignore"):
-        term = np.where(y > 0.0, y * np.log(y / mu), 0.0)
+    term = np.zeros_like(mu, dtype=np.float64)
+    pos = y > 0.0
+    if bool(np.any(pos)):
+        yp = y[pos]
+        term[pos] = yp * np.log(yp / mu[pos])
     return float(2.0 * np.mean(term - (y - mu)))
 
 
@@ -32,10 +35,12 @@ def category_labels(dataset: PolicyDataset, col: str) -> np.ndarray:
     """Convertit une colonne catégorielle en modalités textuelles."""
     arr = dataset.column_array(col)
     if col == "driv_y_add_flg":
-        return np.array([_MISSING_LEVEL if math.isnan(v) else str(int(v)) for v in arr.tolist()], dtype=object)
+        return np.where(np.isnan(arr), _MISSING_LEVEL, np.where(arr == 1.0, "1", "0")).astype(object)
     if arr.dtype.kind == "U":
         return arr.astype(object)
-    return np.array([str(int(v)) for v in arr.tolist()], dtype=object)
+    uniq, inv = np.unique(arr, return_inverse=True)
+    labels_uniq = np.array([str(int(v)) for v in uniq.tolist()], dtype=object)
+    return labels_uniq[inv]
 
 
 def category_frequencies(labels: np.ndarray, counts: np.ndarray, volumes: np.ndarray) -> tuple[dict[str, float], float]:

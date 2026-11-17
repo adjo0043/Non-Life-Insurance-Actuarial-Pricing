@@ -174,7 +174,7 @@ def compute_mean_excess(
         k_u = int(exceed.size)
         if k_u >= min_exceedances:
             m_u = float(np.mean(exceed))
-            s_u = float(np.std(exceed, ddof=0))
+            s_u = float(np.std(exceed, ddof=1)) if k_u >= 2 else 0.0
             hw = 1.96 * s_u / math.sqrt(float(k_u))
             valid_u.append(u)
             mean_ex.append(m_u)
@@ -402,32 +402,45 @@ def select_extreme_claim_threshold(
         )
 
     m = len(thresholds)
-    if len(eligible) == 1 or m == 1:
+    m_elig = len(eligible)
+    if m_elig == 1 or m == 1:
         recommended = thresholds[eligible[0]]
     else:
         hill_arr = np.asarray(hill_list, dtype=np.float64)
         me_arr = np.asarray(mean_excess_list, dtype=np.float64)
         u_arr = np.asarray(thresholds, dtype=np.float64)
+        elig_idx = np.asarray(eligible, dtype=np.int64)
 
-        # Pentes locales de la fonction d'excès moyen e(u)
+        # Pentes locales de la fonction d'excès moyen e(u) sur les seuils éligibles
         slopes = np.zeros(m, dtype=np.float64)
-        for i in range(m):
-            if 0 < i < m - 1:
-                slopes[i] = (me_arr[i + 1] - me_arr[i - 1]) / (u_arr[i + 1] - u_arr[i - 1])
-            elif i == 0:
-                slopes[i] = (me_arr[1] - me_arr[0]) / (u_arr[1] - u_arr[0])
+        for pos_i, i in enumerate(eligible):
+            if 0 < pos_i < m_elig - 1:
+                i_prev, i_next = eligible[pos_i - 1], eligible[pos_i + 1]
+                slopes[i] = (me_arr[i_next] - me_arr[i_prev]) / (u_arr[i_next] - u_arr[i_prev])
+            elif pos_i == 0:
+                i_next = eligible[1]
+                slopes[i] = (me_arr[i_next] - me_arr[i]) / (u_arr[i_next] - u_arr[i])
             else:
-                slopes[i] = (me_arr[m - 1] - me_arr[m - 2]) / (u_arr[m - 1] - u_arr[m - 2])
+                i_prev = eligible[m_elig - 2]
+                slopes[i] = (me_arr[i] - me_arr[i_prev]) / (u_arr[i] - u_arr[i_prev])
 
-        hill_scale = max(float(np.std(hill_arr)), 1e-6)
-        slope_scale = max(float(np.std(slopes)), 1e-6)
+        hill_scale = max(float(np.std(hill_arr[elig_idx])), 1e-6)
+        slope_scale = max(float(np.std(slopes[elig_idx])), 1e-6)
+        du_diffs = np.diff(u_arr[elig_idx])
+        du_scale = max(float(np.median(du_diffs[du_diffs > 0.0])) if np.any(du_diffs > 0.0) else 1.0, 1e-12)
 
         best_idx = eligible[0]
         best_score = math.inf
-        for idx in eligible:
-            neighbors = [j for j in (idx - 1, idx + 1) if 0 <= j < m]
-            hill_instab = float(np.mean([abs(hill_arr[idx] - hill_arr[j]) for j in neighbors])) / hill_scale
-            slope_instab = float(np.mean([abs(slopes[idx] - slopes[j]) for j in neighbors])) / slope_scale
+        for pos_i, idx in enumerate(eligible):
+            neighbors = [eligible[p] for p in (pos_i - 1, pos_i + 1) if 0 <= p < m_elig]
+            hill_rates = []
+            slope_rates = []
+            for j in neighbors:
+                step_j = max(abs(float(u_arr[idx] - u_arr[j])) / du_scale, 1e-12)
+                hill_rates.append(abs(float(hill_arr[idx] - hill_arr[j])) / step_j)
+                slope_rates.append(abs(float(slopes[idx] - slopes[j])) / step_j)
+            hill_instab = float(np.mean(hill_rates)) / hill_scale
+            slope_instab = float(np.mean(slope_rates)) / slope_scale
             score = hill_instab + slope_instab
             if score < best_score:
                 best_score = score

@@ -245,15 +245,12 @@ def test_modeling_fit_predict_and_skeletons() -> None:
     assert [r.policy_id for r in subset_pos] == [records[0].policy_id, records[1].policy_id]
     assert all(r.outcome is not None and r.outcome.claim_number >= 1 for r in subset_pos)
 
-    # 3c. Les 8 squelettes restants rejettent un jeu vide et lèvent NotImplementedError sur fit()
+    # 3c. Les 5 squelettes de sévérité restants rejettent un jeu vide et lèvent NotImplementedError sur fit()
     for family_cls in (
-        GBMFrequencyModel,
         GammaGLMSeverityModel,
         GAMSeverityModel,
         GBMSeverityModel,
-        RandomForestFrequencyModel,
         RandomForestSeverityModel,
-        NeuralNetFrequencyModel,
         NeuralNetSeverityModel,
     ):
         model = family_cls(ModelingPhase.PHASE_3_GEOGRAPHIC)
@@ -263,7 +260,42 @@ def test_modeling_fit_predict_and_skeletons() -> None:
         with pytest.raises(NotImplementedError, match="À implémenter dans la phase de modélisation"):
             model.fit(train_ds)
 
-    # 3d. Le GLM de fréquence Poisson est opérationnel sur les 3 phases et respecte l'équilibre global
+    # 3d. Les modèles de fréquence GBM, Forêt aléatoire et Réseau de neurones sont opérationnels
+    for freq_model in (
+        GBMFrequencyModel(
+            ModelingPhase.PHASE_3_GEOGRAPHIC,
+            n_estimators=5,
+            min_child_samples=2,
+            random_state=42,
+        ),
+        RandomForestFrequencyModel(
+            ModelingPhase.PHASE_3_GEOGRAPHIC,
+            n_estimators=5,
+            min_samples_leaf=2,
+            n_jobs=1,
+            random_state=42,
+        ),
+        NeuralNetFrequencyModel(
+            ModelingPhase.PHASE_3_GEOGRAPHIC,
+            hidden_layers=(4,),
+            max_epochs=5,
+            batch_size=8,
+            random_state=42,
+        ),
+    ):
+        assert freq_model._rep_ok() is True
+        with pytest.raises(EmptyDatasetError):
+            freq_model.fit(PolicyDataset())
+        with pytest.raises(UnfittedModelError):
+            freq_model.predict(train_ds)
+        fitted_freq = freq_model.fit(train_ds)
+        assert fitted_freq.is_fitted is True
+        assert fitted_freq._rep_ok() is True
+        freq_preds = fitted_freq.predict(train_ds)
+        assert freq_preds.shape == (train_ds.size(),)
+        assert bool(np.all(np.isfinite(freq_preds) & (freq_preds > 0.0)))
+
+    # 3e. Le GLM de fréquence Poisson est opérationnel sur les 3 phases et respecte l'équilibre global
     glm_freq = PoissonGLMFrequencyModel(
         ModelingPhase.PHASE_3_GEOGRAPHIC,
         include_quadratic_age=True,

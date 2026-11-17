@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from actuarial_pricing.domain import (
+    EXPOSURE_UPPER_BOUND,
     ClaimOutcome,
     DataQualityError,
     DriverProfile,
@@ -22,8 +23,9 @@ from actuarial_pricing.domain import (
     reduce_to,
     to_num,
 )
+from actuarial_pricing.domain._parsing import parse_exposure
 
-DATA = Path(__file__).resolve().parents[1] / "Data" / "Database.csv"
+DATA = Path(__file__).resolve().parents[1] / "Data" / "sample_auto_ulb.csv"
 
 HEADER = (
     "admi_risk_year;admi_risk_exposure;veh_years_claim_free;claim_nb_tpl_md;claim_nb_tpl_bi;"
@@ -80,13 +82,22 @@ def test_official_csv_cleaning_functions():
     assert no_dots("444.860.264") == 444860264.0
     assert no_dots("NA") is None
 
-    # Réparation de l'exposition (limit=2.0), de la longitude (limit=6.0) et de la latitude (limit=52.0)
-    assert reduce_to("10.020.533.881", 2.0) == pytest.approx(1.0020533881)
+    # Réparation de l'exposition (limit=1.01), de la longitude (limit=6.0) et de la latitude (limit=52.0)
+    assert reduce_to("10.020.533.881", 1.01) == pytest.approx(1.0020533881)
+    assert reduce_to("1.500.000.000", 1.01) == pytest.approx(0.15)
     assert reduce_to("444.860.264", 6.0) == pytest.approx(4.44860264)
     assert reduce_to("5.041.627.584", 52.0) == pytest.approx(50.41627584)
     assert reduce_to("505.087.618", 52.0) == pytest.approx(50.5087618)
-    assert reduce_to("0", 2.0) == 0.0
-    assert reduce_to("NA", 2.0) is None
+    assert reduce_to("0", 1.01) == 0.0
+    assert reduce_to("NA", 1.01) is None
+
+    # parse_exposure ramène les expositions multi-points sous EXPOSURE_UPPER_BOUND = 1.01
+    assert parse_exposure("1.500.000.000") == pytest.approx(0.15)
+    assert parse_exposure("1.500.000.000") <= EXPOSURE_UPPER_BOUND
+    assert parse_exposure("10.020.533.881") == pytest.approx(1.0020533881)
+    for bad_exp in (None, "NA", "0", "-0.5"):
+        with pytest.raises(DataQualityError):
+            parse_exposure(bad_exp)
 
 
 # ------------------------------------------------------- geo_postcode_2digits --
@@ -242,6 +253,64 @@ def test_dataset_subsets_and_degenerate_columns(ds):
     deg = ds_2021.degenerate_columns()
     assert {"veh_years_claim_free", "driv_y_age", "driv_y_add_flg"} <= deg
 
+    # Colonnes numériques constantes non nulles détectées par degenerate_columns
+    rec_a = ds[0]
+    rec_b = dataclasses.replace(ds[0], policy_id=999_991, admi_risk_exposure=0.5)
+    ds_const = PolicyDataset([rec_a, rec_b])
+    deg_const = ds_const.degenerate_columns()
+    assert {
+        "driv_m_age",
+        "veh_age",
+        "veh_power",
+        "veh_value",
+        "veh_weight",
+        "veh_seats",
+        "cont_seniority",
+        "geo_postcode_2digits",
+    } <= deg_const
+    assert "veh_make" not in PolicyDataset().degenerate_columns() - PolicyDataset().degenerate_columns()
+    assert len(PolicyDataset().degenerate_columns()) == 15
+
+
+def test_dataset_with_exposure_risk_year_and_observers(ds):
+    """Vérifie with_exposure, with_risk_year, available_columns et positive_claim_indices."""
+    # available_columns
+    avail = PolicyDataset.available_columns()
+    assert isinstance(avail, tuple) and len(avail) > 0
+    assert {"id", "admi_risk_exposure", "admi_risk_year", "claim_number", "claim_amount", "flg_missing_ycf"} <= set(avail)
+    for col in avail:
+        arr = ds.column_array(col)
+        assert len(arr) == len(ds) and not arr.flags.writeable
+
+    # positive_claim_indices
+    pos_idx = ds.positive_claim_indices()
+    assert list(pos_idx) == [3]
+    assert not pos_idx.flags.writeable
+    with pytest.raises(ValueError):
+        pos_idx[0] = 0
+
+    # with_exposure
+    _ = ds.column_array("flg_missing_ycf")
+    ds_unit = ds.with_exposure(1.0)
+    assert ds_unit._rep_ok()
+    assert np.allclose(ds_unit.column_array("admi_risk_exposure"), 1.0)
+    assert all(r.admi_risk_exposure == 1.0 for r in ds_unit)
+    assert ds.column_array("admi_risk_exposure")[0] == pytest.approx(0.93908282)
+    assert np.array_equal(ds_unit.column_array("flg_missing_ycf"), ds.column_array("flg_missing_ycf"))
+    for bad_exp in (0.0, -0.5, 1.5, True):
+        with pytest.raises(ValueError):
+            ds.with_exposure(bad_exp)  # type: ignore[arg-type]
+
+    # with_risk_year
+    ds_2024 = ds.with_risk_year(2024)
+    assert ds_2024._rep_ok()
+    assert np.all(ds_2024.column_array("admi_risk_year") == 2024)
+    assert all(r.admi_risk_year == 2024 for r in ds_2024)
+    assert ds.column_array("admi_risk_year")[0] == 2021
+    for bad_yr in (1800, 2200, True, "2024"):
+        with pytest.raises(ValueError):
+            ds.with_risk_year(bad_yr)  # type: ignore[arg-type]
+
 
 def test_column_array_is_read_only(ds):
     expo = ds.column_array("admi_risk_exposure")
@@ -272,7 +341,7 @@ def test_mutation_invalidates_caches_and_iterators(ds):
 
 
 # ------------------------------------------------------------ base complète --
-@pytest.mark.skipif(not DATA.exists(), reason="Data/Database.csv non disponible")
+@pytest.mark.skipif(not DATA.exists(), reason="Data/sample_auto_ulb.csv non disponible")
 def test_full_database_loads():
     ds = PolicyDataset.from_csv_file(DATA)
     assert len(ds) == 170_318

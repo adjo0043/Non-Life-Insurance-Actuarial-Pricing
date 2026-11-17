@@ -204,8 +204,9 @@ def summarize_claims_by_group(
         if pos.any():
             sev_mean[j] = float(c[pos].sum() / n[pos].sum())
             sev_med[j] = float(np.median(c[pos] / n[pos]))
-            if n[pos].sum() > 1.0:
-                spread = float(np.sum(n[pos] * (c[pos] / n[pos] - sev_mean[j]) ** 2) / (n[pos].sum() - 1.0))
+            m_pos = int(pos.sum())
+            if m_pos > 1 and n[pos].sum() > 1.0:
+                spread = float(np.sum(n[pos] * (c[pos] / n[pos] - sev_mean[j]) ** 2) / float(m_pos - 1))
                 sev_se[j] = math.sqrt(spread / float(n[pos].sum()))
     with np.errstate(divide="ignore", invalid="ignore"):
         freq = np.where(expo > 0.0, clm / expo, np.nan)
@@ -283,15 +284,20 @@ class ExposureProportionalityAudit:
 
     def _rep_ok(self) -> bool:
         k = len(self.table.labels)
-        scalars = (
-            self.lambda_hat, self.phi_pearson, self.beta_log_exposure, self.se_beta_log_exposure,
+        finite_scalars = (
+            self.lambda_hat, self.phi_pearson,
             self.deviance_offset, self.deviance_free, self.lr_statistic, self.lr_p_value,
         )
         return (
             self.pearson_contribution.shape == (k,)
             and self.pearson_share.shape == (k,)
-            and all(math.isfinite(x) for x in scalars)
-            and self.lambda_hat > 0.0
+            and all(math.isfinite(x) for x in finite_scalars)
+            and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool)
+                for x in (self.beta_log_exposure, self.se_beta_log_exposure)
+            )
+            and self.lambda_hat >= 0.0
+            and (math.isnan(self.se_beta_log_exposure) or self.se_beta_log_exposure >= 0.0)
             and 0.0 <= self.lr_p_value <= 1.0
             and bool(np.isclose(self.pearson_share.sum(), 1.0) or self.pearson_share.sum() == 0.0)
         )
@@ -300,26 +306,46 @@ class ExposureProportionalityAudit:
 def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     """Calcule la déviance de Poisson totale entre observations et prédictions."""
     pos = y > 0.0
-    dev = np.zeros_like(mu)
-    dev[pos] = y[pos] * np.log(y[pos] / mu[pos])
+    dev = np.zeros_like(mu, dtype=np.float64)
+    if pos.any():
+        dev[pos] = y[pos] * np.log(y[pos] / np.maximum(mu[pos], 1e-300))
     return float(2.0 * np.sum(dev - (y - mu)))
 
 
 def _fit_poisson_log_exposure(y: np.ndarray, log_e: np.ndarray, *, max_iter: int = 100, tol: float = 1e-10) -> tuple[float, float, float]:
     """Ajuste ``log(mu) = a + b * log(e)`` par Newton-Raphson et renvoie (b, se(b), déviance)."""
+    y_sum = float(np.sum(y))
+    if y_sum <= 0.0:
+        return float("nan"), float("nan"), 0.0
+    e_sum = float(np.sum(np.exp(log_e)))
+    if e_sum <= 0.0 or float(np.ptp(log_e)) <= 1e-12:
+        mu_const = (y_sum / max(e_sum, 1e-300)) * np.exp(log_e)
+        return float("nan"), float("nan"), _poisson_deviance(y, mu_const)
     X = np.column_stack([np.ones_like(log_e), log_e])
-    beta = np.array([math.log(y.sum() / np.exp(log_e).sum()), 1.0])
+    beta = np.array([math.log(y_sum / e_sum), 1.0], dtype=np.float64)
     for _ in range(max_iter):
-        mu = np.exp(X @ beta)
+        eta = np.clip(X @ beta, -30.0, 30.0)
+        mu = np.exp(eta)
         grad = X.T @ (y - mu)
         hess = (X.T * mu) @ X
-        step = np.linalg.solve(hess, grad)
+        try:
+            step = np.linalg.solve(hess, grad)
+        except np.linalg.LinAlgError:
+            return float(beta[1]), float("nan"), _poisson_deviance(y, mu)
+        if not np.all(np.isfinite(step)):
+            return float(beta[1]), float("nan"), _poisson_deviance(y, mu)
         beta = beta + step
         if float(np.max(np.abs(step))) < tol:
             break
-    mu = np.exp(X @ beta)
-    cov = np.linalg.inv((X.T * mu) @ X)
-    return float(beta[1]), float(math.sqrt(cov[1, 1])), _poisson_deviance(y, mu)
+    eta = np.clip(X @ beta, -30.0, 30.0)
+    mu = np.exp(eta)
+    hess = (X.T * mu) @ X
+    try:
+        cov = np.linalg.inv(hess)
+        se_1 = float(math.sqrt(cov[1, 1])) if cov[1, 1] >= 0.0 and math.isfinite(cov[1, 1]) else float("nan")
+    except np.linalg.LinAlgError:
+        se_1 = float("nan")
+    return float(beta[1]), se_1, _poisson_deviance(y, mu)
 
 
 def audit_exposure_proportionality(
@@ -341,7 +367,8 @@ def audit_exposure_proportionality(
 
     lam = float(n.sum() / e.sum())
     mu0 = lam * e
-    pearson_i = (n - mu0) ** 2 / mu0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pearson_i = np.where(mu0 > 0.0, (n - mu0) ** 2 / mu0, 0.0)
     contrib = np.array([pearson_i[labels == g].sum() for g in table.labels])
     x2 = float(pearson_i.sum())
     share = contrib / x2 if x2 > 0.0 else np.zeros_like(contrib)

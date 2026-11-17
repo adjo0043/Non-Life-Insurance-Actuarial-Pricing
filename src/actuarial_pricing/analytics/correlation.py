@@ -227,7 +227,7 @@ def compute_correlation_matrix(
         for j in range(i + 1, k):
             xj = raw_arrays[j]
             valid = ~(np.isnan(xi) | np.isnan(xj))
-            if int(valid.sum()) < 2:
+            if int(valid.sum()) < 2 or (w_all is not None and float(w_all[valid].sum()) <= 0.0):
                 corr_val = 0.0
             else:
                 wv = np.ones(int(valid.sum())) if w_all is None else w_all[valid]
@@ -304,7 +304,7 @@ def _discretize_column_for_cramers_v(
     n_bins: int,
     explicit_edges: Sequence[float] | None = None,
 ) -> np.ndarray:
-    """Convertit une colonne en codes entiers pour construire la table de contingence du V de Cramér."""
+    """Convertit une colonne en codes entiers (>= 0, ou -1 si NaN) pour la table de contingence du V de Cramér."""
     if explicit_edges is not None:
         if isinstance(explicit_edges, (str, bytes)) or not isinstance(explicit_edges, Sequence):
             raise TypeError(f"Bin edges for {col_name!r} must be a sequence of floats.")
@@ -317,9 +317,9 @@ def _discretize_column_for_cramers_v(
             raise ValueError(f"Cannot discretize string column {col_name!r} with numeric bin edges.")
         f_arr = arr.astype(np.float64)
         nan_mask = np.isnan(f_arr)
-        codes = np.zeros(len(f_arr), dtype=np.int64)
+        codes = np.full(len(f_arr), -1, dtype=np.int64)
         if (~nan_mask).any():
-            codes[~nan_mask] = np.digitize(f_arr[~nan_mask], bins=edges[1:-1], right=False) + 1
+            codes[~nan_mask] = np.digitize(f_arr[~nan_mask], bins=edges[1:-1], right=False)
         return codes
 
     if (
@@ -328,37 +328,48 @@ def _discretize_column_for_cramers_v(
         or col_name in ("admi_risk_year", "geo_postcode_2digits", "driv_y_add_flg")
     ):
         if arr.dtype.kind == "U":
-            _, inv = np.unique(arr, return_inverse=True)
-            return inv.astype(np.int64)
+            miss = np.isin(np.char.strip(arr), ["", "NA", "NaN", "nan", "null", "NULL", "N/A"])
+            codes = np.full(len(arr), -1, dtype=np.int64)
+            if (~miss).any():
+                _, inv = np.unique(arr[~miss], return_inverse=True)
+                codes[~miss] = inv.astype(np.int64)
+            return codes
         f_arr = arr.astype(np.float64)
-        tokens = np.where(np.isnan(f_arr), "_NA_", np.char.mod("%.6g", np.nan_to_num(f_arr)))
-        _, inv = np.unique(tokens, return_inverse=True)
-        return inv.astype(np.int64)
+        nan_mask = np.isnan(f_arr)
+        codes = np.full(len(f_arr), -1, dtype=np.int64)
+        if (~nan_mask).any():
+            tokens = np.char.mod("%.6g", f_arr[~nan_mask])
+            _, inv = np.unique(tokens, return_inverse=True)
+            codes[~nan_mask] = inv.astype(np.int64)
+        return codes
 
     # Colonne numérique continue -> discrétisation automatique par quantiles en n_bins classes
     f_arr = arr.astype(np.float64)
     nan_mask = np.isnan(f_arr)
     valid = f_arr[~nan_mask]
-    codes = np.zeros(len(f_arr), dtype=np.int64)
+    codes = np.full(len(f_arr), -1, dtype=np.int64)
     if valid.size == 0:
         return codes
     quantiles = np.quantile(valid, np.linspace(0.0, 1.0, n_bins + 1))
     internal_edges = np.unique(quantiles)[1:-1]
     if internal_edges.size == 0:
         _, inv = np.unique(valid, return_inverse=True)
-        codes[~nan_mask] = inv + 1
+        codes[~nan_mask] = inv.astype(np.int64)
     else:
-        codes[~nan_mask] = np.digitize(valid, bins=internal_edges, right=True) + 1
+        codes[~nan_mask] = np.digitize(valid, bins=internal_edges, right=True)
     return codes
 
 
 def _pairwise_cramers_v(codes_a: np.ndarray, codes_b: np.ndarray) -> float:
-    """Calcule le V de Cramér dans [0, 1]."""
-    n = len(codes_a)
-    if n <= 1:
+    """Calcule le V de Cramér dans [0, 1] en excluant par paire les valeurs manquantes (codes < 0)."""
+    valid = (codes_a >= 0) & (codes_b >= 0)
+    n = int(valid.sum())
+    if n < 2:
         return 0.0
-    _, a_idx = np.unique(codes_a, return_inverse=True)
-    _, b_idx = np.unique(codes_b, return_inverse=True)
+    ca = codes_a[valid]
+    cb = codes_b[valid]
+    _, a_idx = np.unique(ca, return_inverse=True)
+    _, b_idx = np.unique(cb, return_inverse=True)
     r = int(a_idx.max()) + 1 if a_idx.size else 0
     k = int(b_idx.max()) + 1 if b_idx.size else 0
     if r <= 1 or k <= 1:
@@ -465,11 +476,23 @@ def compute_cramers_v_matrix(
             raise ValueError(f"Invalid or duplicate extra column name {extra_name!r}.")
         if arr_x.shape != (dataset.size(),):
             raise ValueError(f"extra_arrays[{extra_name!r}] must have length {dataset.size()}.")
-        tokens = arr_x.astype(str)
-        if np.unique(tokens).size <= 1:
-            continue  # colonne constante : aucune association mesurable
+        if arr_x.dtype.kind in ("f", "c"):
+            nan_mask = np.isnan(arr_x)
+            valid_x = arr_x[~nan_mask]
+            if np.unique(valid_x).size <= 1:
+                continue
+            codes_x = np.full(arr_x.size, -1, dtype=np.int64)
+            codes_x[~nan_mask] = np.unique(valid_x, return_inverse=True)[1].astype(np.int64)
+        else:
+            tokens = arr_x.astype(str)
+            miss_x = np.isin(np.char.strip(tokens), ["", "NA", "NaN", "nan", "null", "NULL", "N/A"])
+            valid_tok = tokens[~miss_x]
+            if np.unique(valid_tok).size <= 1:
+                continue  # colonne constante : aucune association mesurable
+            codes_x = np.full(arr_x.size, -1, dtype=np.int64)
+            codes_x[~miss_x] = np.unique(valid_tok, return_inverse=True)[1].astype(np.int64)
         names_all.append(extra_name)
-        coded_cols.append(np.unique(tokens, return_inverse=True)[1].astype(np.int64))
+        coded_cols.append(codes_x)
     col_names = tuple(names_all)
     k = len(col_names)
     mat = np.eye(k, dtype=np.float64)
@@ -482,6 +505,22 @@ def compute_cramers_v_matrix(
     res = CorrelationMatrixResult(feature_names=col_names, matrix=mat)
     assert res._rep_ok()
     return res
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Calcule la médiane pondérée d'un vecteur 1D."""
+    if values.size == 0:
+        return 0.0
+    w_sum = float(weights.sum())
+    if w_sum <= 0.0:
+        return float(np.median(values))
+    order = np.argsort(values, kind="mergesort")
+    v_sorted = values[order]
+    w_sorted = weights[order]
+    cum_w = np.cumsum(w_sorted)
+    idx = int(np.searchsorted(cum_w, 0.5 * w_sum, side="left"))
+    idx = min(max(idx, 0), values.size - 1)
+    return float(v_sorted[idx])
 
 
 def compute_pca_diagnostics(
@@ -545,20 +584,27 @@ def compute_pca_diagnostics(
     n = dataset.size()
     w = _resolve_weights(dataset, weights)
     z_mat = np.zeros((n, p), dtype=np.float64)
+    zero_var_cols = 0
     for j, name in enumerate(col_names):
         arr = dataset.column_array(name)
         col_f = arr.astype(np.float64, copy=True)
         nan_mask = np.isnan(col_f)
         if nan_mask.any():
             valid = col_f[~nan_mask]
-            med = float(np.median(valid)) if valid.size > 0 else 0.0
+            if valid.size == 0:
+                med = 0.0
+            elif w is None:
+                med = float(np.median(valid))
+            else:
+                med = _weighted_median(valid, w[~nan_mask])
             col_f[nan_mask] = med
         mean_j = float(col_f.mean()) if w is None else float(np.average(col_f, weights=w))
         std_j = float(col_f.std(ddof=0)) if w is None else float(np.sqrt(np.average((col_f - mean_j) ** 2, weights=w)))
-        if std_j > 1e-15:
+        if std_j > 1e-12:
             z_mat[:, j] = (col_f - mean_j) / std_j
         else:
             z_mat[:, j] = 0.0
+            zero_var_cols += 1
 
     # Matrice de corrélation / covariance standardisée de taille (p, p)
     cov = (z_mat.T @ z_mat) / float(max(n, 1)) if w is None else ((z_mat.T * w) @ z_mat) / float(w.sum())
@@ -580,7 +626,10 @@ def compute_pca_diagnostics(
     cos2_mat = np.clip(circle_loadings ** 2, 0.0, 1.0)
 
     lambda_max = max(float(eigvals[0]), 1e-15)
-    condition_indices_full = np.sqrt(lambda_max / np.maximum(eigvals, 1e-15))
+    eigvals_cond = eigvals.copy()
+    if zero_var_cols > 0:
+        eigvals_cond[max(p - zero_var_cols, 0) :] = lambda_max
+    condition_indices_full = np.sqrt(lambda_max / np.maximum(eigvals_cond, 1e-15))
 
     return MappingProxyType(
         {
@@ -653,11 +702,11 @@ def audit_driver_age_by_year(
             else m_mean
         )
         m_std = float(np.std(m_valid, ddof=1)) if m_valid.size > 1 else 0.0
-        m_min = int(np.min(m_valid)) if m_valid.size > 0 else 0
+        m_min: int | float = int(np.min(m_valid)) if m_valid.size > 0 else float("nan")
         m_q25 = float(np.quantile(m_valid, 0.25)) if m_valid.size > 0 else float("nan")
         m_med = float(np.median(m_valid)) if m_valid.size > 0 else float("nan")
         m_q75 = float(np.quantile(m_valid, 0.75)) if m_valid.size > 0 else float("nan")
-        m_max = int(np.max(m_valid)) if m_valid.size > 0 else 0
+        m_max: int | float = int(np.max(m_valid)) if m_valid.size > 0 else float("nan")
         m_lt_min = int(np.sum(m_valid < float(min_age)))
         m_gt_max = int(np.sum(m_valid > float(max_age)))
         m_out = m_lt_min + m_gt_max
@@ -671,8 +720,8 @@ def audit_driver_age_by_year(
         n_y_obs = int(y_valid.size)
         y_mean = float(np.mean(y_valid)) if n_y_obs > 0 else float("nan")
         y_med = float(np.median(y_valid)) if n_y_obs > 0 else float("nan")
-        y_min = int(np.min(y_valid)) if n_y_obs > 0 else 0
-        y_max = int(np.max(y_valid)) if n_y_obs > 0 else 0
+        y_min: int | float = int(np.min(y_valid)) if n_y_obs > 0 else float("nan")
+        y_max: int | float = int(np.max(y_valid)) if n_y_obs > 0 else float("nan")
         y_lt_min = int(np.sum(y_valid < float(min_age)))
         y_gt_max = int(np.sum(y_valid > float(max_age)))
 

@@ -45,3 +45,7 @@ Desktop.ini
 
 # Dossiers de sortie et artefacts générés
 outputs/
+scratch/
+.cache_oof/
+scripts/frequency/speed_up.md
+

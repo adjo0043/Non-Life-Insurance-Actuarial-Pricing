@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, ClassVar, Final, Optional, Self
+from typing import Any, Callable, ClassVar, Final, Optional, Self, TypeVar
 
 import numpy as np
 import pandas as pd
@@ -14,6 +16,8 @@ from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import CATEGORICAL_FEATURES, PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
 from actuarial_pricing.modeling.frequency._tree_features import YEAR_COLUMN, category_labels, mean_poisson_deviance
+
+_T = TypeVar("_T")
 
 __all__ = [
     "PoissonNeuralNetworkFrequencyModel",
@@ -88,6 +92,60 @@ def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator
     for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
         held[rng.choice(group, size=int(round(fraction * group.size)), replace=False)] = True
     return held
+
+
+def _sgd_step(
+    weights: list[tuple[np.ndarray, np.ndarray]],
+    moments: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    xb: np.ndarray,
+    yb: np.ndarray,
+    lb: np.ndarray,
+    step: int,
+    activation: str,
+    l2_penalty: float,
+    optimizer: str,
+    learning_rate: float,
+    momentum: float,
+) -> None:
+    """Met à jour poids et moments sur un mini-lot selon Adam ou la méthode du moment."""
+    grads = _gradients(weights, xb, yb, lb, activation, l2_penalty)
+    for k, ((w, b), (gw, gb)) in enumerate(zip(weights, grads)):
+        mw, mb, vw, vb = moments[k]
+        if optimizer == "momentum":
+            mw, mb = momentum * mw - learning_rate * gw, momentum * mb - learning_rate * gb
+            w, b = w + mw, b + mb
+        else:
+            mw, mb = _ADAM_BETA1 * mw + (1 - _ADAM_BETA1) * gw, _ADAM_BETA1 * mb + (1 - _ADAM_BETA1) * gb
+            vw, vb = _ADAM_BETA2 * vw + (1 - _ADAM_BETA2) * gw**2, _ADAM_BETA2 * vb + (1 - _ADAM_BETA2) * gb**2
+            c1, c2 = 1 - _ADAM_BETA1**step, 1 - _ADAM_BETA2**step
+            w = w - learning_rate * (mw / c1) / (np.sqrt(vw / c2) + _ADAM_EPS)
+            b = b - learning_rate * (mb / c1) / (np.sqrt(vb / c2) + _ADAM_EPS)
+        weights[k], moments[k] = (w, b), (mw, mb, vw, vb)
+
+
+def _freeze_weights(weights: Sequence[tuple[np.ndarray, np.ndarray]]) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
+    """Copie et fige chaque couple (poids, biais) en lecture seule."""
+    frozen = [(w.copy(), b.copy()) for w, b in weights]
+    for w, b in frozen:
+        w.flags.writeable = False
+        b.flags.writeable = False
+    return tuple(frozen)
+
+
+def _freeze_array(values: Sequence[float]) -> np.ndarray:
+    """Construit un vecteur NumPy en lecture seule depuis une suite de réels."""
+    arr = np.array(values, dtype=np.float64)
+    arr.flags.writeable = False
+    return arr
+
+
+def _run_parallel_networks(worker_fn: Callable[[int], _T], child_seeds: Sequence[int]) -> list[_T]:
+    """Entraîne les réseaux indépendants en parallèle par threads (NumPy libère le GIL)."""
+    if len(child_seeds) <= 1:
+        return [worker_fn(s) for s in child_seeds]
+    max_workers = min(len(child_seeds), max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(worker_fn, child_seeds))
 
 
 class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
@@ -261,62 +319,8 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
                 blocks.append(((filled - lo) / (hi - lo))[:, None])
         return np.hstack(blocks)
 
-    def _train_one(self, x: np.ndarray, y: np.ndarray, log_v: np.ndarray, rng: np.random.Generator) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
-        """Ajuste un réseau avec arrêt sur la part tenue à l'écart ; renvoie les meilleurs poids et la trajectoire."""
-        held = np.zeros(y.size, dtype=bool) if self._validation_fraction is None else _stratified_holdout(y, self._validation_fraction, rng)
-        xf, yf, lf = x[~held], y[~held], log_v[~held]
-        xv, yv, lv = x[held], y[held], log_v[held]
-        weights = _init_weights(x.shape[1], self._hidden_layers, math.log(yf.sum() / np.exp(lf).sum()), rng)
-        if self._output_init == "zero":
-            weights[-1] = (np.zeros_like(weights[-1][0]), weights[-1][1])
-        moments = [(np.zeros_like(w), np.zeros_like(b), np.zeros_like(w), np.zeros_like(b)) for w, b in weights]
-        def valid_dev(ws: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
-            """Déviance moyenne sur la part tenue à l'écart (sur la part ajustée s'il n'y en a pas)."""
-            xe, ye, le = (xv, yv, lv) if yv.size else (xf, yf, lf)
-            return mean_poisson_deviance(ye, np.exp(np.clip(_forward(ws, xe, self._activation)[0] + le, -30.0, 30.0)))
-        best = [(w.copy(), b.copy()) for w, b in weights]
-        best_dev, best_epoch, step, path = valid_dev(weights), 0, 0, []
-        for epoch in range(1, self._max_epochs + 1):
-            order = rng.permutation(yf.size)
-            for start in range(0, yf.size, self._batch_size):
-                idx = order[start:start + self._batch_size]
-                grads = _gradients(weights, xf[idx], yf[idx], lf[idx], self._activation, self._l2_penalty)
-                step += 1
-                for k, ((w, b), (gw, gb)) in enumerate(zip(weights, grads)):
-                    mw, mb, vw, vb = moments[k]
-                    if self._optimizer == "momentum":
-                        mw, mb = self._momentum * mw - self._learning_rate * gw, self._momentum * mb - self._learning_rate * gb
-                        w, b = w + mw, b + mb
-                    else:
-                        mw, mb = _ADAM_BETA1 * mw + (1 - _ADAM_BETA1) * gw, _ADAM_BETA1 * mb + (1 - _ADAM_BETA1) * gb
-                        vw, vb = _ADAM_BETA2 * vw + (1 - _ADAM_BETA2) * gw**2, _ADAM_BETA2 * vb + (1 - _ADAM_BETA2) * gb**2
-                        c1, c2 = 1 - _ADAM_BETA1**step, 1 - _ADAM_BETA2**step
-                        w = w - self._learning_rate * (mw / c1) / (np.sqrt(vw / c2) + _ADAM_EPS)
-                        b = b - self._learning_rate * (mb / c1) / (np.sqrt(vb / c2) + _ADAM_EPS)
-                    weights[k], moments[k] = (w, b), (mw, mb, vw, vb)
-            dev = valid_dev(weights)
-            path.append(dev)
-            if not yv.size:
-                best, best_dev, best_epoch = weights, dev, epoch
-            elif dev < best_dev:
-                best, best_dev, best_epoch = [(w.copy(), b.copy()) for w, b in weights], dev, epoch
-            elif epoch - best_epoch >= self._patience:
-                break
-        best = [(w.copy(), b.copy()) for w, b in best]
-        for w, b in best:
-            w.flags.writeable = False
-            b.flags.writeable = False
-        trace = np.array(path)
-        trace.flags.writeable = False
-        return best, {"best_epoch": best_epoch, "validation_mean_deviance": best_dev if yv.size else math.nan, "validation_path": trace, "uses_holdout": bool(yv.size)}
-
-    def _network_mean(self, x: np.ndarray) -> np.ndarray:
-        """Renvoie la moyenne des fréquences annuelles des réseaux, avant équilibrage."""
-        be = self._require_fitted()
-        return np.mean([np.exp(np.clip(_forward(ws, x, be["activation"])[0], -30.0, 30.0)) for ws in be["networks"]], axis=0)
-
-    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste le ou les réseaux sur toutes les polices d'entraînement."""
+    def _prepare_fit_arrays(self, prepared_dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
+        """Extrait et prépare les tableaux d'entraînement en lecture seule pour partage sûr entre threads."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         if float(y.sum()) <= 0.0:
             raise ValueError("no claim in the training sample: cannot fit PoissonNeuralNetworkFrequencyModel")
@@ -325,18 +329,149 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         raw = self._raw_values(prepared_dataset, columns, fitting=True)
         schema = self._learn_schema(raw, columns, np.asarray(self._exposure(prepared_dataset), dtype=np.float64))
         x = self._design(raw, schema)
-        rng = np.random.default_rng(self._random_state)
-        networks, traces = [], []
-        for _ in range(self._n_networks):
-            ws, trace = self._train_one(x, y, np.log(volumes), np.random.default_rng(rng.integers(0, 2**31 - 1)))
-            networks.append(tuple(ws))
-            traces.append(MappingProxyType(trace))
-        backend: dict[str, Any] = {**schema, "activation": self._activation, "networks": tuple(networks), "traces": tuple(traces)}
+        log_v = np.log(volumes)
+        x.flags.writeable = False
+        y.flags.writeable = False
+        log_v.flags.writeable = False
+        return y, volumes, log_v, schema, x
+
+    def _build_backend(
+        self,
+        schema: Mapping[str, Any],
+        networks: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...],
+        traces: tuple[Mapping[str, Any], ...],
+        volumes: np.ndarray,
+        y: np.ndarray,
+        x: np.ndarray,
+    ) -> dict[str, Any]:
+        """Assemble les résultats d'un ensemble de réseaux ajustés."""
+        backend: dict[str, Any] = {**schema, "activation": self._activation, "networks": networks, "traces": traces}
         mu_raw = volumes * np.mean([np.exp(np.clip(_forward(ws, x, self._activation)[0], -30.0, 30.0)) for ws in networks], axis=0)
         backend["balance_factor"] = float(y.sum() / mu_raw.sum())
         backend["train_mean_deviance"] = mean_poisson_deviance(y, backend["balance_factor"] * mu_raw)
         backend["n_weights"] = int(sum(w.size + b.size for w, b in networks[0]))
+        return backend
+
+    def _run_training(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        log_v: np.ndarray,
+        rng: np.random.Generator,
+        *,
+        checkpoints: Optional[frozenset[int]] = None,
+    ) -> Any:
+        """Exécute la descente de gradient pour un réseau et collecte optionnellement des points d'époque."""
+        held = np.zeros(y.size, dtype=bool) if self._validation_fraction is None else _stratified_holdout(y, self._validation_fraction, rng)
+        xf, yf, lf = (x, y, log_v) if self._validation_fraction is None else (x[~held], y[~held], log_v[~held])
+        xv, yv, lv = x[held], y[held], log_v[held]
+        weights = _init_weights(x.shape[1], self._hidden_layers, math.log(yf.sum() / np.exp(lf).sum()), rng)
+        if self._output_init == "zero":
+            weights[-1] = (np.zeros_like(weights[-1][0]), weights[-1][1])
+        moments = [(np.zeros_like(w), np.zeros_like(b), np.zeros_like(w), np.zeros_like(b)) for w, b in weights]
+
+        def valid_dev(ws: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
+            """Déviance moyenne sur la part tenue à l'écart (sur la part ajustée s'il n'y en a pas)."""
+            xe, ye, le = (xv, yv, lv) if yv.size else (xf, yf, lf)
+            return mean_poisson_deviance(ye, np.exp(np.clip(_forward(ws, xe, self._activation)[0] + le, -30.0, 30.0)))
+
+        snapshots: dict[int, tuple[tuple[tuple[np.ndarray, np.ndarray], ...], Mapping[str, Any]]] = {}
+        if checkpoints is not None and 0 in checkpoints:
+            snapshots[0] = (_freeze_weights(weights), MappingProxyType({"best_epoch": 0, "validation_mean_deviance": math.nan, "validation_path": _freeze_array(()), "uses_holdout": False}))
+
+        max_epochs = max(checkpoints) if checkpoints is not None else self._max_epochs
+        best = [(w.copy(), b.copy()) for w, b in weights] if checkpoints is None else []
+        best_dev, best_epoch, step, path = (valid_dev(weights) if checkpoints is None else math.nan), 0, 0, []
+
+        for epoch in range(1, max_epochs + 1):
+            order = rng.permutation(yf.size)
+            for start in range(0, yf.size, self._batch_size):
+                idx = order[start:start + self._batch_size]
+                step += 1
+                _sgd_step(
+                    weights, moments, xf[idx], yf[idx], lf[idx], step,
+                    self._activation, self._l2_penalty, self._optimizer, self._learning_rate, self._momentum,
+                )
+            dev = valid_dev(weights)
+            path.append(dev)
+            if checkpoints is not None:
+                if epoch in checkpoints:
+                    snapshots[epoch] = (
+                        _freeze_weights(weights),
+                        MappingProxyType({"best_epoch": epoch, "validation_mean_deviance": math.nan, "validation_path": _freeze_array(path), "uses_holdout": False}),
+                    )
+            elif not yv.size:
+                best, best_dev, best_epoch = weights, dev, epoch
+            elif dev < best_dev:
+                best, best_dev, best_epoch = [(w.copy(), b.copy()) for w, b in weights], dev, epoch
+            elif epoch - best_epoch >= self._patience:
+                break
+
+        if checkpoints is not None:
+            return snapshots
+        frozen_best = list(_freeze_weights(best))
+        trace = _freeze_array(path)
+        return frozen_best, {"best_epoch": best_epoch, "validation_mean_deviance": best_dev if yv.size else math.nan, "validation_path": trace, "uses_holdout": bool(yv.size)}
+
+    def _train_one(self, x: np.ndarray, y: np.ndarray, log_v: np.ndarray, rng: np.random.Generator) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+        """Ajuste un réseau avec arrêt sur la part tenue à l'écart ; renvoie les meilleurs poids et la trajectoire."""
+        return self._run_training(x, y, log_v, rng, checkpoints=None)
+
+    def _network_mean(self, x: np.ndarray) -> np.ndarray:
+        """Renvoie la moyenne des fréquences annuelles des réseaux, avant équilibrage."""
+        be = self._require_fitted()
+        return np.mean([np.exp(np.clip(_forward(ws, x, be["activation"])[0], -30.0, 30.0)) for ws in be["networks"]], axis=0)
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste le ou les réseaux sur toutes les polices d'entraînement."""
+        y, volumes, log_v, schema, x = self._prepare_fit_arrays(prepared_dataset)
+        rng = np.random.default_rng(self._random_state)
+        child_seeds = [int(rng.integers(0, 2**31 - 1)) for _ in range(self._n_networks)]
+        results = _run_parallel_networks(lambda s: self._train_one(x, y, log_v, np.random.default_rng(s)), child_seeds)
+        networks = tuple(tuple(ws) for ws, _ in results)
+        traces = tuple(MappingProxyType(trace) for _, trace in results)
+        backend = self._build_backend(schema, networks, traces, volumes, y, x)
         return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
+
+    def fit_epoch_checkpoints(self, dataset: PolicyDataset, epochs_list: Sequence[int]) -> dict[int, Self]:
+        """Entraîne l'ensemble une seule fois jusqu'à ``max(epochs_list)`` et renvoie un modèle figé à chaque point d'époque.
+
+        Args:
+            dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
+            epochs_list: Nombres d'époques fixes demandés (>= 0) ; ``validation_fraction`` doit être ``None``.
+
+        Returns:
+            Dictionnaire ``{ep: modele_ajuste}`` strictement équivalent à un appel séparé à ``fit()`` pour chaque époque.
+
+        Raises:
+            ValueError: Si ``validation_fraction`` n'est pas ``None`` ou si ``epochs_list`` est invalide.
+        """
+        if self._validation_fraction is not None:
+            raise ValueError("fit_epoch_checkpoints requires validation_fraction=None")
+        if not isinstance(epochs_list, Sequence) or isinstance(epochs_list, (str, bytes)) or not epochs_list:
+            raise ValueError("epochs_list must be a non-empty sequence of non-negative integers")
+        if not all(_is_int(ep, 0) for ep in epochs_list):
+            raise ValueError("all entries in epochs_list must be integers >= 0")
+
+        requested = tuple(dict.fromkeys(epochs_list))
+        targets = frozenset(requested)
+        working_self, subset = self._prepare_fit_subset(dataset)
+        n_before = dataset.size()
+        y, volumes, log_v, schema, x = working_self._prepare_fit_arrays(subset)
+        rng = np.random.default_rng(working_self._random_state)
+        child_seeds = [int(rng.integers(0, 2**31 - 1)) for _ in range(working_self._n_networks)]
+        per_net = _run_parallel_networks(
+            lambda s: working_self._run_training(x, y, log_v, np.random.default_rng(s), checkpoints=targets),
+            child_seeds,
+        )
+        out: dict[int, Self] = {}
+        for ep in requested:
+            nets = tuple(res[ep][0] for res in per_net)
+            traces = tuple(res[ep][1] for res in per_net)
+            backend = working_self._build_backend(schema, nets, traces, volumes, y, x)
+            fitted = working_self._fitted_copy(subset, _max_epochs=max(1, ep), _backend=MappingProxyType(backend))
+            out[ep] = self._check_fitted_instance(fitted, dataset, n_before)
+        return out
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le nombre attendu de sinistres pour chaque police."""

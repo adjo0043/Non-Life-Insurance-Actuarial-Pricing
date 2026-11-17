@@ -29,7 +29,8 @@ from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_model  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import prepare_cv_folds  # noqa: E402
 from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
     CategoryHarmonizer,
     DriverAgeCapper,
@@ -142,12 +143,24 @@ def main() -> None:
     prepared = train
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(args.outdir)
+    cache_keys = {"M_final (GLM)": "M_final", "GAM_final": "GAM_final"}
     rows, fitted = [], {}
     for name, model in _models().items():
         start = time.time()
         fm = model.fit(prepared)
         fitted[name] = fm
-        cv = cross_validate_model(model, train, n_splits=5, transformers=_transformers())
+        cv = cached_cross_validate(
+            model,
+            train,
+            cache_dir=cache_dir,
+            model_key=cache_keys[name],
+            n_splits=5,
+            transformers=_transformers(),
+            random_state=42,
+            prepared_folds=prepared_folds,
+        )
         be = fm._backend
         rows.append({
             "modele": name, "ddl": float(be.get("edf_total", be["n_params"])), "deviance": be["deviance"],

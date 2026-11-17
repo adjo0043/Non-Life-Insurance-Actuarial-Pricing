@@ -142,21 +142,94 @@ def _solve_working(a: np.ndarray, b: np.ndarray, zwz: float, s: np.ndarray) -> t
     return beta, rss, edf
 
 
+def _block_penalty_factors(
+    p: int,
+    blocks: Sequence[_PenaltyBlock],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Décompose chaque bloc symétrique de pénalité en facteurs de rang réduit ``(e_loc, e_full)``."""
+    factors: list[tuple[np.ndarray, np.ndarray]] = []
+    for blk in blocks:
+        s_sym = 0.5 * (blk.matrix + blk.matrix.T)
+        evals, evecs = np.linalg.eigh(s_sym)
+        max_ev = max(1.0, float(evals.max())) if evals.size else 1.0
+        keep = evals > 1e-13 * max_ev
+        e_loc = evecs[:, keep] * np.sqrt(evals[keep])
+        e_full = np.zeros((p, e_loc.shape[1]), dtype=np.float64)
+        if e_loc.shape[1] > 0:
+            e_full[blk.cols, :] = e_loc
+        factors.append((e_loc, e_full))
+    return factors
+
+
 def _select_lambdas(a: np.ndarray, b: np.ndarray, zwz: float, blocks: Sequence[_PenaltyBlock], log_lambdas: np.ndarray, grid: Sequence[float], n: int, sweeps: int = 2) -> np.ndarray:
     """Cherche, terme par terme sur une grille de log10(lambda), le minimum du critère GCV."""
     p = a.shape[0]
     current = log_lambdas.copy()
+    factors = _block_penalty_factors(p, blocks)
     for _ in range(sweeps):
         changed = False
-        for k in range(len(blocks)):
+        for k, blk in enumerate(blocks):
+            e_loc, e_full = factors[k]
+            r = e_loc.shape[1]
+            if r == 0:
+                continue
+            s_minus_k = np.zeros((p, p), dtype=np.float64)
+            for j, other in enumerate(blocks):
+                if j != k:
+                    s_minus_k[other.cols, other.cols] += (10.0 ** float(current[j])) * other.matrix
+            m0 = a + s_minus_k
             best_val, best_g = math.inf, current[k]
-            for g in grid:
-                trial = current.copy()
-                trial[k] = g
-                _, rss, edf = _solve_working(a, b, zwz, _penalty_matrix(p, blocks, 10.0**trial))
-                val = n * rss / max(n - edf, 1.0) ** 2
-                if val < best_val - 1e-12:
-                    best_val, best_g = val, g
+            try:
+                c_base = scipy.linalg.cho_factor(m0, check_finite=False)
+            except np.linalg.LinAlgError:
+                c_base = None
+            if c_base is None:
+                for g in grid:
+                    trial = current.copy()
+                    trial[k] = g
+                    _, rss, edf = _solve_working(a, b, zwz, _penalty_matrix(p, blocks, 10.0**trial))
+                    val = n * rss / max(n - edf, 1.0) ** 2
+                    if val < best_val - 1e-12:
+                        best_val, best_g = val, g
+            else:
+                rhs = np.column_stack((b, e_full, a))
+                sol = scipy.linalg.cho_solve(c_base, rhs, check_finite=False)
+                beta0 = sol[:, 0]
+                u = sol[:, 1 : 1 + r]
+                a_inv = sol[:, 1 + r :]
+                b0 = float(beta0 @ b)
+                ab0 = a @ beta0
+                ba0 = float(beta0 @ ab0)
+                edf0 = float(np.trace(a_inv))
+                e_beta0 = e_loc.T @ beta0[blk.cols]
+                v = e_loc.T @ u[blk.cols, :]
+                v = 0.5 * (v + v.T)
+                u_b = u.T @ b
+                u_ab0 = u.T @ ab0
+                u_a_u = u.T @ (a @ u)
+                w_edf = (e_loc.T @ a_inv[blk.cols, :]) @ u
+                eye_r = np.eye(r, dtype=np.float64)
+                for g in grid:
+                    lam = 10.0 ** g
+                    try:
+                        c_k = scipy.linalg.cho_factor(v + (1.0 / lam) * eye_r, check_finite=False)
+                        z = scipy.linalg.cho_solve(c_k, e_beta0, check_finite=False)
+                        edf_drop = float(np.trace(scipy.linalg.cho_solve(c_k, w_edf, check_finite=False)))
+                    except np.linalg.LinAlgError:
+                        trial = current.copy()
+                        trial[k] = g
+                        _, rss, edf = _solve_working(a, b, zwz, _penalty_matrix(p, blocks, 10.0**trial))
+                        val = n * rss / max(n - edf, 1.0) ** 2
+                        if val < best_val - 1e-12:
+                            best_val, best_g = val, g
+                        continue
+                    beta_b = b0 - float(z @ u_b)
+                    beta_a_beta = ba0 - 2.0 * float(z @ u_ab0) + float(z @ (u_a_u @ z))
+                    rss = max(zwz - 2.0 * beta_b + beta_a_beta, 0.0)
+                    edf = edf0 - edf_drop
+                    val = n * rss / max(n - edf, 1.0) ** 2
+                    if val < best_val - 1e-12:
+                        best_val, best_g = val, g
             if best_g != current[k]:
                 current[k], changed = best_g, True
         if not changed:

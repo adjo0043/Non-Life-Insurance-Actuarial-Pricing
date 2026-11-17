@@ -3,7 +3,7 @@
 Usage :
     python scripts/frequency/run_frequency_glm_phases.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
 
-Sorties : phases_glm.csv, tests_emboites_glm.csv, surdispersion_glm.csv, exposition_offset_vs_libre.csv, vif_glm.csv et figures.
+Sorties : phases_glm.csv, tests_emboites_phases_glm.csv, surdispersion_glm.csv, exposition_offset_vs_libre.csv, vif_glm.csv et figures.
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
 from actuarial_pricing.modeling.base import LOG_EXPOSURE_TERM  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_model  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import cross_validate_model, prepare_cv_folds  # noqa: E402
 from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, _transformers  # noqa: E402
 
 CANDIDATE_INTERACTIONS = (
@@ -105,20 +106,27 @@ def overdispersion_table(prepared: PolicyDataset, final: PoissonGLMFrequencyMode
     return pd.DataFrame(rows)
 
 
-def exposure_offset_vs_free(train: PolicyDataset, prepared: PolicyDataset, cv_offset: float) -> pd.DataFrame:
+def exposure_offset_vs_free(
+    train: PolicyDataset,
+    prepared: PolicyDataset,
+    cv_offset: float,
+    *,
+    prepared_folds=None,
+) -> pd.DataFrame:
     """Ajuste le modèle final avec un coefficient libre sur le log de l'exposition et le compare à l'offset.
 
     Args:
         train: Polices de train brutes, pour la validation croisée.
         prepared: Polices de train après prétraitement.
         cv_offset: Déviance de validation croisée du modèle final avec offset.
+        prepared_folds: Plis pré-découpés et transformés optionnels.
 
     Returns:
         Coefficient, intervalle à 95 % et écart de déviance de validation croisée.
     """
     free = _final_model(exposure_treatment="free")
     row = free.fit(prepared).relativity_table(use_quasipoisson=True).set_index("term").loc[LOG_EXPOSURE_TERM]
-    cv = cross_validate_model(free, train, n_splits=5, transformers=_transformers())
+    cv = cross_validate_model(free, train, n_splits=5, transformers=_transformers(), prepared_folds=prepared_folds)
     return pd.DataFrame([{"coef_log_exposition": row["coef"], "ic_bas": np.log(row["ci_95_low"]), "ic_haut": np.log(row["ci_95_high"]),
                           "erreur_standard_qp": row["std_err_qp"], "dev_cv_libre": cv.mean_score, "dev_cv_offset": cv_offset, "ecart_cv": cv.mean_score - cv_offset}])
 
@@ -193,12 +201,24 @@ def main() -> None:
     prepared = train
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(args.outdir)
 
     fitted, rows = {}, []
     for name, model in _models().items():
         fitted[name] = model.fit(prepared)
         s = fitted[name].diagnostics_summary()
-        cv = cross_validate_model(model, train, n_splits=5, transformers=_transformers())
+        model_key = "M_final" if name == "M_final" else f"GLM_{name}"
+        cv = cached_cross_validate(
+            model,
+            train,
+            cache_dir=cache_dir,
+            model_key=model_key,
+            n_splits=5,
+            transformers=_transformers(),
+            random_state=42,
+            prepared_folds=prepared_folds,
+        )
         rows.append({"modele": name, "p": s["n_params"], "deviance": s["deviance"], "aic": s["aic"], "bic": s["bic"],
                      "phi_pearson": s["phi_pearson"], "dev_cv": cv.mean_score, **{f"pli_{k + 1}": v for k, v in enumerate(cv.fold_scores)}})
         print(f"{name:9s} p={s['n_params']:3d} déviance={s['deviance']:.2f} AIC={s['aic']:.2f} BIC={s['bic']:.2f} phi={s['phi_pearson']:.4f} 5-CV={cv.mean_score:.6f}", flush=True)
@@ -211,7 +231,7 @@ def main() -> None:
         bigger = PoissonGLMFrequencyModel(m3.phase, include_risk_year=True, include_quadratic_age=True, interaction_terms=(pair,)).fit(prepared)
         tests.append({"comparaison": f"M3 + {pair[0]} x {pair[1]}", **fitted["M3"].compare_nested(bigger)})
     table = pd.DataFrame(tests)
-    table.to_csv(os.path.join(args.outdir, "tests_emboites_glm.csv"), sep=";", index=False, encoding="utf-8")
+    table.to_csv(os.path.join(args.outdir, "tests_emboites_phases_glm.csv"), sep=";", index=False, encoding="utf-8")
     print(table.to_string(index=False))
 
     final = fitted["M_final"]
@@ -219,7 +239,7 @@ def main() -> None:
     dispersion.to_csv(os.path.join(args.outdir, "surdispersion_glm.csv"), sep=";", index=False, encoding="utf-8")
     print("\nSurdispersion :")
     print(dispersion.round(4).to_string(index=False))
-    exposure = exposure_offset_vs_free(train, prepared, rows[-1]["dev_cv"])
+    exposure = exposure_offset_vs_free(train, prepared, rows[-1]["dev_cv"], prepared_folds=prepared_folds)
     exposure.to_csv(os.path.join(args.outdir, "exposition_offset_vs_libre.csv"), sep=";", index=False, encoding="utf-8")
     print("\nExposition en offset contre coefficient libre :")
     print(exposure.round(6).to_string(index=False))

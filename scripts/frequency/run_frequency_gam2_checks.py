@@ -25,7 +25,8 @@ if str(_SRC) not in sys.path:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_model  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir, save_cached_oof_cv, build_cv_signature  # noqa: E402
+from actuarial_pricing.modeling.validation import cross_validate_frequency_with_oof, cross_validate_model, prepare_cv_folds  # noqa: E402
 from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
     CategoryHarmonizer,
     DriverAgeCapper,
@@ -80,19 +81,37 @@ def _changes(current: Variant) -> list[tuple[str, Variant, bool]]:
     return out
 
 
-def _fit_summary(variant: Variant, train: PolicyDataset) -> dict:
+def _fit_summary(variant: Variant, train: PolicyDataset, *, prepared: PolicyDataset | None = None) -> dict:
     """Ajuste le GAM et sa partie paramétrique sur toutes les polices de train."""
-    prepared = variant.prepare(train)
-    gam = variant.spec.gam().fit(prepared)
+    prepared_ds = variant.prepare(train) if prepared is None else prepared
+    gam = variant.spec.gam().fit(prepared_ds)
     s = gam.diagnostics_summary()
-    return {"aic": s["aic"], "bic": s["bic"], "edf": s["edf_total"], "glm": variant.spec.glm().fit(prepared)}
+    return {"aic": s["aic"], "bic": s["bic"], "edf": s["edf_total"], "glm": variant.spec.glm().fit(prepared_ds)}
 
 
-def _evaluate(label: str, cand: Variant, simplifies: bool, current: Variant, current_fit: dict, current_folds: np.ndarray, train: PolicyDataset) -> dict:
+def _evaluate(
+    label: str,
+    cand: Variant,
+    simplifies: bool,
+    current: Variant,
+    current_fit: dict,
+    current_folds: np.ndarray,
+    train: PolicyDataset,
+    *,
+    prepared_folds=None,
+    prepared_full: PolicyDataset | None = None,
+) -> dict:
     """Compare un changement à la spécification courante."""
     start = time.time()
-    cv = cross_validate_model(cand.spec.gam(), train, n_splits=5, transformers=cand.transformers())
-    fit = _fit_summary(cand, train)
+    cv, oof, fids = cross_validate_frequency_with_oof(
+        cand.spec.gam(),
+        train,
+        n_splits=5,
+        transformers=cand.transformers(),
+        random_state=42,
+        prepared_folds=prepared_folds,
+    )
+    fit = _fit_summary(cand, train, prepared=prepared_full)
     gain = current_folds - np.array(cv.fold_scores)
     small, big = (fit["glm"], current_fit["glm"]) if len(cand.spec.features) < len(current.spec.features) else (current_fit["glm"], fit["glm"])
     test = small.compare_nested(big) if small is not big and cand.caps == current.caps else None
@@ -102,7 +121,7 @@ def _evaluate(label: str, cand: Variant, simplifies: bool, current: Variant, cur
            "delta_aic": d_aic, "delta_bic": d_bic, "edf": fit["edf"], "delta_df": test["delta_df"] if test else 0.0,
            "p_f": test["f_p_value_qp"] if test else np.nan, "garde": keep}
     print(f"  {label:38s} Delta AIC={d_aic:+8.2f} Delta BIC={d_bic:+8.2f} gain 5-CV={gain.mean():+.6f} ({row['plis_gagnes']}/5) p_F={row['p_f']:.4f} {'GARDÉ' if keep else ''} ({time.time() - start:.0f} s)", flush=True)
-    return {**row, "folds": np.array(cv.fold_scores), "variant": cand, "fit": fit}
+    return {**row, "folds": np.array(cv.fold_scores), "cv_report": cv, "oof": oof, "fids": fids, "variant": cand, "fit": fit}
 
 
 def main() -> None:
@@ -114,10 +133,28 @@ def main() -> None:
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
+    cache_dir = resolve_oof_cache_dir(args.outdir)
 
+    def _get_prepared(variant: Variant, folds_map: dict, full_map: dict) -> tuple:
+        if variant.caps not in folds_map:
+            folds_map[variant.caps] = prepare_cv_folds(train, n_splits=5, transformers=variant.transformers(), random_state=42)
+            full_map[variant.caps] = variant.prepare(train)
+        return folds_map[variant.caps], full_map[variant.caps]
+
+    folds_cache: dict = {}
+    full_cache: dict = {}
     current = Variant(GAM_2_START)
-    cv = cross_validate_model(current.spec.gam(), train, n_splits=5, transformers=current.transformers())
-    current_folds, current_fit = np.array(cv.fold_scores), _fit_summary(current, train)
+    cur_folds_prep, cur_full_prep = _get_prepared(current, folds_cache, full_cache)
+    cv, cur_oof, cur_fids = cross_validate_frequency_with_oof(
+        current.spec.gam(),
+        train,
+        n_splits=5,
+        transformers=current.transformers(),
+        random_state=42,
+        prepared_folds=cur_folds_prep,
+    )
+    current_report = cv
+    current_folds, current_fit = np.array(cv.fold_scores), _fit_summary(current, train, prepared=cur_full_prep)
     print(f"GAM_2 de départ : déviance 5-CV={cv.mean_score:.6f} AIC={current_fit['aic']:.2f} BIC={current_fit['bic']:.2f} edf={current_fit['edf']:.2f}", flush=True)
     rows = [{"etape": 0, "changement": "GAM_2 de départ", "dev_cv": cv.mean_score, "aic": current_fit["aic"], "bic": current_fit["bic"], "edf": current_fit["edf"]}]
     for step in range(1, 4):
@@ -125,15 +162,34 @@ def main() -> None:
         if not pending:
             break
         print(f"Étape {step} : {len(pending)} changements", flush=True)
-        results = Parallel(n_jobs=args.jobs)(delayed(_evaluate)(lab, cand, simp, current, current_fit, current_folds, train) for lab, cand, simp in pending)
+        for _, cand, _ in pending:
+            _get_prepared(cand, folds_cache, full_cache)
+        results = Parallel(n_jobs=args.jobs)(
+            delayed(_evaluate)(
+                lab,
+                cand,
+                simp,
+                current,
+                current_fit,
+                current_folds,
+                train,
+                prepared_folds=folds_cache[cand.caps],
+                prepared_full=full_cache[cand.caps],
+            )
+            for lab, cand, simp in pending
+        )
         for r in results:
-            rows.append({"etape": step, **{k: v for k, v in r.items() if k not in ("folds", "variant", "fit")}, "aic": r["fit"]["aic"], "bic": r["fit"]["bic"]})
+            rows.append({"etape": step, **{k: v for k, v in r.items() if k not in ("folds", "cv_report", "oof", "fids", "variant", "fit")}, "aic": r["fit"]["aic"], "bic": r["fit"]["bic"]})
         kept = [r for r in results if r["garde"]]
         if not kept:
             break
         winner = min(kept, key=lambda r: r["delta_bic"])
         current, current_folds, current_fit = winner["variant"], winner["folds"], winner["fit"]
+        current_report, cur_oof, cur_fids = winner["cv_report"], winner["oof"], winner["fids"]
         print(f"-> retenu : {winner['changement']}", flush=True)
+
+    gam2_sig = build_cv_signature(train, current.spec.gam(), current.transformers(), n_splits=5, random_state=42)
+    save_cached_oof_cv(cache_dir, "GAM_2", gam2_sig, current_report, cur_oof, cur_fids)
     pd.DataFrame(rows).to_csv(os.path.join(args.outdir, "verifications_gam2.csv"), sep=";", index=False, encoding="utf-8")
     text = (f"variables = {current.spec.features}\nmodalités gardées = {dict(current.spec.kept)}\ninteractions = {current.spec.interactions}\n"
             f"termes lisses = {[t.name for t in current.spec.smooth]}\nplafonds = {dict(current.caps)}\n"

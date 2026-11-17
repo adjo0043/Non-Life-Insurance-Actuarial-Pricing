@@ -164,26 +164,38 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         trees: list[DecisionTreeRegressor] = []
         steps: list[np.ndarray] = []
         dev_fit, dev_valid = [], []
+        mu_f = vf * np.exp(score_f)
         best, best_dev = 0, mean_poisson_deviance(yv, vv * np.exp(score_v))
+        best_score_f = score_f.copy()
+        best_score_v = score_v.copy()
         for m in range(self._n_estimators):
-            mu_f = vf * np.exp(score_f)
             bag = rng.choice(yf.size, size=n_bag, replace=False)
             tree = DecisionTreeRegressor(max_leaf_nodes=self._interaction_depth + 1, min_samples_leaf=self._min_child_samples, random_state=int(rng.integers(0, 2**31 - 1)))
             tree.fit(xf[bag], yf[bag] - mu_f[bag])
-            step = self._learning_rate * _leaf_corrections(tree.apply(xf[bag], check_input=False), yf[bag], mu_f[bag], tree.tree_.node_count)
+            leaf_f = tree.apply(xf, check_input=False)
+            step = self._learning_rate * _leaf_corrections(leaf_f[bag], yf[bag], mu_f[bag], tree.tree_.node_count)
             step.flags.writeable = False
-            score_f += step[tree.apply(xf, check_input=False)]
+            score_f += step[leaf_f]
             score_v += step[tree.apply(xv, check_input=False)]
+            mu_f = vf * np.exp(score_f)
             trees.append(tree)
             steps.append(step)
-            dev_fit.append(mean_poisson_deviance(yf, vf * np.exp(score_f)))
+            dev_fit.append(mean_poisson_deviance(yf, mu_f))
             dev_valid.append(mean_poisson_deviance(yv, vv * np.exp(score_v)))
             if dev_valid[-1] < best_dev:
                 best, best_dev = m + 1, dev_valid[-1]
+                best_score_f = score_f.copy()
+                best_score_v = score_v.copy()
+            elif m == 0:
+                best_score_f = score_f.copy()
+                best_score_v = score_v.copy()
             elif self._n_iter_no_change is not None and m + 1 - best >= self._n_iter_no_change:
                 break
         best = max(best, 1)
-        mu_raw = volumes * np.exp(_boosted_score(initial, trees[:best], steps[:best], x))
+        best_score = np.empty(x.shape[0], dtype=np.float64)
+        best_score[~held] = best_score_f
+        best_score[held] = best_score_v
+        mu_raw = volumes * np.exp(best_score)
         balance = float(y.sum() / mu_raw.sum())
         path = {"fit": np.array(dev_fit), "validation": np.array(dev_valid)}
         for arr in path.values():

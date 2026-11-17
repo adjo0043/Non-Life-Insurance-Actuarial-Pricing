@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from actuarial_pricing.domain.dataset import PolicyDataset, _propagate_indicator_cache  # noqa: E402
 from actuarial_pricing.modeling.lift import poisson_deviance_terms  # noqa: E402
-from actuarial_pricing.modeling.validation import _build_stratified_folds  # noqa: E402
+from actuarial_pricing.modeling.validation import _build_stratified_folds, prepare_cv_folds  # noqa: E402
 from run_frequency_cann import _prepare  # noqa: E402
 from run_frequency_gam2_checks import GAM_2_FINAL  # noqa: E402
 from run_frequency_lift import EXTRA_MODELS, STYLE, _models  # noqa: E402
@@ -76,6 +76,29 @@ def _with_value(data: PolicyDataset, feature: str, value: float) -> PolicyDatase
     return out
 
 
+_PERMUTE_PAIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "driv_m_age": ("driv_m_age", "flg_driv_m_age"),
+    "second conducteur": ("driv_y_add_flg", "driv_y_age"),
+    "driv_y_add_flg": ("driv_y_add_flg", "driv_y_age"),
+    "veh_age": ("veh_age", "flg_veh_age"),
+    "veh_years_claim_free": ("veh_years_claim_free", "flg_missing_ycf"),
+}
+
+
+def _with_value_fast(dataset: PolicyDataset, feature: str, value: float) -> PolicyDataset:
+    """Version colonnaire rapide de _with_value utilisant _with_col_overrides."""
+    arr = dataset.column_array(feature)
+    val = int(round(value)) if arr.dtype.kind in "iu" else float(value)
+    return dataset._with_col_overrides({feature: np.full(dataset.size(), val, dtype=arr.dtype)})
+
+
+def _permuted_prepared(dataset: PolicyDataset, variable: str, order: np.ndarray) -> PolicyDataset:
+    """Version colonnaire post-transformation de _permuted conservant les indicateurs couplés."""
+    cols = _PERMUTE_PAIRED_COLUMNS.get(variable, (variable,))
+    overrides = {col: dataset.column_array(col)[order] for col in cols}
+    return dataset._with_col_overrides(overrides)
+
+
 def _grid(sample: PolicyDataset, feature: str) -> np.ndarray:
     """Grille de la variable : celle fixée, sinon 30 quantiles entre 1 % et 99 %."""
     fixed = TERMS[feature][2]
@@ -119,25 +142,30 @@ def permutation_importance_cv(train: PolicyDataset, seed: int, outputs: str) -> 
     """
     models = {name: model for name, (model, _) in _seven_models(seed, outputs).items()}
     chain_of = {name: "gam2" if name == "GAM_2" else "commune" for name in models}
+    prepared_folds_commune = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    prepared_folds_gam2 = prepare_cv_folds(train, n_splits=5, transformers=GAM_2_FINAL.transformers(), random_state=42)
     rows = []
-    for k, (fit_idx, val_idx) in enumerate(_build_stratified_folds(train, 5, 42)):
+    for k in range(5):
         start = time.time()
-        fit_raw, val_raw = train.subset_by_indices(fit_idx), train.subset_by_indices(val_idx)
-        y = val_raw.column_array("claim_number")
-        chains, fit_parts = {}, {}
-        for key, chain in (("commune", _transformers()), ("gam2", GAM_2_FINAL.transformers())):
-            part, fitted_chain = fit_raw, []
-            for tr in chain:
-                fitted_chain.append(tr.fit(part))
-                part = fitted_chain[-1].transform_dataset(part)
-            chains[key], fit_parts[key] = fitted_chain, part
-        fitted = {name: model.fit(fit_parts[chain_of[name]]) for name, model in models.items()}
-        base_data = {key: _transform(chain, val_raw) for key, chain in chains.items()}
+        fit_commune, val_commune, _ = prepared_folds_commune[k]
+        fit_gam2, val_gam2, _ = prepared_folds_gam2[k]
+        y = val_commune.column_array("claim_number")
+        fit_parts = {"commune": fit_commune, "gam2": fit_gam2}
+        base_data = {"commune": val_commune, "gam2": val_gam2}
+        fitted: dict[str, object] = {}
+        order_fit = sorted(models.keys(), key=lambda n: (0 if n == "GAM_final" else 1))
+        for name in order_fit:
+            model = models[name]
+            if name == "CANN" and "GAM_final" in fitted and hasattr(model, "fit_with_fitted_base"):
+                fitted[name] = model.fit_with_fitted_base(fit_commune, fitted["GAM_final"])
+            else:
+                fitted[name] = model.fit(fit_parts[chain_of[name]])
         base = {name: float(np.mean(poisson_deviance_terms(y, m.predict(base_data[chain_of[name]])))) for name, m in fitted.items()}
         for j, variable in enumerate(PERMUTED):
-            shuffled = _permuted(val_raw, variable, np.random.default_rng([seed, k, j]).permutation(val_raw.size()))
-            data = {key: _transform(chain, shuffled) for key, chain in chains.items()}
-            for name, m in fitted.items():
+            order = np.random.default_rng([seed, k, j]).permutation(val_commune.size())
+            data = {key: _permuted_prepared(ds, variable, order) for key, ds in base_data.items()}
+            for name in models:
+                m = fitted[name]
                 rows.append({"modele": name, "variable": variable, "pli": k, "importance": float(np.mean(poisson_deviance_terms(y, m.predict(data[chain_of[name]])))) - base[name]})
         print(f"pli {k + 1} : importance calculée en {time.time() - start:.0f} s", flush=True)
     return pd.DataFrame(rows)
@@ -264,14 +292,15 @@ def main() -> None:
         pdp = pd.read_csv(csv_path, sep=";", encoding="utf-8")[["feature", "value", "model", "annual_frequency"]]
     else:
         fitted = {}
-        for name, model in _models(args.seed).items():
+        for name, model in _models(args.seed, outputs_root=Path(args.outputs)).items():
             start = time.time()
             fitted[name] = model.fit(prepared)
             print(f"{name:7s} ajusté en {time.time() - start:.0f} s", flush=True)
+        sample_unit = sample.with_exposure(1.0)
         rows = []
         for feature in TERMS:
             for value in _grid(sample, feature):
-                modified = _with_value(sample, feature, float(value)).with_exposure(1.0)
+                modified = _with_value_fast(sample_unit, feature, float(value))
                 for name, model in fitted.items():
                     rows.append({"feature": feature, "value": float(value), "model": name, "annual_frequency": float(model.predict(modified).mean())})
             print(f"{feature} : dépendance partielle calculée", flush=True)

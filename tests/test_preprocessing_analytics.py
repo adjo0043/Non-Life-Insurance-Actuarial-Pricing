@@ -9,12 +9,17 @@ import numpy as np
 import pytest
 
 from actuarial_pricing.analytics import (
+    DEFAULT_EXPOSURE_BAND_EDGES,
     CameronTrivediTestResult,
     CorrelationMatrixResult,
+    ExposureProportionalityAudit,
     ExtremeThresholdDiagnostics,
+    GroupedClaimsTable,
     audit_claim_to_value_ratio,
     audit_driver_age_by_year,
+    audit_exposure_proportionality,
     cameron_trivedi_test,
+    claims_by_year_and_level,
     compute_correlation_matrix,
     compute_cramers_v_matrix,
     compute_hill_estimator,
@@ -22,7 +27,10 @@ from actuarial_pricing.analytics import (
     compute_pca_diagnostics,
     compute_pearson_matrix,
     compute_spearman_matrix,
+    one_way_claims_table,
     select_extreme_claim_threshold,
+    severity_inflation_index,
+    summarize_claims_by_group,
 )
 from actuarial_pricing.domain import (
     ClaimOutcome,
@@ -38,6 +46,8 @@ from actuarial_pricing.preprocessing import (
     DriverAgeCapper,
     FeatureTransformer,
     MissingValueImputer,
+    QuantileClipper,
+    UpperBoundCapper,
     extract_capping_and_missingness_indicators,
     extract_flg_driv_m_age,
     extract_flg_missing_ycf,
@@ -444,3 +454,272 @@ def test_cameron_trivedi_overdispersion_test(ds: PolicyDataset):
         cameron_trivedi_test(train_ds, form="cubic")
     with pytest.raises(ValueError):
         cameron_trivedi_test(train_ds, alpha_level=1.5)
+
+
+# ----------------------------------------- UpperBoundCapper & QuantileClipper --
+def test_upper_bound_capper_and_quantile_clipper(ds: PolicyDataset):
+    """Vérifie UpperBoundCapper et QuantileClipper ainsi que la conservation des indicateurs."""
+    # UpperBoundCapper
+    ub_default = UpperBoundCapper()
+    assert ub_default._rep_ok()
+    for bad_bounds in ({}, {"unknown": 10}, {"veh_age": -1}, {"veh_age": True}):
+        with pytest.raises(ValueError):
+            UpperBoundCapper(bounds=bad_bounds)  # type: ignore[arg-type]
+
+    with pytest.raises(UnfittedModelError):
+        ub_default.transform_dataset(ds)
+
+    rec_old_veh = dataclasses.replace(
+        ds[0],
+        policy_id=777_001,
+        cont_seniority=22,
+        vehicle=dataclasses.replace(ds[0].vehicle, veh_age=30),
+    )
+    ds_ext = PolicyDataset([*ds, rec_old_veh])
+    ub = UpperBoundCapper(bounds={"veh_age": 25, "cont_seniority": 15}).fit(ds_ext)
+    assert ub.is_fitted and ub._rep_ok()
+    capped_ext = ub.transform_dataset(ds_ext)
+    assert capped_ext._rep_ok()
+    assert int(capped_ext.column_array("veh_age").max()) == 25
+    assert int(capped_ext.column_array("cont_seniority").max()) == 15
+    assert capped_ext[-1].vehicle.veh_age == 25
+    assert capped_ext[-1].cont_seniority == 15
+    assert list(capped_ext.column_array("flg_veh_age")) == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+    # Borne personnalisée sur veh_age répercutée dans flg_veh_age
+    ub_custom = UpperBoundCapper(bounds={"veh_age": 4}).fit(ds)
+    capped_custom = ub_custom.transform_dataset(ds)
+    assert int(capped_custom.column_array("veh_age").max()) == 4
+    assert list(capped_custom.column_array("flg_veh_age")) == [0.0, 0.0, 1.0, 0.0, 0.0]
+
+    # QuantileClipper
+    qc_unfitted = QuantileClipper(lower=0.1, upper=0.9)
+    assert qc_unfitted._rep_ok()
+    with pytest.raises(UnfittedModelError):
+        _ = qc_unfitted.bounds
+    with pytest.raises(UnfittedModelError):
+        qc_unfitted.transform_dataset(ds)
+    for bad_kw in (
+        {"features": ()},
+        {"features": ("veh_age",)},
+        {"lower": 0.6, "upper": 0.9},
+        {"lower": 0.1, "upper": 0.4},
+    ):
+        with pytest.raises(ValueError):
+            QuantileClipper(**bad_kw)  # type: ignore[arg-type]
+
+    rec_low = dataclasses.replace(
+        ds[0],
+        policy_id=888_001,
+        vehicle=dataclasses.replace(ds[0].vehicle, veh_power=0.0, veh_weight=0.0, veh_value=500.0),
+    )
+    rec_high = dataclasses.replace(
+        ds[0],
+        policy_id=888_002,
+        vehicle=dataclasses.replace(ds[0].vehicle, veh_power=500.0, veh_weight=21000.0, veh_value=250000.0),
+    )
+    qc_fitted = qc_unfitted.fit(ds)
+    assert qc_fitted.is_fitted and qc_fitted._rep_ok()
+    ds_outliers = PolicyDataset([*ds, rec_low, rec_high])
+    ds_clipped = qc_fitted.transform_dataset(ds_outliers)
+    assert ds_clipped._rep_ok()
+    for feat in ("veh_power", "veh_value", "veh_weight"):
+        lo, hi = qc_fitted.bounds[feat]
+        arr = ds_clipped.column_array(feat)
+        assert float(arr.min()) >= lo - 1e-12
+        assert float(arr.max()) <= hi + 1e-12
+
+
+# ----------------------------------------- Module analytics.exposure ----------
+def test_exposure_summarize_and_degrees_of_freedom(ds: PolicyDataset):
+    """Vérifie summarize_claims_by_group, le cas d'une seule police sinistrée avec N_i=2 et les ddl m - 1."""
+    train_ds, _ = ds.split_by_purpose()
+    base = train_ds[0]
+
+    # Groupe A : 1 seule police sinistrée avec N_i = 2 -> severity_se doit être NaN (et non 0.0)
+    # Groupe B : 2 polices sinistrées : (N_1=2, C_1=400 => S_1=200) et (N_2=1, C_2=500 => S_2=500)
+    # Moyenne pondérée = 900 / 3 = 300 ; spread avec ddl (m - 1 = 1) = 2*(200-300)^2 + 1*(500-300)^2 = 60000
+    # severity_se = sqrt(60000 / 3) = sqrt(20000)
+    records = [
+        dataclasses.replace(base, policy_id=101, outcome=ClaimOutcome(2, 1000.0)),
+        dataclasses.replace(base, policy_id=102, outcome=ClaimOutcome(0, 0.0)),
+        dataclasses.replace(base, policy_id=201, outcome=ClaimOutcome(2, 400.0)),
+        dataclasses.replace(base, policy_id=202, outcome=ClaimOutcome(1, 500.0)),
+    ]
+    custom_ds = PolicyDataset(records)
+    tbl = summarize_claims_by_group(
+        custom_ds,
+        ["A", "A", "B", "B"],
+        variable="test_grp",
+        order=["A", "B"],
+    )
+    assert isinstance(tbl, GroupedClaimsTable)
+    assert tbl._rep_ok()
+    assert tbl.labels == ("A", "B")
+    assert list(tbl.n_policies) == [2, 2]
+    assert list(tbl.claims) == [2.0, 3.0]
+    assert math.isclose(float(tbl.severity_mean[0]), 500.0, rel_tol=1e-12)
+    assert math.isnan(float(tbl.severity_se[0]))
+    assert math.isclose(float(tbl.severity_mean[1]), 300.0, rel_tol=1e-12)
+    assert math.isclose(float(tbl.severity_se[1]), math.sqrt(20_000.0), rel_tol=1e-12)
+
+    recs_dict = tbl.to_records()
+    assert len(recs_dict) == 2 and recs_dict[0]["group"] == "A"
+
+
+def test_audit_exposure_proportionality_and_edge_cases(ds: PolicyDataset):
+    """Vérifie audit_exposure_proportionality en régime normal, exposition constante et zéro sinistre."""
+    train_ds, _ = ds.split_by_purpose()
+    audit = audit_exposure_proportionality(train_ds, band_edges=DEFAULT_EXPOSURE_BAND_EDGES)
+    assert isinstance(audit, ExposureProportionalityAudit)
+    assert audit._rep_ok()
+    assert audit.lambda_hat > 0.0
+    assert 0.0 <= audit.lr_p_value <= 1.0
+    assert math.isclose(float(audit.pearson_share.sum()), 1.0, rel_tol=1e-12)
+
+    # Exposition constante (e = 1.0 partout) : pas d'erreur LinAlgError
+    const_exp_ds = train_ds.with_exposure(1.0)
+    audit_const = audit_exposure_proportionality(const_exp_ds, band_edges=(0.0, 0.5, 1.011))
+    assert audit_const._rep_ok()
+    assert audit_const.lambda_hat > 0.0
+
+    # Aucun sinistre (somme N_i == 0) : pas de ValueError math domain error
+    zero_claims_ds = train_ds.subset_by_indices([0, 1, 2])
+    audit_zero = audit_exposure_proportionality(zero_claims_ds, band_edges=(0.0, 0.5, 1.011))
+    assert audit_zero._rep_ok()
+    assert audit_zero.lambda_hat == 0.0
+    assert float(audit_zero.pearson_share.sum()) == 0.0
+
+
+def test_one_way_claims_table_year_cross_and_inflation_index(ds: PolicyDataset):
+    """Vérifie one_way_claims_table, claims_by_year_and_level et severity_inflation_index."""
+    train_ds, _ = ds.split_by_purpose()
+
+    # Table univariée catégorielle, continue découpée et sur valeurs explicites
+    ow_cat = one_way_claims_table(train_ds, "veh_fuel")
+    assert ow_cat._rep_ok()
+    assert set(ow_cat.labels) == {"gasoil", "petrol"}
+
+    ow_num = one_way_claims_table(train_ds, "driv_m_age", bin_edges=[18.0, 60.0, 90.0])
+    assert ow_num._rep_ok()
+    assert len(ow_num.labels) == 2
+
+    flg_ycf = extract_flg_missing_ycf(train_ds)
+    ow_flg = one_way_claims_table(train_ds, "flg_missing_ycf", values=flg_ycf)
+    assert ow_flg._rep_ok()
+    assert set(ow_flg.labels) == {"0", "1"}
+
+    # Croisement annuel x modalité
+    yr_cross = claims_by_year_and_level(train_ds, "flg_missing_ycf", values=flg_ycf)
+    assert yr_cross._rep_ok()
+    assert "2021 | 1" in yr_cross.labels
+    assert "2024 | 0" in yr_cross.labels
+
+    # Indice d'inflation des sévérités
+    r2021 = dataclasses.replace(train_ds[0], policy_id=501, admi_risk_year=2021, outcome=ClaimOutcome(1, 500.0))
+    r2024 = dataclasses.replace(train_ds[3], policy_id=502, admi_risk_year=2024, outcome=ClaimOutcome(1, 1000.0))
+    infl_ds = PolicyDataset([r2021, r2024])
+    idx_map = severity_inflation_index(infl_ds, base_year=2024)
+    assert math.isclose(idx_map[2021], 2.0, rel_tol=1e-12)
+    assert math.isclose(idx_map[2024], 1.0, rel_tol=1e-12)
+
+    ow_indexed = one_way_claims_table(infl_ds, "admi_risk_year", severity_index=idx_map)
+    assert np.allclose(ow_indexed.severity_mean, [1000.0, 1000.0])
+
+    with pytest.raises(ValueError, match="base_year"):
+        severity_inflation_index(infl_ds, base_year=2022)
+    with pytest.raises(ValueError, match="No claim in year"):
+        severity_inflation_index(train_ds, base_year=2024)
+
+
+# ---------------------- Pondération par l'exposition, NaN Cramér & EVT indexé --
+def test_weighted_correlation_pca_and_cramers_v_pairwise_nan(ds: PolicyDataset):
+    """Vérifie weights='exposure' dans Pearson/Spearman/ACP et l'exclusion paire par paire des NaN dans Cramér."""
+    cols = ["veh_age", "veh_power", "veh_value", "veh_weight", "driv_m_age", "cont_seniority"]
+    pear_w = compute_pearson_matrix(ds, cols, weights="exposure")
+    spear_w = compute_spearman_matrix(ds, cols, weights="exposure")
+    corr_w = compute_correlation_matrix(ds, columns=cols, method="spearman", weights="exposure")
+    assert pear_w._rep_ok() and spear_w._rep_ok() and corr_w._rep_ok()
+    assert np.allclose(spear_w.matrix, corr_w.matrix)
+
+    pca_w = compute_pca_diagnostics(ds, cols, n_components=3, weights="exposure")
+    assert len(pca_w["eigenvalues"]) == 3
+    assert len(pca_w["condition_indices"]) == 3
+    assert pca_w["loadings"].shape == (len(cols), 3)
+    assert all(not arr.flags.writeable for arr in pca_w.values())
+
+    with pytest.raises(ValueError):
+        compute_correlation_matrix(ds, columns=cols, weights="invalid_weight")
+
+    # Vérifie que deux colonnes partageant les mêmes NaN mais indépendantes sur les lignes observées
+    # ne reçoivent pas un V de Cramér artificiellement gonflé par la co-absence
+    base = ds[0]
+    recs_nan: list[PolicyRecord] = []
+    for i in range(12):
+        if i < 6:
+            veh = dataclasses.replace(base.vehicle, veh_years_claim_free=None, veh_fuel="petrol" if i % 2 == 0 else "gasoil")
+            drv = DriverProfile(driv_m_age=40, driv_y_age=None, driv_y_add_flg=None)
+        else:
+            ycf_val = 2 if (i - 6) < 3 else 8
+            ya_val = 20 if (i - 6) % 2 == 0 else 24
+            veh = dataclasses.replace(base.vehicle, veh_years_claim_free=ycf_val, veh_fuel="petrol" if i % 2 == 0 else "gasoil")
+            drv = DriverProfile(driv_m_age=40, driv_y_age=ya_val, driv_y_add_flg=True)
+        recs_nan.append(dataclasses.replace(base, policy_id=90_000 + i, vehicle=veh, driver=drv))
+    ds_nan = PolicyDataset(recs_nan)
+    cram_nan = compute_cramers_v_matrix(
+        ds_nan,
+        ["veh_years_claim_free", "driv_y_age", "veh_fuel"],
+        n_bins=2,
+        extra_arrays={"flg_missing_ycf": extract_flg_missing_ycf(ds_nan)},
+    )
+    assert cram_nan._rep_ok()
+    idx_ycf = cram_nan.feature_names.index("veh_years_claim_free")
+    idx_ya = cram_nan.feature_names.index("driv_y_age")
+    # Sur les 6 polices observées, ycf et ya sont orthogonaux -> V de Cramér corrigé == 0.0
+    assert cram_nan.matrix[idx_ycf, idx_ya] == pytest.approx(0.0, abs=1e-12)
+    assert "flg_missing_ycf" in cram_nan.feature_names
+
+
+def test_extremes_inflation_index_and_sample_std(ds: PolicyDataset):
+    """Vérifie inflation_index dans compute_mean_excess, compute_hill_estimator et select_extreme_claim_threshold."""
+    base_rec = ds[3]
+    synth_records = [
+        dataclasses.replace(
+            base_rec,
+            policy_id=30_000 + idx,
+            admi_risk_year=2021 if idx % 2 == 0 else 2024,
+            outcome=ClaimOutcome(claim_number=1, claim_amount=500.0 + 250.0 * idx),
+        )
+        for idx in range(60)
+    ]
+    claims_ds = PolicyDataset(synth_records)
+    scale_2x = {2021: 2.0, 2024: 2.0}
+
+    me_raw = compute_mean_excess(claims_ds, thresholds=[1000.0, 3000.0], min_exceedances=10)
+    me_2x = compute_mean_excess(claims_ds, thresholds=[2000.0, 6000.0], min_exceedances=10, inflation_index=scale_2x)
+    assert np.allclose(me_2x["mean_excess"], 2.0 * me_raw["mean_excess"], rtol=1e-12)
+    assert np.allclose(me_2x["ci_half_width"], 2.0 * me_raw["ci_half_width"], rtol=1e-12)
+
+    # Vérification de l'écart-type d'échantillon (ddof=1) dans l'intervalle de confiance de l'excès moyen
+    sev_all = claims_ds.column_array("claim_amount") / claims_ds.column_array("claim_number")
+    exc_1000 = sev_all[sev_all > 1000.0] - 1000.0
+    expected_hw = 1.96 * float(np.std(exc_1000, ddof=1)) / math.sqrt(float(exc_1000.size))
+    assert math.isclose(float(me_raw["ci_half_width"][0]), expected_hw, rel_tol=1e-12)
+
+    hill_raw = compute_hill_estimator(claims_ds, min_k=10, max_k=25)
+    hill_2x = compute_hill_estimator(claims_ds, min_k=10, max_k=25, inflation_index=scale_2x)
+    # L'estimateur de Hill est invariant par changement d'échelle uniforme, et les seuils doublent
+    assert np.allclose(hill_2x["hill_estimates"], hill_raw["hill_estimates"], rtol=1e-12)
+    assert np.allclose(hill_2x["thresholds"], 2.0 * hill_raw["thresholds"], rtol=1e-12)
+
+    sel_2x = select_extreme_claim_threshold(
+        claims_ds,
+        [2000.0, 4000.0, 6000.0],
+        min_exceedances=10,
+        inflation_index=scale_2x,
+    )
+    assert sel_2x._rep_ok()
+    assert sel_2x.recommended_threshold in (2000.0, 4000.0, 6000.0)
+
+    with pytest.raises(ValueError, match="inflation_index"):
+        compute_mean_excess(claims_ds, thresholds=[1000.0], min_exceedances=5, inflation_index={2024: 1.0})

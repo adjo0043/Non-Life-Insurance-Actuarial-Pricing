@@ -6,7 +6,9 @@ Usage :
 
 from __future__ import annotations
 
+import csv
 import dataclasses
+import io
 import sys
 from pathlib import Path
 
@@ -57,45 +59,53 @@ def load_sample_dataset(
         Un ``PolicyDataset`` validé contenant au plus ``max_rows`` lignes.
     """
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        header = fh.readline().lstrip("\ufeff")
-        if not header:
+        first_line = fh.readline().lstrip("\ufeff")
+        if not first_line:
             raise RuntimeError(f"{csv_path}: fichier CSV vide")
 
-        sep = ";" if ";" in header else ","
-        cols = [c.strip().strip('"') for c in header.rstrip("\r\n").split(sep)]
+        sep = ";" if ";" in first_line else ","
+        fh.seek(0)
+        reader = csv.reader(fh, delimiter=sep)
+        raw_cols = next(reader, None)
+        if not raw_cols:
+            raise RuntimeError(f"{csv_path}: fichier CSV vide")
+        cols = [c.lstrip("\ufeff").strip() for c in raw_cols]
         idx_nb_md = cols.index("claim_nb_tpl_md")
         idx_purpose = cols.index("purpose")
 
-        leading_rows: list[str] = []
-        claiming_rows: list[str] = []
-        game_rows: list[str] = []
+        leading_rows: list[list[str]] = []
+        claiming_rows: list[list[str]] = []
+        game_rows: list[list[str]] = []
 
         target_claiming = min(100, max_rows // 10)
         target_game = min(100, max_rows // 10)
         target_leading = max_rows - target_claiming - target_game
 
-        for line in fh:
-            if len(leading_rows) < target_leading:
-                leading_rows.append(line)
-                continue
-            parts = [p.strip().strip('"') for p in line.rstrip("\r\n").split(sep)]
+        for parts in reader:
             if len(parts) != len(cols):
                 continue
-            purpose = parts[idx_purpose]
+            if len(leading_rows) < target_leading:
+                leading_rows.append(parts)
+                continue
+            purpose = parts[idx_purpose].strip()
             if (
                 purpose == "train"
                 and len(claiming_rows) < target_claiming
-                and parts[idx_nb_md] not in ("0", "NA")
+                and parts[idx_nb_md].strip() not in ("0", "NA")
             ):
-                claiming_rows.append(line)
+                claiming_rows.append(parts)
             elif purpose == "game" and len(game_rows) < target_game:
-                game_rows.append(line)
+                game_rows.append(parts)
 
             if len(claiming_rows) >= target_claiming and len(game_rows) >= target_game:
                 break
 
-        selected_lines = leading_rows + claiming_rows + game_rows
-        return PolicyDataset.from_csv_text("".join([header, *selected_lines[:max_rows]]), delimiter=sep)
+        selected_rows = (leading_rows + claiming_rows + game_rows)[:max_rows]
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=sep, lineterminator="\n")
+        writer.writerow(cols)
+        writer.writerows(selected_rows)
+        return PolicyDataset.from_csv_text(buf.getvalue(), delimiter=sep)
 
 
 def ensure_train_and_game_splits(

@@ -323,27 +323,14 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
             f"n_features={len(self._features)}, fitted={self._is_fitted})"
         )
 
-    def fit(self, dataset: PolicyDataset) -> Self:
-        """Entraîne le modèle sur ``dataset`` et renvoie une nouvelle instance ajustée.
-
-        Args:
-            dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
-
-        Returns:
-            Nouvelle instance entraînée du modèle.
-
-        Raises:
-            TypeError: Si ``dataset`` n'est pas un PolicyDataset.
-            EmptyDatasetError: Si le jeu de données (ou le sous-ensemble utile) est vide.
-            ValueError: Si des sinistres sont inconnus ou si l'estimation est impossible.
-        """
+    def _prepare_fit_subset(self, dataset: PolicyDataset) -> tuple[Self, PolicyDataset]:
+        """Valide ``dataset`` et prépare le modèle actif et le sous-ensemble d'entraînement."""
         if not isinstance(dataset, PolicyDataset):
             raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
         if dataset.size() == 0:
             raise EmptyDatasetError(f"cannot fit {type(self).__name__} on an empty PolicyDataset")
         _require_observed_outcomes(dataset)
         assert self._rep_ok(), f"{type(self).__name__} rep invariant violated before fit()"
-        n_before = dataset.size()
 
         deg = dataset.degenerate_columns()
         active_feats = tuple(f for f in self._features if f not in deg)
@@ -359,15 +346,36 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
             raise EmptyDatasetError(
                 f"{type(self).__name__}: no training observation left after target-specific subsetting"
             )
-        assert all(r.policy_id in dataset for r in subset), "training subset must be drawn from dataset"
+        assert subset is dataset or all(r.policy_id in dataset for r in subset), "training subset must be drawn from dataset"
+        return working_self, subset
 
-        fitted_model = working_self._fit_impl(subset)
+    def _check_fitted_instance(self, fitted_model: Self, dataset: PolicyDataset, n_before: int) -> Self:
+        """Vérifie les post-conditions d'ajustement sur ``fitted_model`` et l'immutabilité de ``dataset``."""
         assert type(fitted_model) is type(self), "_fit_impl must return an instance of the same concrete type"
         assert fitted_model is not self, "_fit_impl must return a new instance"
         assert fitted_model._is_fitted, "_fit_impl must return a fitted instance (use _fitted_copy)"
         assert fitted_model._rep_ok(), f"{type(self).__name__} rep invariant violated after fit()"
         assert dataset.size() == n_before, "fit() must not mutate its dataset"
         return fitted_model
+
+    def fit(self, dataset: PolicyDataset) -> Self:
+        """Entraîne le modèle sur ``dataset`` et renvoie une nouvelle instance ajustée.
+
+        Args:
+            dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
+
+        Returns:
+            Nouvelle instance entraînée du modèle.
+
+        Raises:
+            TypeError: Si ``dataset`` n'est pas un PolicyDataset.
+            EmptyDatasetError: Si le jeu de données (ou le sous-ensemble utile) est vide.
+            ValueError: Si des sinistres sont inconnus ou si l'estimation est impossible.
+        """
+        working_self, subset = self._prepare_fit_subset(dataset)
+        n_before = dataset.size()
+        fitted_model = working_self._fit_impl(subset)
+        return self._check_fitted_instance(fitted_model, dataset, n_before)
 
     def predict(self, dataset: PolicyDataset) -> np.ndarray:
         """Calcule les prédictions du modèle pour chaque police de ``dataset``.

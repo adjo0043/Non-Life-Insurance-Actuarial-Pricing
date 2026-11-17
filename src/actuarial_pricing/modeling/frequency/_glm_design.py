@@ -1,0 +1,539 @@
+"""Construction de la matrice de design et schéma d'encodage du GLM de fréquence."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, Final, Optional
+
+import numpy as np
+
+from actuarial_pricing.domain.dataset import PolicyDataset
+from actuarial_pricing.preprocessing.transformers import (
+    extract_flg_driv_m_age,
+    extract_flg_missing_ycf,
+    extract_flg_veh_age,
+)
+
+# Variables traitées comme catégorielles dans la matrice de design du GLM.
+_GLM_CATEGORICAL_COLUMNS: Final[frozenset[str]] = frozenset(
+    {
+        "veh_type",
+        "veh_seats",
+        "driv_y_add_flg",
+        "veh_use",
+        "veh_fuel",
+        "veh_make",
+        "geo_postcode_2digits",
+        "admi_risk_year",
+    }
+)
+
+# Paires d'interactions candidates par défaut lorsque include_interactions=True.
+# Le couple (veh_years_claim_free, flg_missing_ycf) en est exclu : veh_years_claim_free valant
+# la constante imputée (7 ans) lorsque flg_missing_ycf == 1, le produit vaut 7 * flg_missing_ycf
+# et est strictement colinéaire à l'effet principal flg_missing_ycf (ajouté automatiquement).
+_DEFAULT_INTERACTION_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ("driv_m_age", "flg_driv_m_age"),
+    ("driv_m_age", "veh_power"),
+    ("driv_m_age", "veh_age"),
+    ("veh_type", "veh_use"),
+    ("driv_m_age", "admi_risk_year"),
+)
+
+_RARE_LEVEL_TOKEN: Final[str] = "_RARE_OR_OTHER_"
+_MIN_TOTAL_EXPOSURE_FOR_RARE_GROUPING: Final[float] = 500.0
+_DEFAULT_MEDIAN_YCF: Final[float] = 7.0
+_DEFAULT_MEDIAN_YOUNG_AGE: Final[float] = 29.0
+_REF_MAIN_DRIVER_AGE: Final[float] = 49.0
+_REF_VEH_POWER: Final[float] = 80.0
+_REF_VEH_AGE: Final[float] = 6.0
+
+
+def _is_int(x: object, minimum: int = 1) -> bool:
+    """Renvoie True si x est un entier supérieur ou égal à minimum (hors booléen)."""
+    return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
+
+
+def _is_real(
+    x: object,
+    low: float = -math.inf,
+    high: float = math.inf,
+    *,
+    low_open: bool = False,
+) -> bool:
+    """Renvoie True si x est un nombre réel fini compris dans les bornes indiquées."""
+    if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
+        return False
+    return (low < x if low_open else low <= x) and x <= high
+
+
+def _is_valid_interaction_terms(terms: object) -> bool:
+    """Vérifie que interaction_terms est None ou un tuple de paires de chaînes non vides."""
+    if terms is None:
+        return True
+    if not isinstance(terms, tuple):
+        return False
+    for pair in terms:
+        if not (isinstance(pair, tuple) and len(pair) == 2):
+            return False
+        a, b = pair
+        if not (isinstance(a, str) and a.strip() and isinstance(b, str) and b.strip()):
+            return False
+    return True
+
+
+def _is_valid_kept_category_levels(kept: object) -> bool:
+    """Vérifie que kept_category_levels est None ou un mapping {colonne catégorielle: tuple de modalités}."""
+    if kept is None:
+        return True
+    if not isinstance(kept, Mapping):
+        return False
+    for col, levels in kept.items():
+        if not (isinstance(col, str) and col in _GLM_CATEGORICAL_COLUMNS):
+            return False
+        if not (isinstance(levels, tuple) and all(isinstance(lvl, str) and lvl.strip() for lvl in levels)):
+            return False
+        if len(set(levels)) != len(levels):
+            return False
+    return True
+
+
+def _normalize_kept_category_levels(
+    kept: Optional[Mapping[str, Sequence[str]]],
+) -> Optional[Mapping[str, tuple[str, ...]]]:
+    """Fige kept_category_levels en mapping en lecture seule de tuples de chaînes (si possible)."""
+    if kept is None or not isinstance(kept, Mapping):
+        return kept  # type: ignore[return-value]
+    normalized: dict[Any, Any] = {}
+    for col, levels in kept.items():
+        if isinstance(levels, (str, bytes)) or not isinstance(levels, Sequence):
+            normalized[col] = levels
+        else:
+            normalized[col] = tuple(str(lvl) for lvl in levels)
+    return MappingProxyType(normalized)
+
+
+def _is_non_degenerate_binary(vec: np.ndarray) -> bool:
+    """Renvoie True si le vecteur binaire contient à la fois des 0 et des 1."""
+    return bool(vec.size > 0 and np.any(vec == 1.0) and np.any(vec == 0.0))
+
+
+def _level_totals(str_vals: Sequence[str], exposures: np.ndarray) -> tuple[dict[str, float], dict[str, int]]:
+    """Calcule l'exposition cumulée et l'effectif de chaque modalité."""
+    exp_by_lvl: dict[str, float] = {}
+    cnt_by_lvl: dict[str, int] = {}
+    for val, exp in zip(str_vals, exposures.tolist()):
+        exp_by_lvl[val] = exp_by_lvl.get(val, 0.0) + float(exp)
+        cnt_by_lvl[val] = cnt_by_lvl.get(val, 0) + 1
+    return exp_by_lvl, cnt_by_lvl
+
+
+def _format_categorical_values(col: str, dataset: PolicyDataset, effective_years: np.ndarray) -> list[str]:
+    """Convertit les valeurs d'une colonne catégorielle en liste de modalités textuelles."""
+    if col == "admi_risk_year":
+        return [str(int(yr)) for yr in effective_years.tolist()]
+    arr = dataset.column_array(col)
+    if col == "driv_y_add_flg":
+        out: list[str] = []
+        for val in arr.tolist():
+            if math.isnan(float(val)):
+                out.append("Missing")
+            elif float(val) == 1.0:
+                out.append("1")
+            else:
+                out.append("0")
+        return out
+    if col in ("veh_seats", "geo_postcode_2digits"):
+        return ["Missing" if math.isnan(float(v)) else str(int(round(float(v)))) for v in arr.tolist()]
+    return [str(v) for v in arr.tolist()]
+
+
+def _encode_non_categorical_column(
+    col: str,
+    dataset: PolicyDataset,
+    *,
+    flg_add_arr: np.ndarray,
+    ya_arr: np.ndarray,
+    ycf_arr: np.ndarray,
+    med_ya: float,
+    med_ycf: float,
+    numeric_medians: Mapping[str, float],
+    include_quadratic_age: bool,
+    flg_ycf_vec: Optional[np.ndarray] = None,
+) -> list[tuple[str, np.ndarray]]:
+    """Encode une variable numérique ou indicatrice (et son éventuel carré centré)."""
+    if col == "driv_y_age":
+        # Âge du second conducteur centré sur la médiane (environ 29 ans) des seconds
+        # conducteurs et nul en l'absence de second conducteur : driv_y_add_flg[T.1]
+        # mesure alors la log-relativité d'un second conducteur d'âge médian, sans
+        # colinéarité avec driv_y_age (pente par année d'écart à la médiane).
+        is_second_driver = flg_add_arr == 1.0
+        ya_imputed = np.where(np.isnan(ya_arr), med_ya, ya_arr)
+        vec = np.where(is_second_driver, ya_imputed - med_ya, 0.0).astype(np.float64)
+        return [("driv_y_age", vec)]
+    if col == "veh_years_claim_free":
+        vec = np.where(np.isnan(ycf_arr), med_ycf, ycf_arr).astype(np.float64)
+        return [("veh_years_claim_free", vec)]
+    if col == "flg_driv_m_age":
+        vec = np.asarray(extract_flg_driv_m_age(dataset), dtype=np.float64)
+        return [("flg_driv_m_age", vec)]
+    if col == "flg_veh_age":
+        vec = np.asarray(extract_flg_veh_age(dataset), dtype=np.float64)
+        return [("flg_veh_age", vec)]
+    if col == "flg_missing_ycf":
+        vec = flg_ycf_vec if flg_ycf_vec is not None else np.asarray(extract_flg_missing_ycf(dataset), dtype=np.float64)
+        return [("flg_missing_ycf", vec)]
+
+    raw_arr = dataset.column_array(col)
+    med_val = float(numeric_medians.get(col, 0.0))
+    vec = np.where(np.isnan(raw_arr), med_val, raw_arr).astype(np.float64)
+    encoded: list[tuple[str, np.ndarray]] = [(col, vec)]
+    if col == "driv_m_age" and include_quadratic_age:
+        sq_vec = (((vec - _REF_MAIN_DRIVER_AGE) / 10.0) ** 2).astype(np.float64)
+        encoded.append(("driv_m_age_sq_centered", sq_vec))
+    return encoded
+
+
+def _encode_interaction_spec(
+    spec: Mapping[str, Any],
+    dataset: PolicyDataset,
+    encoded_columns_by_name: Mapping[str, np.ndarray],
+    effective_years: np.ndarray,
+    *,
+    flg_ycf_vec: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Évalue la colonne numérique correspondant à une spécification d'interaction."""
+    kind = spec["kind"]
+    if kind == "driv_m_age:flg_driv_m_age":
+        flg_age = np.asarray(extract_flg_driv_m_age(dataset), dtype=np.float64)
+        return encoded_columns_by_name["driv_m_age"] * flg_age
+    if kind == "veh_years_claim_free:flg_missing_ycf":
+        flg_ycf = (
+            flg_ycf_vec
+            if flg_ycf_vec is not None
+            else np.asarray(extract_flg_missing_ycf(dataset), dtype=np.float64)
+        )
+        return encoded_columns_by_name["veh_years_claim_free"] * flg_ycf
+    if kind == "driv_m_age:veh_power":
+        age_c = (encoded_columns_by_name["driv_m_age"] - _REF_MAIN_DRIVER_AGE) / 10.0
+        pow_c = (encoded_columns_by_name["veh_power"] - _REF_VEH_POWER) / 50.0
+        return (age_c * pow_c).astype(np.float64)
+    if kind == "driv_m_age:veh_age":
+        age_c = (encoded_columns_by_name["driv_m_age"] - _REF_MAIN_DRIVER_AGE) / 10.0
+        vage_c = (encoded_columns_by_name["veh_age"] - _REF_VEH_AGE) / 5.0
+        return (age_c * vage_c).astype(np.float64)
+    if kind == "veh_type_van:veh_use":
+        u_lvl = spec["use_level"]
+        use_col_name = f"veh_use[T.{u_lvl}]"
+        if "veh_type[T.van]" in encoded_columns_by_name and use_col_name in encoded_columns_by_name:
+            is_van = encoded_columns_by_name["veh_type[T.van]"]
+            is_use = encoded_columns_by_name[use_col_name]
+        else:
+            vtype_vals = np.asarray(_format_categorical_values("veh_type", dataset, effective_years), dtype=object)
+            vuse_vals = np.asarray(_format_categorical_values("veh_use", dataset, effective_years), dtype=object)
+            is_van = np.where(vtype_vals == "van", 1.0, 0.0)
+            is_use = np.where(vuse_vals == u_lvl, 1.0, 0.0)
+        return (is_van * is_use).astype(np.float64)
+    if kind == "young_driver_u25:year_2021":
+        is_u25 = np.where(encoded_columns_by_name["driv_m_age"] < 25.0, 1.0, 0.0)
+        is_2021 = np.where(effective_years == 2021, 1.0, 0.0)
+        return (is_u25 * is_2021).astype(np.float64)
+    if kind == "generic_product":
+        return (encoded_columns_by_name[spec["a"]] * encoded_columns_by_name[spec["b"]]).astype(np.float64)
+    raise ValueError(f"Unknown interaction spec kind: {kind!r}")
+
+
+def build_glm_design_matrix_fit(
+    prepared_dataset: PolicyDataset,
+    *,
+    active_features_init: tuple[str, ...],
+    include_risk_year: bool,
+    min_category_exposure: float,
+    kept_category_levels: Optional[Mapping[str, tuple[str, ...]]],
+    include_quadratic_age: bool,
+    requested_interaction_pairs: tuple[tuple[str, str], ...],
+    exposures: np.ndarray,
+) -> tuple[np.ndarray, tuple[str, ...], dict[str, Any]]:
+    """Construit la matrice de design X et fige le schéma d'encodage sur l'entraînement."""
+    n = prepared_dataset.size()
+    deg = prepared_dataset.degenerate_columns()
+    active_feats = [f for f in active_features_init if f not in deg]
+    active_set = set(active_feats)
+
+    total_exposure = float(np.sum(exposures))
+    apply_rare_grouping = total_exposure > _MIN_TOTAL_EXPOSURE_FOR_RARE_GROUPING and min_category_exposure > 0.0
+
+    raw_years = np.array(prepared_dataset.column_array("admi_risk_year"), dtype=np.int64, copy=True)
+    unique_years = sorted(set(int(y) for y in raw_years.tolist()))
+    year_active = bool(include_risk_year and len(unique_years) > 1 and "admi_risk_year" not in deg)
+    if year_active and "admi_risk_year" not in active_set:
+        active_feats.append("admi_risk_year")
+        active_set.add("admi_risk_year")
+
+    # Effet principal flg_missing_ycf : dès que veh_years_claim_free est actif et que
+    # l'indicateur d'imputation n'est pas dégénéré, il est inséré juste après
+    # veh_years_claim_free afin de capter le niveau de risque propre aux polices dont
+    # l'historique était manquant (valeur imputée constante). Un indicateur dégénéré
+    # (tout à 0 ou tout à 1) est retiré pour éviter une colonne colinéaire à l'intercept.
+    flg_ycf_vec = np.asarray(extract_flg_missing_ycf(prepared_dataset), dtype=np.float64)
+    flg_ycf_ok = _is_non_degenerate_binary(flg_ycf_vec)
+    if "flg_missing_ycf" in active_set and not flg_ycf_ok:
+        active_feats.remove("flg_missing_ycf")
+        active_set.discard("flg_missing_ycf")
+    elif flg_ycf_ok and "veh_years_claim_free" in active_set and "flg_missing_ycf" not in active_set:
+        active_feats.insert(active_feats.index("veh_years_claim_free") + 1, "flg_missing_ycf")
+        active_set.add("flg_missing_ycf")
+
+    # Calcul des médianes d'imputation sur l'échantillon d'entraînement uniquement
+    ycf_arr = prepared_dataset.column_array("veh_years_claim_free")
+    valid_ycf = ycf_arr[~np.isnan(ycf_arr)]
+    med_ycf = float(np.median(valid_ycf)) if valid_ycf.size > 0 else _DEFAULT_MEDIAN_YCF
+
+    ya_arr = prepared_dataset.column_array("driv_y_age")
+    flg_add_arr = prepared_dataset.column_array("driv_y_add_flg")
+    valid_ya = ya_arr[(flg_add_arr == 1.0) & (~np.isnan(ya_arr))]
+    med_ya = float(np.median(valid_ya)) if valid_ya.size > 0 else _DEFAULT_MEDIAN_YOUNG_AGE
+
+    numeric_medians: dict[str, float] = {
+        "veh_years_claim_free": med_ycf,
+        "driv_y_age": med_ya,
+    }
+    _special_non_cat = {
+        "flg_driv_m_age",
+        "flg_veh_age",
+        "flg_missing_ycf",
+        "veh_years_claim_free",
+        "driv_y_age",
+    }
+    for col in active_feats:
+        if col not in _GLM_CATEGORICAL_COLUMNS and col not in _special_non_cat:
+            arr = prepared_dataset.column_array(col)
+            valid = arr[~np.isnan(arr)]
+            numeric_medians[col] = float(np.median(valid)) if valid.size > 0 else 0.0
+
+    columns: list[np.ndarray] = [np.ones(n, dtype=np.float64)]
+    term_names: list[str] = ["Intercept"]
+
+    base_levels: dict[str, str] = {}
+    non_base_levels: dict[str, tuple[str, ...]] = {}
+    rare_grouped_levels: dict[str, frozenset[str]] = {}
+    merged_category_levels: dict[str, tuple[str, frozenset[str]]] = {}
+    encoded_columns_by_name: dict[str, np.ndarray] = {}
+    kept_spec: Mapping[str, tuple[str, ...]] = kept_category_levels or {}
+
+    for col in active_feats:
+        if col in _GLM_CATEGORICAL_COLUMNS:
+            str_vals = _format_categorical_values(col, prepared_dataset, raw_years)
+            exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
+            kept_levels = kept_spec.get(col)
+
+            rare_set: set[str] = set()
+            if (
+                kept_levels is None
+                and apply_rare_grouping
+                and col not in ("admi_risk_year", "driv_y_add_flg")
+            ):
+                for lvl, exp_sum in exp_by_lvl.items():
+                    if exp_sum < min_category_exposure:
+                        rare_set.add(lvl)
+            if rare_set:
+                str_vals = [_RARE_LEVEL_TOKEN if v in rare_set else v for v in str_vals]
+                exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
+
+            # Regroupement des modalités non significatives dans la modalité de référence :
+            # seules les modalités conservées restent distinctes, les autres sont fusionnées
+            # dans la modalité non conservée la plus exposée (nouvelle référence).
+            merged_base: Optional[str] = None
+            if kept_levels is not None:
+                kept_set = frozenset(kept_levels)
+                non_kept = [lvl for lvl in exp_by_lvl if lvl not in kept_set]
+                if non_kept:
+                    merged_base = max(non_kept, key=lambda k: (exp_by_lvl[k], cnt_by_lvl[k], k))
+                    present_kept = frozenset(lvl for lvl in exp_by_lvl if lvl in kept_set)
+                    str_vals = [v if v in present_kept else merged_base for v in str_vals]
+                    exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
+                    merged_category_levels[col] = (merged_base, present_kept)
+
+            if merged_base is not None:
+                base_lvl = merged_base
+            elif col == "admi_risk_year" and "2024" in exp_by_lvl:
+                base_lvl = "2024"
+            else:
+                base_lvl = max(
+                    exp_by_lvl.keys(),
+                    key=lambda k: (exp_by_lvl[k], cnt_by_lvl[k], k),
+                )
+            other_lvls = tuple(sorted(k for k in exp_by_lvl if k != base_lvl))
+            base_levels[col] = base_lvl
+            non_base_levels[col] = other_lvls
+            rare_grouped_levels[col] = frozenset(rare_set)
+
+            vals_arr = np.asarray(str_vals, dtype=object)
+            for lvl in other_lvls:
+                ind = np.where(vals_arr == lvl, 1.0, 0.0).astype(np.float64)
+                t_name = f"{col}[T.{lvl}]"
+                columns.append(ind)
+                term_names.append(t_name)
+                encoded_columns_by_name[t_name] = ind
+        else:
+            for t_name, vec in _encode_non_categorical_column(
+                col,
+                prepared_dataset,
+                flg_add_arr=flg_add_arr,
+                ya_arr=ya_arr,
+                ycf_arr=ycf_arr,
+                med_ya=med_ya,
+                med_ycf=med_ycf,
+                numeric_medians=numeric_medians,
+                include_quadratic_age=include_quadratic_age,
+                flg_ycf_vec=flg_ycf_vec,
+            ):
+                columns.append(vec)
+                term_names.append(t_name)
+                encoded_columns_by_name[t_name] = vec
+
+    # Construction des interactions demandées dont les variables parentes sont présentes
+    candidate_specs: list[dict[str, Any]] = []
+    for a, b in requested_interaction_pairs:
+        pair_set = {a, b}
+        if pair_set == {"driv_m_age", "flg_driv_m_age"}:
+            if "driv_m_age" in encoded_columns_by_name:
+                candidate_specs.append({"kind": "driv_m_age:flg_driv_m_age", "name": "inter[driv_m_age:flg_driv_m_age]"})
+        elif pair_set == {"veh_years_claim_free", "flg_missing_ycf"}:
+            # Si flg_missing_ycf est déjà un effet principal, le produit (égal à la constante
+            # imputée x flg_missing_ycf) lui est strictement colinéaire : terme ignoré.
+            if "veh_years_claim_free" in encoded_columns_by_name and "flg_missing_ycf" not in encoded_columns_by_name:
+                candidate_specs.append(
+                    {"kind": "veh_years_claim_free:flg_missing_ycf", "name": "inter[veh_years_claim_free:flg_missing_ycf]"}
+                )
+        elif pair_set == {"driv_m_age", "veh_power"}:
+            if "driv_m_age" in encoded_columns_by_name and "veh_power" in encoded_columns_by_name:
+                candidate_specs.append({"kind": "driv_m_age:veh_power", "name": "inter[driv_m_age:veh_power]"})
+        elif pair_set == {"driv_m_age", "veh_age"}:
+            if "driv_m_age" in encoded_columns_by_name and "veh_age" in encoded_columns_by_name:
+                candidate_specs.append({"kind": "driv_m_age:veh_age", "name": "inter[driv_m_age:veh_age]"})
+        elif pair_set == {"veh_type", "veh_use"}:
+            if "veh_type[T.van]" in encoded_columns_by_name and "veh_use" in base_levels:
+                use_candidates = [
+                    lvl
+                    for lvl in non_base_levels.get("veh_use", ())
+                    if lvl == "professional" or not apply_rare_grouping
+                ]
+                for u_lvl in use_candidates:
+                    if f"veh_use[T.{u_lvl}]" in encoded_columns_by_name:
+                        candidate_specs.append(
+                            {
+                                "kind": "veh_type_van:veh_use",
+                                "use_level": u_lvl,
+                                "name": f"inter[veh_type[T.van]:veh_use[T.{u_lvl}]]",
+                            }
+                        )
+        elif pair_set in ({"driv_m_age", "admi_risk_year"}, {"young_driver_u25", "year_2021"}):
+            if "driv_m_age" in encoded_columns_by_name and (year_active or "admi_risk_year" in active_set):
+                candidate_specs.append(
+                    {"kind": "young_driver_u25:year_2021", "name": "inter[young_driver_u25:year_2021]"}
+                )
+        elif a in encoded_columns_by_name and b in encoded_columns_by_name:
+            candidate_specs.append({"kind": "generic_product", "a": a, "b": b, "name": f"inter[{a}:{b}]"})
+
+    for spec in candidate_specs:
+        columns.append(
+            _encode_interaction_spec(
+                spec,
+                prepared_dataset,
+                encoded_columns_by_name,
+                raw_years,
+                flg_ycf_vec=flg_ycf_vec,
+            )
+        )
+        term_names.append(spec["name"])
+
+    X = np.column_stack(columns).astype(np.float64)
+    schema: dict[str, Any] = {
+        "active_features": tuple(active_feats),
+        "base_levels": MappingProxyType(base_levels),
+        "non_base_levels": MappingProxyType(non_base_levels),
+        "rare_grouped_levels": MappingProxyType(rare_grouped_levels),
+        "merged_category_levels": MappingProxyType(merged_category_levels),
+        "numeric_medians": MappingProxyType(numeric_medians),
+        "interaction_specs": tuple(MappingProxyType(s) for s in candidate_specs),
+    }
+    return X, tuple(term_names), schema
+
+
+def build_glm_design_matrix_predict(
+    dataset: PolicyDataset,
+    *,
+    backend: Mapping[str, Any],
+    include_quadratic_age: bool,
+    effective_years: np.ndarray,
+) -> np.ndarray:
+    """Reconstruit la matrice de design X_pred selon le schéma gelé à l'entraînement."""
+    n = dataset.size()
+    active_feats: tuple[str, ...] = backend["active_features"]
+    base_levels: Mapping[str, str] = backend["base_levels"]
+    non_base_levels: Mapping[str, tuple[str, ...]] = backend["non_base_levels"]
+    rare_grouped_levels: Mapping[str, frozenset[str]] = backend["rare_grouped_levels"]
+    merged_category_levels: Mapping[str, tuple[str, frozenset[str]]] = backend.get(
+        "merged_category_levels", MappingProxyType({})
+    )
+    numeric_medians: Mapping[str, float] = backend["numeric_medians"]
+    interaction_specs: tuple[Mapping[str, Any], ...] = backend["interaction_specs"]
+
+    flg_add_arr = dataset.column_array("driv_y_add_flg")
+    ya_arr = dataset.column_array("driv_y_age")
+    ycf_arr = dataset.column_array("veh_years_claim_free")
+    med_ya = float(numeric_medians.get("driv_y_age", _DEFAULT_MEDIAN_YOUNG_AGE))
+    med_ycf = float(numeric_medians.get("veh_years_claim_free", _DEFAULT_MEDIAN_YCF))
+
+    columns: list[np.ndarray] = [np.ones(n, dtype=np.float64)]
+    encoded_columns_by_name: dict[str, np.ndarray] = {}
+
+    for col in active_feats:
+        if col in _GLM_CATEGORICAL_COLUMNS:
+            str_vals = _format_categorical_values(col, dataset, effective_years)
+            rare_set = rare_grouped_levels.get(col, frozenset())
+            known_lvls = frozenset(non_base_levels.get(col, ())) | {base_levels[col]}
+            has_rare_bucket = _RARE_LEVEL_TOKEN in known_lvls
+            if rare_set or has_rare_bucket:
+                str_vals = [
+                    _RARE_LEVEL_TOKEN if (v in rare_set or (has_rare_bucket and v not in known_lvls)) else v
+                    for v in str_vals
+                ]
+            if col in merged_category_levels:
+                merged_base, present_kept = merged_category_levels[col]
+                str_vals = [v if v in present_kept else merged_base for v in str_vals]
+            vals_arr = np.asarray(str_vals, dtype=object)
+            for lvl in non_base_levels.get(col, ()):
+                ind = np.where(vals_arr == lvl, 1.0, 0.0).astype(np.float64)
+                t_name = f"{col}[T.{lvl}]"
+                columns.append(ind)
+                encoded_columns_by_name[t_name] = ind
+        else:
+            for t_name, vec in _encode_non_categorical_column(
+                col,
+                dataset,
+                flg_add_arr=flg_add_arr,
+                ya_arr=ya_arr,
+                ycf_arr=ycf_arr,
+                med_ya=med_ya,
+                med_ycf=med_ycf,
+                numeric_medians=numeric_medians,
+                include_quadratic_age=include_quadratic_age,
+            ):
+                columns.append(vec)
+                encoded_columns_by_name[t_name] = vec
+
+    for spec in interaction_specs:
+        columns.append(
+            _encode_interaction_spec(
+                spec,
+                dataset,
+                encoded_columns_by_name,
+                effective_years,
+            )
+        )
+
+    return np.column_stack(columns).astype(np.float64)

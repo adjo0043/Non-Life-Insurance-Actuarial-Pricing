@@ -210,3 +210,30 @@ class PolicyRecord(_ValidatedObject):
         ratio = self.outcome.claim_amount / self.vehicle.veh_value
         assert math.isfinite(ratio)
         return ratio
+
+    def _clone_trusted(
+        self,
+        *,
+        admi_risk_year: Optional[int] = None,
+        admi_risk_exposure: Optional[float] = None,
+        vehicle: Optional[VehicleSpec] = None,
+        driver: Optional[DriverProfile] = None,
+    ) -> "PolicyRecord":
+        """Duplique une police déjà validée en remplaçant uniquement des champs sûrs."""
+        obj = object.__new__(PolicyRecord)
+        object.__setattr__(obj, "policy_id", self.policy_id)
+        object.__setattr__(obj, "purpose", self.purpose)
+        object.__setattr__(
+            obj, "admi_risk_year", self.admi_risk_year if admi_risk_year is None else admi_risk_year
+        )
+        object.__setattr__(
+            obj,
+            "admi_risk_exposure",
+            self.admi_risk_exposure if admi_risk_exposure is None else admi_risk_exposure,
+        )
+        object.__setattr__(obj, "cont_seniority", self.cont_seniority)
+        object.__setattr__(obj, "vehicle", self.vehicle if vehicle is None else vehicle)
+        object.__setattr__(obj, "driver", self.driver if driver is None else driver)
+        object.__setattr__(obj, "geo_postcode_2digits", self.geo_postcode_2digits)
+        object.__setattr__(obj, "outcome", self.outcome)
+        return obj

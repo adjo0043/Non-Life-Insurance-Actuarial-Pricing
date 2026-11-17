@@ -3,7 +3,7 @@
 Usage :
     python scripts/frequency/run_frequency_glm_diagnostics.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
 
-Sorties : tableaux récapitulatifs, tests emboîtés, relativités de M_final et figures de diagnostic.
+Sorties : tableaux récapitulatifs, tests emboîtés, relativités et résidus de M_final et figures de diagnostic.
 """
 
 from __future__ import annotations
@@ -25,51 +25,27 @@ import scipy.stats  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = PROJECT_ROOT / "src"
+FREQ_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+if str(FREQ_DIR) not in sys.path:
+    sys.path.insert(0, str(FREQ_DIR))
 
-from actuarial_pricing.domain.dataset import PolicyDataset
-from actuarial_pricing.domain.exceptions import ModelingPhase
-from actuarial_pricing.modeling.frequency.baseline import BaselineExposureFrequencyModel
-from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel
-from actuarial_pricing.modeling.validation import cross_validate_model
-from actuarial_pricing.preprocessing.transformers import (
-    CategoryHarmonizer,
-    DriverAgeCapper,
-    MissingValueImputer,
+from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
+from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
+from actuarial_pricing.modeling.frequency._glm_fitting import compute_aicc  # noqa: E402
+from actuarial_pricing.modeling.frequency.baseline import BaselineExposureFrequencyModel  # noqa: E402
+from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import prepare_cv_folds  # noqa: E402
+from actuarial_pricing.preprocessing.transformers import MissingValueImputer  # noqa: E402
+from run_frequency_glm_phases import (  # noqa: E402
+    CANDIDATE_INTERACTIONS,
+    M_FINAL_FEATURES,
+    M_FINAL_KEPT_LEVELS,
+    _models as _glm_phase_models,
+    _transformers,
 )
-
-# Variables retenues dans le modèle final épuré (Étape 1 : sélection des facteurs significatifs).
-M_FINAL_FEATURES: tuple[str, ...] = (
-    "driv_m_age",
-    "driv_y_add_flg",
-    "driv_y_age",
-    "veh_age",
-    "veh_fuel",
-    "veh_use",
-    "cont_seniority",
-    "veh_years_claim_free",
-    "flg_missing_ycf",
-    "geo_postcode_2digits",
-)
-
-# Modalités conservées distinctes de la référence (Étape 2 : regroupement des modalités).
-M_FINAL_KEPT_LEVELS: dict[str, tuple[str, ...]] = {
-    "geo_postcode_2digits": ("10", "11", "12", "20", "21", "41", "44", "60", "62"),
-    "veh_fuel": ("petrol",),
-    "veh_use": ("professional",),
-}
-
-
-def _make_cv_transformers() -> list[Any]:
-    """Renvoie la chaîne de prétraitement (non ajustée) ré-estimée dans chaque pli de CV."""
-    return [DriverAgeCapper(18, 80), CategoryHarmonizer(min_exposure=100.0), MissingValueImputer()]
-
-
-def _aicc(aic: float, n_params: float, n_obs: float) -> float:
-    """Calcule le critère AICC : AIC + 2p(p+1) / (n - p - 1)."""
-    denom = n_obs - n_params - 1.0
-    return float(aic + (2.0 * n_params * (n_params + 1.0)) / denom) if denom > 0.0 else math.inf
 
 
 def _compute_baseline_diagnostics(
@@ -91,6 +67,7 @@ def _compute_baseline_diagnostics(
     log_fact = scipy.special.gammaln(y + 1.0)
     ll = float(np.sum(y * np.log(mu_0) - mu_0 - log_fact))
     aic = float(-2.0 * ll + 2.0 * p)
+    aicc = compute_aicc(aic, float(p), float(n))
     bic = float(-2.0 * ll + p * math.log(max(n, 1)))
     phi_p = float(np.sum(((y - mu_0) ** 2) / mu_0) / max(n - p, 1))
     balance = float(np.sum(y) / np.sum(mu_0))
@@ -102,6 +79,7 @@ def _compute_baseline_diagnostics(
         "deviance": deviance,
         "mean_deviance": mean_deviance,
         "aic": aic,
+        "aicc": aicc,
         "bic": bic,
         "phi_pearson": phi_p,
         "balance_factor": balance,
@@ -130,53 +108,6 @@ def _compare_m0_to_m1(
         "delta_aic": float(m1_diag["aic"] - m0_diag["aic"]),
         "delta_bic": float(m1_diag["bic"] - m0_diag["bic"]),
     }
-
-
-def _residuals_summary(
-    fitted: PoissonGLMFrequencyModel,
-    dataset: PolicyDataset,
-) -> tuple[pd.DataFrame, dict[str, float]]:
-    """Calcule les résidus de Pearson r_i^P et de déviance r_i^D du GLM de Poisson."""
-    y = np.asarray(dataset.column_array("claim_number"), dtype=np.float64)
-    mu = np.maximum(np.asarray(fitted.predict(dataset), dtype=np.float64), 1e-12)
-    r_p = (y - mu) / np.sqrt(mu)
-    pos = y > 0.0
-    ylogy = np.zeros_like(y)
-    ylogy[pos] = y[pos] * np.log(y[pos] / mu[pos])
-    unit_dev = np.maximum(2.0 * (ylogy - (y - mu)), 0.0)
-    r_d = np.sign(y - mu) * np.sqrt(unit_dev)
-
-    def _stats(r: np.ndarray) -> dict[str, float]:
-        return {
-            "Moyenne": float(np.mean(r)),
-            "Écart-type": float(np.std(r, ddof=1)),
-            "Min": float(np.min(r)),
-            "Q1": float(np.quantile(r, 0.25)),
-            "Médiane": float(np.median(r)),
-            "Q3": float(np.quantile(r, 0.75)),
-            "Max": float(np.max(r)),
-            "Somme des carrés": float(np.sum(r**2)),
-            "% |r| > 2": float(np.mean(np.abs(r) > 2.0) * 100.0),
-            "% |r| > 3": float(np.mean(np.abs(r) > 3.0) * 100.0),
-        }
-
-    table = pd.DataFrame(
-        {"Résidus de Pearson r_i^P": _stats(r_p), "Résidus de déviance r_i^D": _stats(r_d)}
-    ).T
-    diag = fitted.diagnostics_summary()
-    df_resid = max(float(diag["df_resid"]), 1.0)
-    extra = {
-        "pearson_chi2": float(np.sum(r_p**2)),
-        "deviance": float(np.sum(r_d**2)),
-        "phi_pearson": float(np.sum(r_p**2) / df_resid),
-        "phi_deviance": float(np.sum(r_d**2) / df_resid),
-        "df_resid": df_resid,
-        "r_pearson": r_p,
-        "r_deviance": r_d,
-        "y": y,
-        "mu": mu,
-    }
-    return table, extra
 
 
 def _plot_sequential_selection(summary_df: pd.DataFrame, path: Path) -> None:
@@ -812,21 +743,20 @@ def main() -> None:
         f"(train = {raw_train_ds.size():,}, game = {raw_game_ds.size():,})"
     )
 
-    # Prétraitement sans fuite de données calibré uniquement sur train_ds
-    capper = DriverAgeCapper(18, 80).fit(raw_train_ds)
-    train_capped = capper.transform_dataset(raw_train_ds)
-
-    harmonizer = CategoryHarmonizer(min_exposure=100.0).fit(train_capped)
-    train_harmonized = harmonizer.transform_dataset(train_capped)
-
-    imputer = MissingValueImputer().fit(train_harmonized)
-    train_ds = imputer.transform_dataset(train_harmonized)
+    # Prétraitement sans fuite de données calibré uniquement sur train_ds (chaîne standard unifiée à 5 étapes)
+    fitted_transformers = []
+    train_ds = raw_train_ds
+    for tr in _transformers():
+        ftr = tr.fit(train_ds)
+        fitted_transformers.append(ftr)
+        train_ds = ftr.transform_dataset(train_ds)
+    imputer = next(ftr for ftr in fitted_transformers if isinstance(ftr, MissingValueImputer))
 
     n_obs = float(train_ds.size())
     n_missing_ycf = int(np.sum(train_ds.column_array("flg_missing_ycf")))
     print(
-        f"Prétraitement appliqué sur train_ds : écrêtage âge [18, 80], "
-        f"harmonisation catégorielle (seuil 100 AP), imputation médiane "
+        f"Prétraitement appliqué sur train_ds : écrêtage âge [18, 80], écrêtage quantiles, "
+        f"plafonnement véhicule <= 25 ans, harmonisation catégorielle (seuil 100 AP), imputation médiane "
         f"(années sans sinistre = {imputer.median_claim_free_years:.1f} ans, "
         f"âge second conducteur = {imputer.median_young_driver_age:.1f} ans)."
     )
@@ -835,75 +765,27 @@ def main() -> None:
         f"({n_missing_ycf / n_obs * 100.0:.2f} %) - ajouté comme effet principal dès la Phase 2."
     )
     print(
-        "Validation croisée : DriverAgeCapper(18, 80) -> CategoryHarmonizer(100 AP) -> "
-        "MissingValueImputer ré-ajustés dans chaque pli sur raw_train_ds (zéro fuite)."
+        "Validation croisée : chaîne standard à 5 transformateurs ré-ajustés dans chaque pli "
+        "sur raw_train_ds (zéro fuite, cache OOF partagé)."
     )
 
-    # Définition des 7 spécifications (6 séquentielles + modèle final épuré)
+    # Définition des 7 spécifications (M0 + 6 spécifications GLM partagées avec run_frequency_glm_phases.py)
+    phase_models = _glm_phase_models()
+    descriptions = {
+        "M1": "Phase 1 : Conducteur + Véhicule linéaire",
+        "M1_quad": "Phase 1 + Âge du conducteur quadratique",
+        "M2": "Phase 2 : Ajout Contrat + Historique (+ flg_missing_ycf) + Année",
+        "M3": "Phase 3 : Ajout Géographie (code postal 2 chiffres)",
+        "M3_inter": "Phase 3 + Interactions métier et structurelles",
+        "M_final": "Modèle final épuré : sélection & regroupement des modalités",
+    }
     specifications: list[tuple[str, str, Any]] = [
         (
             "M0",
             "Modèle nul homogène (exposition seule)",
             BaselineExposureFrequencyModel(phase=ModelingPhase.PHASE_1_DRIVER_VEHICLE),
         ),
-        (
-            "M1",
-            "Phase 1 : Conducteur + Véhicule linéaire",
-            PoissonGLMFrequencyModel(
-                phase=ModelingPhase.PHASE_1_DRIVER_VEHICLE,
-                include_quadratic_age=False,
-                include_risk_year=False,
-            ),
-        ),
-        (
-            "M1_quad",
-            "Phase 1 + Âge du conducteur quadratique",
-            PoissonGLMFrequencyModel(
-                phase=ModelingPhase.PHASE_1_DRIVER_VEHICLE,
-                include_quadratic_age=True,
-                include_risk_year=False,
-            ),
-        ),
-        (
-            "M2",
-            "Phase 2 : Ajout Contrat + Historique (+ flg_missing_ycf) + Année",
-            PoissonGLMFrequencyModel(
-                phase=ModelingPhase.PHASE_2_CONTRACT_HISTORY,
-                include_quadratic_age=True,
-                include_risk_year=True,
-            ),
-        ),
-        (
-            "M3",
-            "Phase 3 : Ajout Géographie (code postal 2 chiffres)",
-            PoissonGLMFrequencyModel(
-                phase=ModelingPhase.PHASE_3_GEOGRAPHIC,
-                include_quadratic_age=True,
-                include_risk_year=True,
-            ),
-        ),
-        (
-            "M3_inter",
-            "Phase 3 + Interactions métier et structurelles",
-            PoissonGLMFrequencyModel(
-                phase=ModelingPhase.PHASE_3_GEOGRAPHIC,
-                include_quadratic_age=True,
-                include_risk_year=True,
-                include_interactions=True,
-            ),
-        ),
-        (
-            "M_final",
-            "Modèle final épuré : sélection & regroupement des modalités",
-            PoissonGLMFrequencyModel(
-                phase=ModelingPhase.PHASE_3_GEOGRAPHIC,
-                features=M_FINAL_FEATURES,
-                include_quadratic_age=True,
-                include_risk_year=True,
-                interaction_terms=(("driv_m_age", "veh_age"),),
-                kept_category_levels=M_FINAL_KEPT_LEVELS,
-            ),
-        ),
+        *((code, descriptions[code], spec) for code, spec in phase_models.items()),
     ]
 
     fitted_models: dict[str, Any] = {}
@@ -911,14 +793,27 @@ def main() -> None:
     m0_diag_store: dict[str, float] = {}
 
     print(f"\n1. AJUSTEMENT DES {len(specifications)} MODÈLES ET VALIDATION CROISÉE À 5 PLIS...")
+    prepared_folds = prepare_cv_folds(
+        raw_train_ds,
+        n_splits=5,
+        transformers=_transformers(),
+        strategy="stratified_kfold",
+        random_state=42,
+    )
+    cache_dir = resolve_oof_cache_dir(out_dir)
     for code, label, spec in specifications:
         fitted = spec.fit(train_ds)
-        cv_report = cross_validate_model(
+        model_key = "M_final" if code == "M_final" else f"GLM_{code}"
+        cv_report = cached_cross_validate(
             spec,
             raw_train_ds,
+            cache_dir=cache_dir,
+            model_key=model_key,
             n_splits=5,
-            transformers=_make_cv_transformers(),
+            transformers=_transformers(),
             strategy="stratified_kfold",
+            random_state=42,
+            prepared_folds=prepared_folds,
         )
         fitted_models[code] = fitted
         print(f"   - {code:<9} ajusté (CV 5 plis : déviance moyenne = {cv_report.mean_score:.6f})")
@@ -937,7 +832,7 @@ def main() -> None:
                 "Déviance totale": float(diag["deviance"]),
                 "Déviance moyenne": float(diag["mean_deviance"]),
                 "AIC": float(diag["aic"]),
-                "AICC": _aicc(float(diag["aic"]), float(diag["n_params"]), n_obs),
+                "AICC": float(diag["aicc"]),
                 "BIC": float(diag["bic"]),
                 "Dispersion phi_P": float(diag["phi_pearson"]),
                 "Déviance 5-Fold CV": float(cv_report.mean_score),
@@ -1006,13 +901,16 @@ def main() -> None:
     # 3. Test individuel de chaque interaction candidate au-dessus de M3
     # Note : veh_years_claim_free x flg_missing_ycf n'est plus testée, car strictement colinéaire
     # à l'effet principal flg_missing_ycf (veh_years_claim_free = constante imputée si flg = 1).
-    candidate_interactions: list[tuple[str, tuple[str, str]]] = [
-        ("Borne d'âge : driv_m_age * flg_driv_m_age", ("driv_m_age", "flg_driv_m_age")),
-        ("Jeune conducteur x Puissance : driv_m_age * veh_power", ("driv_m_age", "veh_power")),
-        ("Âge conducteur x Âge véhicule : driv_m_age * veh_age", ("driv_m_age", "veh_age")),
-        ("Utilitaire x Usage pro : veh_type[van] * veh_use[pro]", ("veh_type", "veh_use")),
-        ("Jeunes < 25 ans x COVID 2021 : u25 * year_2021", ("driv_m_age", "admi_risk_year")),
-    ]
+    interaction_labels = (
+        "Borne d'âge : driv_m_age * flg_driv_m_age",
+        "Jeune conducteur x Puissance : driv_m_age * veh_power",
+        "Âge conducteur x Âge véhicule : driv_m_age * veh_age",
+        "Utilitaire x Usage pro : veh_type[van] * veh_use[pro]",
+        "Jeunes < 25 ans x COVID 2021 : u25 * year_2021",
+    )
+    candidate_interactions: list[tuple[str, tuple[str, str]]] = list(
+        zip(interaction_labels, CANDIDATE_INTERACTIONS)
+    )
     m3_fitted: PoissonGLMFrequencyModel = fitted_models["M3"]
     inter_rows: list[dict[str, Any]] = []
 
@@ -1053,7 +951,7 @@ def main() -> None:
     # 4. Construction du modèle final M_final : spécification retenue
     final_model: PoissonGLMFrequencyModel = fitted_models["M_final"]
     final_diag = final_model.diagnostics_summary()
-    merged = final_model._backend["merged_category_levels"] if final_model._backend is not None else {}
+    merged = final_diag["merged_category_levels"]
     print("\n" + "-" * 100)
     print("MODÈLE FINAL ÉPURÉ M_final (SÉLECTION DES VARIABLES & REGROUPEMENT DES MODALITÉS)")
     print("-" * 100)
@@ -1094,7 +992,7 @@ def main() -> None:
     print(f"Modalités de référence (base_levels)     : {final_diag['base_levels']}")
 
     # 6. Résidus de Pearson et de déviance du modèle final
-    resid_table, resid_extra = _residuals_summary(final_model, train_ds)
+    resid_table, resid_extra = final_model.residuals_summary(train_ds)
     print("\n" + "-" * 100)
     print("RÉSIDUS DE PEARSON r_i^P ET DE DÉVIANCE r_i^D DU MODÈLE FINAL M_final")
     print("-" * 100)
@@ -1127,6 +1025,7 @@ def main() -> None:
     nested_df.to_csv(out_dir / "tests_emboites_glm.csv", sep=";", index=False, encoding="utf-8")
     inter_df.to_csv(out_dir / "tests_interactions_glm.csv", sep=";", index=False, encoding="utf-8")
     rel_df.to_csv(out_dir / "relativites_m_final_glm.csv", sep=";", index=False, encoding="utf-8")
+    resid_table.to_csv(out_dir / "residus_m_final_glm.csv", sep=";", index=True, index_label="type_residu", encoding="utf-8")
 
     fig1_path = out_dir / "fig_glm_selection_sequentielle.png"
     fig2_path = out_dir / "fig_glm_relativites_et_interactions.png"

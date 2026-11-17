@@ -18,9 +18,12 @@ from .base import ActuarialModel, FrequencyModel, SeverityModel
 
 __all__ = [
     "CrossValidationReport",
+    "build_cv_report",
+    "cross_validate_frequency_with_oof",
     "cross_validate_model",
     "evaluate_temporal_stability",
     "out_of_fold_predictions",
+    "prepare_cv_folds",
 ]
 
 _VALID_CV_STRATEGIES: frozenset[str] = frozenset({"stratified_kfold", "forward_temporal"})
@@ -161,41 +164,15 @@ def _build_forward_temporal_folds(
     return folds
 
 
-def cross_validate_model(
-    model: ActuarialModel,
+def _validate_cv_params(
     dataset: PolicyDataset,
-    n_splits: int = 5,
-    transformers: Sequence[FeatureTransformer] = (),
-    strategy: str = "stratified_kfold",
-    *,
-    n_folds: Optional[int] = None,
-    random_state: Optional[int] = 42,
-) -> CrossValidationReport:
-    """Évalue un modèle par validation croisée K-fold stratifiée ou temporelle.
-
-    Les transformateurs passés dans ``transformers`` sont ajustés uniquement à l'intérieur
-    de chaque pli d'entraînement avant de transformer le pli d'entraînement et le pli de
-    validation, afin d'éviter toute fuite de données.
-
-    Args:
-        model: Modèle actuariel à évaluer.
-        dataset: Jeu de données d'entraînement non vide.
-        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
-        transformers: Séquence de transformateurs à ajuster dans chaque pli.
-        strategy: ``"stratified_kfold"`` ou ``"forward_temporal"``.
-        n_folds: Alias optionnel pour ``n_splits``.
-        random_state: Graine aléatoire (>= 0 ou None).
-
-    Returns:
-        Objet CrossValidationReport contenant les déviances par pli.
-
-    Raises:
-        TypeError: Si un argument n'a pas le type attendu.
-        EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si ``n_splits``, ``random_state`` ou ``strategy`` est invalide.
-    """
-    if not isinstance(model, ActuarialModel):
-        raise TypeError(f"model must be an ActuarialModel, got {type(model).__name__}")
+    n_splits: int,
+    n_folds: Optional[int],
+    transformers: Sequence[FeatureTransformer],
+    strategy: str,
+    random_state: Optional[int],
+) -> int:
+    """Valide les arguments communs de découpage de validation croisée et renvoie le nombre de plis."""
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:
@@ -218,30 +195,135 @@ def cross_validate_model(
     for t in transformers:
         if not isinstance(t, FeatureTransformer):
             raise TypeError(f"Every transformer must be a FeatureTransformer, got {type(t).__name__}.")
+    return splits
 
+
+def prepare_cv_folds(
+    dataset: PolicyDataset,
+    n_splits: int = 5,
+    transformers: Sequence[FeatureTransformer] = (),
+    strategy: str = "stratified_kfold",
+    *,
+    n_folds: Optional[int] = None,
+    random_state: Optional[int] = 42,
+    ensure_claim_in_train: bool = True,
+) -> tuple[tuple[PolicyDataset, PolicyDataset, list[int]], ...]:
+    """Prépare et transforme les plis de validation croisée une fois pour réutilisation.
+
+    Les transformateurs de ``transformers`` restent ajustés uniquement sur le pli
+    d'entraînement de chaque pli afin de garantir l'absence de fuite de données.
+
+    Args:
+        dataset: Jeu de données d'entraînement non vide.
+        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
+        transformers: Séquence de transformateurs à ajuster dans chaque pli.
+        strategy: ``"stratified_kfold"`` ou ``"forward_temporal"``.
+        n_folds: Alias optionnel pour ``n_splits``.
+        random_state: Graine aléatoire (>= 0 ou None).
+        ensure_claim_in_train: Assure qu'un pli d'entraînement possède au moins un sinistre.
+
+    Returns:
+        Tuple de plis préparés ``(train_fold, val_fold, val_idx)``.
+    """
+    splits = _validate_cv_params(dataset, n_splits, n_folds, transformers, strategy, random_state)
     if strategy == "stratified_kfold":
         folds = _build_stratified_folds(dataset, splits, random_state)
     else:
         folds = _build_forward_temporal_folds(dataset, splits)
 
-    all_counts = dataset.column_array("claim_number")
-    all_pos_idx = np.flatnonzero(all_counts > 0.0).tolist()
+    all_counts = dataset.column_array("claim_number") if ensure_claim_in_train else None
+    all_pos_idx = np.flatnonzero(all_counts > 0.0).tolist() if all_counts is not None else []
 
-    fold_scores: list[float] = []
-
+    prepared: list[tuple[PolicyDataset, PolicyDataset, list[int]]] = []
     for train_idx, val_idx in folds:
-        # S'assure que chaque pli d'entraînement contient au moins un sinistre sur les très petits jeux
-        if all_pos_idx and not any(all_counts[i] > 0.0 for i in train_idx):
+        if all_counts is not None and all_pos_idx and not any(all_counts[i] > 0.0 for i in train_idx):
             train_idx = sorted({*train_idx, int(all_pos_idx[0])})
         train_fold = dataset.subset_by_indices(train_idx)
         val_fold = dataset.subset_by_indices(val_idx)
-
-        # Ajustement des transformateurs uniquement sur le pli d'entraînement
         for transformer in transformers:
             fitted_transformer = transformer.fit(train_fold)
             train_fold = fitted_transformer.transform_dataset(train_fold)
             val_fold = fitted_transformer.transform_dataset(val_fold)
+        prepared.append((train_fold, val_fold, list(val_idx)))
+    return tuple(prepared)
 
+
+def _validate_prepared_folds(
+    prepared_folds: Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]],
+) -> Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]:
+    """Vérifie la structure d'une séquence de plis pré-transformés."""
+    if isinstance(prepared_folds, (str, bytes)) or not isinstance(prepared_folds, Sequence):
+        raise TypeError("prepared_folds must be a non-empty Sequence of (train_fold, val_fold, val_idx).")
+    if len(prepared_folds) == 0:
+        raise ValueError("prepared_folds must not be empty.")
+    for item in prepared_folds:
+        if not isinstance(item, tuple) or len(item) != 3:
+            raise TypeError("Each entry in prepared_folds must be a 3-tuple (train_fold, val_fold, val_idx).")
+        tr_ds, va_ds, _ = item
+        if not isinstance(tr_ds, PolicyDataset) or not isinstance(va_ds, PolicyDataset):
+            raise TypeError("Each prepared fold must hold PolicyDataset instances.")
+    return prepared_folds
+
+
+def cross_validate_model(
+    model: ActuarialModel,
+    dataset: PolicyDataset,
+    n_splits: int = 5,
+    transformers: Sequence[FeatureTransformer] = (),
+    strategy: str = "stratified_kfold",
+    *,
+    n_folds: Optional[int] = None,
+    random_state: Optional[int] = 42,
+    prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
+) -> CrossValidationReport:
+    """Évalue un modèle par validation croisée K-fold stratifiée ou temporelle.
+
+    Les transformateurs passés dans ``transformers`` sont ajustés uniquement à l'intérieur
+    de chaque pli d'entraînement avant de transformer le pli d'entraînement et le pli de
+    validation, afin d'éviter toute fuite de données.
+
+    Args:
+        model: Modèle actuariel à évaluer.
+        dataset: Jeu de données d'entraînement non vide.
+        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
+        transformers: Séquence de transformateurs à ajuster dans chaque pli.
+        strategy: ``"stratified_kfold"`` ou ``"forward_temporal"``.
+        n_folds: Alias optionnel pour ``n_splits``.
+        random_state: Graine aléatoire (>= 0 ou None).
+        prepared_folds: Plis déjà découpés et transformés via ``prepare_cv_folds``.
+
+    Returns:
+        Objet CrossValidationReport contenant les déviances par pli.
+
+    Raises:
+        TypeError: Si un argument n'a pas le type attendu.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si ``n_splits``, ``random_state`` ou ``strategy`` est invalide.
+    """
+    if not isinstance(model, ActuarialModel):
+        raise TypeError(f"model must be an ActuarialModel, got {type(model).__name__}")
+    if prepared_folds is None:
+        fold_pairs = prepare_cv_folds(
+            dataset,
+            n_splits=n_splits,
+            transformers=transformers,
+            strategy=strategy,
+            n_folds=n_folds,
+            random_state=random_state,
+            ensure_claim_in_train=True,
+        )
+    else:
+        if not isinstance(dataset, PolicyDataset):
+            raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+        if dataset.size() == 0:
+            raise EmptyDatasetError("Cannot cross-validate a model on an empty PolicyDataset.")
+        if not isinstance(strategy, str) or strategy not in _VALID_CV_STRATEGIES:
+            raise ValueError(f"strategy must be one of {sorted(_VALID_CV_STRATEGIES)}, got {strategy!r}.")
+        fold_pairs = _validate_prepared_folds(prepared_folds)
+
+    fold_scores: list[float] = []
+
+    for train_fold, val_fold, _ in fold_pairs:
         fitted_model = model.fit(train_fold)
 
         if isinstance(fitted_model, SeverityModel):
@@ -259,10 +341,18 @@ def cross_validate_model(
 
         fold_scores.append(float(dev_score))
 
-    scores_tuple = tuple(fold_scores)
+    return build_cv_report(fold_scores, strategy=strategy)
+
+
+def build_cv_report(
+    fold_scores: Sequence[float],
+    *,
+    strategy: str = "stratified_kfold",
+) -> CrossValidationReport:
+    """Construit et contrôle un ``CrossValidationReport`` à partir des déviances par pli."""
+    scores_tuple = tuple(float(s) for s in fold_scores)
     mean_s = math.fsum(scores_tuple) / len(scores_tuple)
     std_s = 0.0 if len(set(scores_tuple)) == 1 else float(np.std(scores_tuple, ddof=0))
-
     report = CrossValidationReport(
         fold_scores=scores_tuple,
         mean_score=float(mean_s),
@@ -390,6 +480,7 @@ def out_of_fold_predictions(
     transformers: Sequence[FeatureTransformer] = (),
     *,
     random_state: Optional[int] = 42,
+    prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Prédit chaque police par le modèle ajusté sans elle (validation croisée).
 
@@ -402,6 +493,7 @@ def out_of_fold_predictions(
         n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
         transformers: Transformateurs à ajuster dans chaque pli.
         random_state: Graine des plis.
+        prepared_folds: Plis pré-découpés et transformés via ``prepare_cv_folds``.
 
     Returns:
         Couple (prédictions, numéro du pli) en lecture seule, dans l'ordre de ``dataset``.
@@ -417,20 +509,68 @@ def out_of_fold_predictions(
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:
         raise EmptyDatasetError("Cannot predict out of fold on an empty PolicyDataset.")
-    if not _is_int(n_splits) or n_splits < 2 or n_splits > dataset.size():
-        raise ValueError(f"n_splits must be an int in [2, {dataset.size()}], got {n_splits!r}.")
+    if prepared_folds is None:
+        fold_pairs = prepare_cv_folds(
+            dataset,
+            n_splits=n_splits,
+            transformers=transformers,
+            strategy="stratified_kfold",
+            random_state=random_state,
+            ensure_claim_in_train=False,
+        )
+    else:
+        fold_pairs = _validate_prepared_folds(prepared_folds)
     preds = np.full(dataset.size(), np.nan)
     fold_id = np.full(dataset.size(), -1, dtype=np.int64)
-    for k, (train_idx, val_idx) in enumerate(_build_stratified_folds(dataset, n_splits, random_state)):
-        train_fold = dataset.subset_by_indices(train_idx)
-        val_fold = dataset.subset_by_indices(val_idx)
-        for transformer in transformers:
-            fitted_transformer = transformer.fit(train_fold)
-            train_fold = fitted_transformer.transform_dataset(train_fold)
-            val_fold = fitted_transformer.transform_dataset(val_fold)
+    for k, (train_fold, val_fold, val_idx) in enumerate(fold_pairs):
         preds[val_idx] = model.fit(train_fold).predict(val_fold)
         fold_id[val_idx] = k
     assert np.all(np.isfinite(preds)) and np.all(fold_id >= 0), "every policy must be predicted exactly once"
     preds.setflags(write=False)
     fold_id.setflags(write=False)
     return preds, fold_id
+
+
+def cross_validate_frequency_with_oof(
+    model: FrequencyModel,
+    dataset: PolicyDataset,
+    n_splits: int = 5,
+    transformers: Sequence[FeatureTransformer] = (),
+    *,
+    random_state: Optional[int] = 42,
+    prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
+) -> tuple[CrossValidationReport, np.ndarray, np.ndarray]:
+    """Calcule en une seule passe par pli le rapport de CV et les prédictions hors pli."""
+    if not isinstance(model, FrequencyModel):
+        raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot cross-validate a model on an empty PolicyDataset.")
+    if prepared_folds is None:
+        fold_pairs = prepare_cv_folds(
+            dataset,
+            n_splits=n_splits,
+            transformers=transformers,
+            strategy="stratified_kfold",
+            random_state=random_state,
+            ensure_claim_in_train=True,
+        )
+    else:
+        fold_pairs = _validate_prepared_folds(prepared_folds)
+
+    preds = np.full(dataset.size(), np.nan)
+    fold_id = np.full(dataset.size(), -1, dtype=np.int64)
+    fold_scores: list[float] = []
+    for k, (train_fold, val_fold, val_idx) in enumerate(fold_pairs):
+        fitted_model = model.fit(train_fold)
+        fold_preds = fitted_model.predict(val_fold)
+        preds[val_idx] = fold_preds
+        fold_id[val_idx] = k
+        y_obs = fitted_model._claim_counts(val_fold)
+        fold_scores.append(float(_poisson_deviance(y_obs, fold_preds)))
+
+    assert np.all(np.isfinite(preds)) and np.all(fold_id >= 0), "every policy must be predicted exactly once"
+    preds.setflags(write=False)
+    fold_id.setflags(write=False)
+    return build_cv_report(fold_scores, strategy="stratified_kfold"), preds, fold_id

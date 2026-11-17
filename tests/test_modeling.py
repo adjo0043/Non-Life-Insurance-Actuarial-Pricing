@@ -331,10 +331,19 @@ def test_poisson_glm_diagnostics_relativities_and_nested_comparison(
         "cameron_trivedi_nb1",
         "cameron_trivedi_nb2",
         "base_levels",
+        "aicc",
+        "merged_category_levels",
+        "solver_used",
     ):
         assert key in diag
     assert len(diag["cameron_trivedi_nb1"]) == 4
     assert len(diag["cameron_trivedi_nb2"]) == 4
+    assert diag["solver_used"] in {"statsmodels_irls", "penalized_irls_fallback"}
+
+    resid_tbl, resid_extra = m3_inter.residuals_summary(train_ds)
+    assert list(resid_tbl.index) == ["Résidus de Pearson r_i^P", "Résidus de déviance r_i^D"]
+    assert resid_extra["r_pearson"].shape == (train_ds.size(),)
+    assert math.isclose(resid_extra["deviance"], diag["deviance"], rel_tol=1e-9)
 
     nested = m1.compare_nested(m3_inter)
     for k in (
@@ -381,6 +390,9 @@ def test_poisson_glm_diagnostics_relativities_and_nested_comparison(
     ).fit(train_ds)
     assert m_grouped.is_fitted and m_grouped._rep_ok()
     assert m_grouped.kept_category_levels == {"veh_fuel": ("petrol",), "veh_use": ("professional",)}
+    m_grouped_diag = m_grouped.diagnostics_summary()
+    assert isinstance(m_grouped_diag["merged_category_levels"], dict)
+    assert "veh_fuel" in m_grouped_diag["merged_category_levels"]
     grouped_preds = m_grouped.predict(unseen_ds)
     assert grouped_preds.shape == (2,)
     assert np.all(np.isfinite(grouped_preds)) and np.all(grouped_preds > 0.0)

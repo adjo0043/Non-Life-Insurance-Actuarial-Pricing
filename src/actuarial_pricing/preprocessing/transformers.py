@@ -93,6 +93,47 @@ class FeatureTransformer(ABC):
         assert fitted._rep_ok(), f"{type(self).__name__} rep invariant violated after fit()."
         return fitted
 
+    def _validate_transform_dataset(self, dataset: PolicyDataset) -> None:
+        """Valide l'état du transformateur et du jeu de données avant transformation."""
+        if not self._is_fitted:
+            raise UnfittedModelError(
+                f"{type(self).__name__} must be fitted via fit() before calling transform_dataset()."
+            )
+        if not isinstance(dataset, PolicyDataset):
+            raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+        if dataset.size() == 0:
+            raise EmptyDatasetError("Cannot transform an empty PolicyDataset.")
+        assert self._rep_ok(), f"{type(self).__name__} rep invariant violated prior to transform_dataset()."
+
+    def _build_transformed_dataset(
+        self,
+        source: PolicyDataset,
+        records: list[PolicyRecord],
+        modified_cols: Mapping[str, np.ndarray],
+        extra_indicators: Optional[Mapping[str, Optional[np.ndarray]]] = None,
+    ) -> PolicyDataset:
+        """Construit le jeu transformé en propageant les colonnes non modifiées et les indicateurs."""
+        pre_missing_ycf = source._col_cache.get("flg_missing_ycf")
+        if pre_missing_ycf is None:
+            source.column_array("flg_missing_ycf")
+            pre_missing_ycf = source._col_cache["flg_missing_ycf"]
+        result = PolicyDataset._from_trusted(records, id_set=source._id_set, check_rep=False)
+        result._propagate_unchanged_from(source, frozenset(modified_cols))
+        for col, arr in modified_cols.items():
+            out_arr = np.array(arr, copy=True) if (arr.base is not None or arr is source._col_cache.get(col)) else np.asarray(arr)
+            out_arr.flags.writeable = False
+            result._col_cache[col] = out_arr
+        result._col_cache["flg_missing_ycf"] = pre_missing_ycf
+        if extra_indicators:
+            for col, ind_arr in extra_indicators.items():
+                if ind_arr is not None:
+                    if ind_arr.flags.writeable:
+                        ind_arr = np.array(ind_arr, copy=True)
+                        ind_arr.flags.writeable = False
+                    result._col_cache[col] = ind_arr
+        assert self._rep_ok(), f"{type(self).__name__} rep invariant violated after transform_dataset()."
+        return result
+
     def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
         """Applique la transformation à toutes les polices d'un jeu de données.
 
@@ -107,21 +148,13 @@ class FeatureTransformer(ABC):
             TypeError: Si dataset n'est pas un PolicyDataset.
             EmptyDatasetError: Si le jeu de données est vide.
         """
-        if not self._is_fitted:
-            raise UnfittedModelError(
-                f"{type(self).__name__} must be fitted via fit() before calling transform_dataset()."
-            )
-        if not isinstance(dataset, PolicyDataset):
-            raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
-        if dataset.size() == 0:
-            raise EmptyDatasetError("Cannot transform an empty PolicyDataset.")
-        assert self._rep_ok(), f"{type(self).__name__} rep invariant violated prior to transform_dataset()."
+        self._validate_transform_dataset(dataset)
         pre_missing_ycf = np.array(dataset.column_array("flg_missing_ycf"), dtype=np.float64, copy=True)
         pre_missing_ycf.flags.writeable = False
         pre_flg_driv_age = dataset._col_cache.get("flg_driv_m_age")
         pre_flg_veh_age = dataset._col_cache.get("flg_veh_age")
         transformed_records = [self.transform_record(record) for record in dataset]
-        result = PolicyDataset._from_trusted(transformed_records)
+        result = PolicyDataset._from_trusted(transformed_records, id_set=dataset._id_set, check_rep=False)
         result._col_cache["flg_missing_ycf"] = pre_missing_ycf
         if pre_flg_driv_age is not None:
             result._col_cache["flg_driv_m_age"] = pre_flg_driv_age
@@ -202,12 +235,32 @@ class UpperBoundCapper(FeatureTransformer):
         Returns:
             Nouveau PolicyDataset plafonné.
         """
-        pre_flg_veh = dataset._col_cache.get("flg_veh_age")
+        self._validate_transform_dataset(dataset)
+        veh_cap = int(self.bounds.get("veh_age", VEHICLE_AGE_CAP))
+        pre_flg_veh = dataset._col_cache.get("flg_veh_age") if veh_cap == VEHICLE_AGE_CAP else None
         if pre_flg_veh is None:
-            pre_flg_veh = extract_flg_veh_age(dataset)
-        result = super().transform_dataset(dataset)
-        result._col_cache["flg_veh_age"] = pre_flg_veh
-        return result
+            pre_flg_veh = extract_flg_veh_age(dataset, max_veh_age=veh_cap)
+        src_records = dataset._records
+        n = len(src_records)
+        changed_mask = np.zeros(n, dtype=bool)
+        modified_cols: dict[str, np.ndarray] = {}
+        for feature, bound in self.bounds.items():
+            arr = dataset.column_array(feature)
+            feat_changed = arr > bound
+            if bool(np.any(feat_changed)):
+                changed_mask |= feat_changed
+                modified_cols[feature] = np.minimum(arr, bound).astype(np.int64, copy=False)
+        records = list(src_records)
+        if bool(np.any(changed_mask)):
+            tr_rec = self.transform_record
+            for idx in np.flatnonzero(changed_mask).tolist():
+                records[idx] = tr_rec(src_records[idx])
+        return self._build_transformed_dataset(
+            dataset,
+            records,
+            modified_cols,
+            extra_indicators={"flg_veh_age": pre_flg_veh},
+        )
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
         """Renvoie la police avec ses variables ramenées sous leur borne.
@@ -293,6 +346,36 @@ class QuantileClipper(FeatureTransformer):
             bounds[feature] = (float(np.quantile(values, self.lower)), float(np.quantile(values, self.upper)))
         return dataclasses.replace(self, _bounds=MappingProxyType(bounds), _is_fitted=True)
 
+    def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
+        """Ramène les caractéristiques du véhicule entre les quantiles appris.
+
+        Args:
+            dataset: Jeu de données non vide à transformer.
+
+        Returns:
+            Nouveau PolicyDataset écrêté aux quantiles.
+        """
+        self._validate_transform_dataset(dataset)
+        src_records = dataset._records
+        n = len(src_records)
+        changed_mask = np.zeros(n, dtype=bool)
+        modified_cols: dict[str, np.ndarray] = {}
+        for feature, (lo, hi) in self.bounds.items():
+            arr = dataset.column_array(feature)
+            finite = np.isfinite(arr)
+            below = finite & (arr < lo)
+            above = finite & (arr > hi)
+            feat_changed = below | above
+            if bool(np.any(feat_changed)):
+                changed_mask |= feat_changed
+                modified_cols[feature] = np.where(below, lo, np.where(above, hi, arr))
+        records = list(src_records)
+        if bool(np.any(changed_mask)):
+            tr_rec = self.transform_record
+            for idx in np.flatnonzero(changed_mask).tolist():
+                records[idx] = tr_rec(src_records[idx])
+        return self._build_transformed_dataset(dataset, records, modified_cols)
+
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
         """Renvoie la police avec ses caractéristiques ramenées entre les bornes apprises.
 
@@ -341,17 +424,43 @@ class DriverAgeCapper(FeatureTransformer):
         Returns:
             Nouveau PolicyDataset valide avec les âges plafonnés et ``flg_driv_m_age`` tracé.
         """
-        pre_flg = dataset._col_cache.get("flg_driv_m_age")
+        self._validate_transform_dataset(dataset)
+        pre_flg = (
+            dataset._col_cache.get("flg_driv_m_age")
+            if (self.min_age, self.max_age) == DRIVER_AGE_CAPPING_BOUNDS
+            else None
+        )
         if pre_flg is None:
             pre_flg = extract_flg_driv_m_age(dataset, min_age=self.min_age, max_age=self.max_age)
         pre_flg_veh = dataset._col_cache.get("flg_veh_age")
         if pre_flg_veh is None:
             pre_flg_veh = extract_flg_veh_age(dataset)
-        result = super().transform_dataset(dataset)
-        result._col_cache["flg_driv_m_age"] = pre_flg
-        result._col_cache["flg_veh_age"] = pre_flg_veh
-        assert result._rep_ok()
-        return result
+        ages_m = dataset.column_array("driv_m_age")
+        ages_y = dataset.column_array("driv_y_age")
+        lo, hi = self.min_age, self.max_age
+        mask_m = (ages_m < lo) | (ages_m > hi)
+        finite_y = np.isfinite(ages_y)
+        mask_y = finite_y & ((ages_y < lo) | (ages_y > hi))
+        changed_mask = mask_m | mask_y
+        src_records = dataset._records
+        records = list(src_records)
+        modified_cols: dict[str, np.ndarray] = {}
+        if bool(np.any(changed_mask)):
+            tr_rec = self.transform_record
+            for idx in np.flatnonzero(changed_mask).tolist():
+                records[idx] = tr_rec(src_records[idx])
+            if bool(np.any(mask_m)):
+                modified_cols["driv_m_age"] = np.clip(ages_m, lo, hi).astype(np.int64, copy=False)
+            if bool(np.any(mask_y)):
+                modified_cols["driv_y_age"] = np.where(
+                    finite_y, np.clip(ages_y, float(lo), float(hi)), ages_y
+                )
+        return self._build_transformed_dataset(
+            dataset,
+            records,
+            modified_cols,
+            extra_indicators={"flg_driv_m_age": pre_flg, "flg_veh_age": pre_flg_veh},
+        )
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
         """Renvoie une nouvelle police avec les âges des conducteurs ramenés dans [min_age, max_age].
@@ -455,28 +564,28 @@ class CategoryHarmonizer(FeatureTransformer):
         """Relève les modalités suffisamment fréquentes pour la marque, le carburant, le type et l'usage."""
         exposures = dataset.column_array("admi_risk_exposure")
         makes = _select_frequent_categories(
-            [r.vehicle.veh_make for r in dataset],
+            dataset.column_array("veh_make").tolist(),
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
         )
         fuels = _select_frequent_categories(
-            [r.vehicle.veh_fuel for r in dataset],
+            dataset.column_array("veh_fuel").tolist(),
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
         )
         types = _select_frequent_categories(
-            [r.vehicle.veh_type for r in dataset],
+            dataset.column_array("veh_type").tolist(),
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
         )
         uses = _select_frequent_categories(
-            [r.vehicle.veh_use for r in dataset],
+            dataset.column_array("veh_use").tolist(),
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
@@ -490,6 +599,45 @@ class CategoryHarmonizer(FeatureTransformer):
             known_veh_use=uses,
             _is_fitted=True,
         )
+
+    def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
+        """Remplace par lot les modalités véhicule rares ou inconnues par ``"_OTHER_OR_UNSEEN_"``.
+
+        Args:
+            dataset: Jeu de données non vide à harmoniser.
+
+        Returns:
+            Nouveau PolicyDataset dont les modalités inconnues ont été regroupées.
+        """
+        self._validate_transform_dataset(dataset)
+        cat_specs = (
+            ("veh_make", self.known_veh_make),
+            ("veh_fuel", self.known_veh_fuel),
+            ("veh_type", self.known_veh_type),
+            ("veh_use", self.known_veh_use),
+        )
+        src_records = dataset._records
+        n = len(src_records)
+        changed_mask = np.zeros(n, dtype=bool)
+        modified_cols: dict[str, np.ndarray] = {}
+        for col, known in cat_specs:
+            arr = dataset.column_array(col)
+            uniq, inv = np.unique(arr, return_inverse=True)
+            uniq_list = uniq.tolist()
+            unknown_flags = np.array([c not in known for c in uniq_list], dtype=bool)
+            if bool(np.any(unknown_flags)):
+                changed_mask |= unknown_flags[inv]
+                mapped = np.array(
+                    [c if c in known else UNSEEN_CATEGORY_TOKEN for c in uniq_list],
+                    dtype=np.str_,
+                )
+                modified_cols[col] = mapped[inv]
+        records = list(src_records)
+        if bool(np.any(changed_mask)):
+            tr_rec = self.transform_record
+            for idx in np.flatnonzero(changed_mask).tolist():
+                records[idx] = tr_rec(src_records[idx])
+        return self._build_transformed_dataset(dataset, records, modified_cols)
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
         """Remplace toute modalité véhicule rare ou inconnue par ``"_OTHER_OR_UNSEEN_"``.
@@ -606,6 +754,52 @@ class MissingValueImputer(FeatureTransformer):
             fallback_medians=MappingProxyType(fb_medians),
             _is_fitted=True,
         )
+
+    def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
+        """Impute par lot les valeurs manquantes de ``veh_years_claim_free`` et ``driv_y_age``.
+
+        Args:
+            dataset: Jeu de données non vide à imputer.
+
+        Returns:
+            Nouveau PolicyDataset avec les valeurs manquantes complétées.
+        """
+        self._validate_transform_dataset(dataset)
+        assert self.median_claim_free_years is not None
+        assert self.median_young_driver_age is not None
+        imputed_ycf = max(0, int(round(float(self.median_claim_free_years))))
+        lo, hi = DRIVER_AGE_RANGE
+        imputed_ya = min(max(int(round(float(self.median_young_driver_age))), lo), hi)
+
+        ycf = dataset.column_array("veh_years_claim_free")
+        ya = dataset.column_array("driv_y_age")
+        flg = dataset.column_array("driv_y_add_flg")
+
+        ycf_miss = np.isnan(ycf)
+        flg_is_true = flg == 1.0
+        ya_miss = np.isnan(ya)
+        impute_ya = flg_is_true & ya_miss
+        clear_ya = (~flg_is_true) & (~ya_miss)
+        changed_ya = impute_ya | clear_ya
+        changed_mask = ycf_miss | changed_ya
+
+        modified_cols: dict[str, np.ndarray] = {}
+        if bool(np.any(ycf_miss)):
+            modified_cols["veh_years_claim_free"] = np.where(ycf_miss, float(imputed_ycf), ycf)
+        if bool(np.any(changed_ya)):
+            modified_cols["driv_y_age"] = np.where(
+                impute_ya,
+                float(imputed_ya),
+                np.where(clear_ya, np.nan, ya),
+            )
+
+        src_records = dataset._records
+        records = list(src_records)
+        if bool(np.any(changed_mask)):
+            tr_rec = self.transform_record
+            for idx in np.flatnonzero(changed_mask).tolist():
+                records[idx] = tr_rec(src_records[idx])
+        return self._build_transformed_dataset(dataset, records, modified_cols)
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
         """Remplace les valeurs manquantes de ``veh_years_claim_free`` et ``driv_y_age`` par les médianes.

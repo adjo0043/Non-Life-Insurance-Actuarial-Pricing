@@ -1,91 +1,76 @@
 """Audit statistique et visualisation des quatre variables cibles de sinistralité (MD et BI).
 
+S'appuie sur ``PolicyDataset`` et ``actuarial_pricing.analytics`` pour garantir la cohérence
+du parsing, des intervalles de confiance de Poisson (Garwood) et de l'analyse des valeurs extrêmes
+(sévérités indexées au niveau 2024 et masquage de l'IC gaussien lorsque Hill >= 0,5).
+
 Usage :
-    python scripts/eda/inspect_target_claims.py -i Data/sample_auto_ulb.csv -o outputs/audit_targets
+    python scripts/eda/inspect_target_claims.py -i Data/sample_auto_ulb.csv -o outputs/figures_targets_inspect
 """
+
+from __future__ import annotations
 
 import argparse
 import math
 import os
 import sys
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
+from pathlib import Path
 
+import matplotlib
 
-# ==============================================================================
-# 1. FONCTIONS DE RÉPARATION DU SCRIPT R (OPTIONNELLES / AU CAS OÙ)
-# ==============================================================================
-def to_num_scalar(val) -> float:
-    """Équivalent exact de to_num <- function(x) suppressWarnings(as.numeric(x))."""
-    if val is None or (isinstance(val, float) and math.isnan(val)):
-        return np.nan
-    s = str(val).strip()
-    if s in ("", "NA", "na", "N/A", "null", "NULL", "None", "nan"):
-        return np.nan
-    try:
-        return float(s)
-    except ValueError:
-        return np.nan
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_SRC_DIR = _PROJECT_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
-def no_dots_scalar(val) -> float:
-    """Équivalent exact de no_dots <- function(x) to_num(gsub('.', '', x, fixed=TRUE))."""
-    if val is None or (isinstance(val, float) and math.isnan(val)):
-        return np.nan
-    s = str(val).strip().replace(".", "")
-    return to_num_scalar(s)
+from actuarial_pricing import (  # noqa: E402
+    PolicyDataset,
+    compute_hill_estimator,
+    compute_mean_excess,
+    select_extreme_claim_threshold,
+)
+from actuarial_pricing.analytics.exposure import (  # noqa: E402
+    _garwood_interval,
+    severity_inflation_index,
+)
+from actuarial_pricing.domain._parsing import (  # noqa: E402
+    parse_exposure,
+    reduce_to,
+)
 
-
-def reduce_to_scalar(val, limit: float) -> float:
-    """
-    Équivalent exact de reduce_to <- function(x, limit) de data_preprocessing.R :
-    y <- no_dots(x) ; y / 10^pmax(ceiling(log10(y / limit)), 0)
-    Conservé uniquement en secours si --apply-simon-r-fix est activé.
-    """
-    direct = to_num_scalar(val)
-    if not np.isnan(direct) and 0.0 <= direct <= limit:
-        return direct
-    y = no_dots_scalar(val)
-    if np.isnan(y) or y <= 0.0:
-        return 0.0 if y == 0.0 else np.nan
-    power = max(math.ceil(math.log10(y / limit)), 0)
-    return y / (10.0 ** power)
+REFERENCE_YEAR: int = 2024
+MIN_EXCEEDANCES: int = 30
 
 
 def apply_simon_r_preprocessing(df: pd.DataFrame) -> pd.DataFrame:
-    """Applique la correction historique data_preprocessing.R (uniquement si demandé)."""
-    print("[INFO] Application de la correction R (--apply-simon-r-fix activé)...")
+    """Applique la réparation officielle du package (_parsing) aux colonnes d'exposition et coordonnées."""
+    print("[INFO] Application de la correction via actuarial_pricing.domain._parsing (--apply-simon-r-fix)...")
     df = df.copy()
     if "admi_risk_exposure" in df.columns:
-        df["admi_risk_exposure"] = [
-            reduce_to_scalar(v, limit=2.0) for v in df["admi_risk_exposure"]
-        ]
+        df["admi_risk_exposure"] = [parse_exposure(None if pd.isna(v) else str(v)) for v in df["admi_risk_exposure"]]
     if "geo_postcode_lng" in df.columns:
         df["geo_postcode_lng"] = [
-            reduce_to_scalar(v, limit=6.0) for v in df["geo_postcode_lng"]
+            val if (val := reduce_to(None if pd.isna(v) else str(v), limit=6.0)) is not None else np.nan
+            for v in df["geo_postcode_lng"]
         ]
     if "geo_postcode_lat" in df.columns:
         df["geo_postcode_lat"] = [
-            reduce_to_scalar(v, limit=52.0) for v in df["geo_postcode_lat"]
+            val if (val := reduce_to(None if pd.isna(v) else str(v), limit=52.0)) is not None else np.nan
+            for v in df["geo_postcode_lat"]
         ]
     return df
 
 
-def hill_estimator(posit_series: np.ndarray, k: int) -> float:
-    """Calcule l'estimateur de Hill xi_hat sur les k plus grandes valeurs."""
-    s = np.sort(posit_series[posit_series > 0])
-    n = len(s)
-    if n <= k or k < 1:
-        return np.nan
-    log_s = np.log(s)
-    return float(np.mean(log_s[-k:] - log_s[-k - 1]))
-
-
-# ==============================================================================
-# 2. CHARGEMENT DE LA BASE CORRIGÉE ET AUDIT DE PARSING
-# ==============================================================================
-def load_and_prepare_data(filepath: str, apply_r_fix: bool = False) -> pd.DataFrame:
+def load_and_prepare_data(
+    filepath: str,
+    apply_r_fix: bool = False,
+) -> tuple[pd.DataFrame, PolicyDataset]:
+    """Charge le portefeuille via PolicyDataset.from_csv_file et aligne les 4 cibles MD & BI."""
     if not os.path.exists(filepath):
         sys.exit(f"[ERREUR] Fichier introuvable : '{filepath}'")
 
@@ -94,8 +79,13 @@ def load_and_prepare_data(filepath: str, apply_r_fix: bool = False) -> pd.DataFr
     sep = ";" if ";" in header else ","
 
     print("=" * 94)
-    print(f"1. LECTURE DE LA BASE DE DONNÉES ({filepath})")
+    print(f"1. LECTURE DE LA BASE DE DONNÉES VIA POLICYDATASET ({filepath})")
     print("=" * 94)
+
+    dataset = PolicyDataset.from_csv_file(filepath, delimiter=sep)
+    assert dataset._rep_ok()
+    train_ds, game_ds = dataset.split_by_purpose()
+    assert train_ds._rep_ok() and game_ds._rep_ok()
 
     df = pd.read_csv(
         filepath,
@@ -106,12 +96,10 @@ def load_and_prepare_data(filepath: str, apply_r_fix: bool = False) -> pd.DataFr
         keep_default_na=True,
         low_memory=False,
     )
-    print(f"Dimensions totales : {len(df):,} lignes x {df.shape[1]} colonnes.")
-    print(f"Mode correction R : {'ACTIVÉ' if apply_r_fix else 'DÉSACTIVÉ (base déjà corrigée)'}")
+    print(f"Dimensions totales : {len(df):,} lignes x {df.shape[1]} colonnes ({dataset.size():,} polices PolicyDataset).")
+    print(f"Mode correction R : {'ACTIVÉ' if apply_r_fix else 'DÉSACTIVÉ (base validée par PolicyDataset)'}")
 
-    # Gestion transparente de l'alias claim_amt_cut_md <-> claim_amt_cut_tpl_md
     if "claim_amt_cut_md" in df.columns and "claim_amt_cut_tpl_md" not in df.columns:
-        print("[NOTE] Alias détecté : 'claim_amt_cut_md' -> 'claim_amt_cut_tpl_md'")
         df["claim_amt_cut_tpl_md"] = df["claim_amt_cut_md"]
 
     target_cols = [
@@ -124,39 +112,32 @@ def load_and_prepare_data(filepath: str, apply_r_fix: bool = False) -> pd.DataFr
     if missing_cols:
         sys.exit(f"[ERREUR] Colonnes cibles absentes du CSV : {missing_cols}")
 
-    # Contrôle rapide d'intégrité numérique avant conversion
     is_train = df["purpose"].astype(str).str.strip().str.lower() == "train"
     print("\n--- Contrôle d'intégrité numérique sur l'échantillon TRAIN ---")
     print(f"{'Variable':<24} | {'NA bruts':>10} | {'Valeurs non numériques':>24}")
     print("-" * 66)
     for col in ["admi_risk_exposure"] + target_cols:
-        if col not in df.columns:
-            continue
         s_raw = df.loc[is_train, col]
         n_na = int(s_raw.isna().sum())
         s_num = pd.to_numeric(s_raw, errors="coerce")
         n_bad = int((s_raw.notna() & s_num.isna()).sum())
         print(f"{col:<24} | {n_na:>10,} | {n_bad:>24,}")
 
-    # Application optionnelle du correctif R de Simon
     if apply_r_fix:
         df = apply_simon_r_preprocessing(df)
     else:
-        df["admi_risk_exposure"] = pd.to_numeric(df["admi_risk_exposure"], errors="coerce")
+        df["admi_risk_exposure"] = dataset.column_array("admi_risk_exposure")
 
-    # Conversion numérique standard des variables utiles
-    df["admi_risk_year"] = pd.to_numeric(df.get("admi_risk_year"), errors="coerce")
-    df["veh_value"] = pd.to_numeric(df.get("veh_value"), errors="coerce")
+    df["admi_risk_year"] = dataset.column_array("admi_risk_year")
+    df["veh_value"] = dataset.column_array("veh_value")
     for col in target_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    return df
+    return df, train_ds
 
 
-# ==============================================================================
-# 3. ANALYSE STATISTIQUE DES 4 VARIABLES CIBLES SUR TRAIN
-# ==============================================================================
-def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
+def inspect_targets_statistics(df: pd.DataFrame, train_ds: PolicyDataset | None = None) -> pd.DataFrame:
+    """Calcule et affiche les statistiques descriptives des 4 variables cibles sur train."""
     target_cols = [
         "claim_nb_tpl_md",
         "claim_nb_tpl_bi",
@@ -176,6 +157,10 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
 
     df.loc[purpose_s == "game", target_cols] = np.nan
     df_train = df.loc[purpose_s == "train"].copy()
+
+    for col in target_cols:
+        if bool(df_train[col].isna().any()):
+            raise ValueError(f"Target column '{col}' contains unexpected NaN values on train partition.")
 
     for peril, nb_col, amt_col in [
         ("TPL_MD (Matériel)", "claim_nb_tpl_md", "claim_amt_cut_tpl_md"),
@@ -203,7 +188,7 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
         ("Dommages Matériels (claim_nb_tpl_md)", "claim_nb_tpl_md"),
         ("Dommages Corporels (claim_nb_tpl_bi)", "claim_nb_tpl_bi"),
     ]:
-        counts = df_train[col].fillna(0).astype(int)
+        counts = df_train[col].astype(int)
         val_counts = counts.value_counts().sort_index()
         tot_claims = int(counts.sum())
         freq_ann = (tot_claims / total_exp) * 100.0
@@ -214,9 +199,7 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
         lambda_hat = tot_claims / total_exp
         mu_hat = exp * lambda_hat
         valid = mu_hat > 0
-        phi_pearson = float(
-            np.sum(((counts[valid] - mu_hat[valid]) ** 2) / mu_hat[valid]) / (valid.sum() - 1)
-        )
+        phi_pearson = float(np.sum(((counts[valid] - mu_hat[valid]) ** 2) / mu_hat[valid]) / (valid.sum() - 1))
 
         print(f"\n>>> {label} <<<")
         print(
@@ -232,7 +215,7 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
             )
 
     print("\n" + "=" * 94)
-    print("4. DISTRIBUTION DES COÛTS (claim_amt_cut_*) & SÉVÉRITÉS (S_i = C_i / N_i)")
+    print("4. DISTRIBUTION DES COÛTS (claim_amt_cut_*) & SÉVÉRITÉS PONDÉRÉES PAR SINISTRE (S_i = C_i / N_i)")
     print("=" * 94)
 
     for label, nb_col, amt_col in [
@@ -244,29 +227,37 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
         if n_pos == 0:
             continue
 
-        c_i = pos[amt_col].values.astype(float)
-        n_i = pos[nb_col].values.astype(float)
+        c_i = pos[amt_col].to_numpy(dtype=np.float64)
+        n_i = pos[nb_col].to_numpy(dtype=np.float64)
         s_i = c_i / n_i
 
         total_cost = float(c_i.sum())
-        weighted_mean_sev = total_cost / float(n_i.sum())
-        std_sev = float(np.std(s_i, ddof=1))
-        cv_sev = std_sev / float(np.mean(s_i))
+        total_claims = float(n_i.sum())
+        weighted_mean_sev = total_cost / total_claims
+        if n_pos > 1:
+            weighted_var_sev = float(np.sum(n_i * (s_i - weighted_mean_sev) ** 2) / float(n_pos - 1))
+            std_sev = math.sqrt(weighted_var_sev)
+        else:
+            std_sev = float("nan")
+        cv_sev = std_sev / weighted_mean_sev if weighted_mean_sev > 0 else float("nan")
         pure_premium = total_cost / total_exp
 
         q_levels = [0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99]
         q_vals = np.quantile(s_i, q_levels)
 
         valid_val = pos["veh_value"] > 0
-        ratios = s_i[valid_val] / pos.loc[valid_val, "veh_value"].values
+        ratios = s_i[valid_val] / pos.loc[valid_val, "veh_value"].to_numpy(dtype=np.float64)
         n_ratio_gt_1 = int((ratios > 1.0).sum())
 
-        hill_50 = hill_estimator(s_i, k=min(50, max(len(s_i) - 1, 1)))
+        s_sorted = np.sort(s_i[s_i > 0])
+        k_eval = min(50, max(len(s_sorted) - 1, 1))
+        log_s = np.log(s_sorted)
+        hill_50 = float(np.mean(log_s[-k_eval:] - log_s[-k_eval - 1])) if len(s_sorted) > k_eval else float("nan")
 
-        print(f"\n>>> {label} ({amt_col}) - Polices sinistrées (N_i >= 1) : {n_pos:,} <<<")
+        print(f"\n>>> {label} ({amt_col}) - Polices sinistrées (N_i >= 1) : {n_pos:,} ({int(total_claims):,} sinistres) <<<")
         print(
-            f"  Coût cumulé : {total_cost:,.2f} € | Sévérité moy. : {weighted_mean_sev:,.2f} € | "
-            f"Écart-type : {std_sev:,.2f} € (CV={cv_sev:.2f}) | Prime pure : {pure_premium:,.2f} €"
+            f"  Coût cumulé : {total_cost:,.2f} € | Sévérité moy. pondérée : {weighted_mean_sev:,.2f} € | "
+            f"Écart-type pondéré : {std_sev:,.2f} € (CV={cv_sev:.2f}) | Prime pure : {pure_premium:,.2f} €"
         )
         print(
             f"  Min : {s_i.min():,.2f} € | Médiane : {q_vals[4]:,.2f} € | P90 : {q_vals[6]:,.2f} € | "
@@ -280,8 +271,8 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
     print("\n" + "=" * 94)
     print("5. TABLE DE CONTINGENCE MATÉRIEL (TPL_MD) x CORPOREL (TPL_BI)")
     print("=" * 94)
-    md_pos = df_train["claim_nb_tpl_md"].fillna(0) >= 1
-    bi_pos = df_train["claim_nb_tpl_bi"].fillna(0) >= 1
+    md_pos = df_train["claim_nb_tpl_md"] >= 1
+    bi_pos = df_train["claim_nb_tpl_bi"] >= 1
     n_00 = int((~md_pos & ~bi_pos).sum())
     n_10 = int((md_pos & ~bi_pos).sum())
     n_01 = int((~md_pos & bi_pos).sum())
@@ -291,60 +282,40 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
     print(f"  - Corporel uniquement   (MD=0, BI>=1): {n_01:>8,} polices")
     print(f"  - Matériel ET Corporel  (MD>=1, BI>=1): {n_11:>8,} polices")
     print(f"  -> Total sinistrés MD = {n_10 + n_11:,} | Total sinistrés BI = {n_01 + n_11:,} | Total MD ou BI = {n_10 + n_11 + n_01:,}")
-
+    _ = train_ds
     return df_train
 
 
-# ==============================================================================
-# 4. MODULE DE VISUALISATION DES 4 VARIABLES CIBLES (3 FIGURES)
-# ==============================================================================
 def set_plot_style() -> None:
-    plt.rcParams.update(
-        {
-            "figure.facecolor": "white",
-            "axes.facecolor": "#F8FAFC",
-            "axes.edgecolor": "#CBD5E1",
-            "axes.grid": True,
-            "grid.color": "#E2E8F0",
-            "grid.linestyle": "--",
-            "grid.alpha": 0.8,
-            "font.size": 10,
-            "axes.titlesize": 11,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 10,
-        }
-    )
+    """Configure le style visuel des graphiques de diagnostic des cibles."""
+    plt.rcParams.update({
+        "figure.facecolor": "white",
+        "axes.facecolor": "#F8FAFC",
+        "axes.edgecolor": "#CBD5E1",
+        "axes.grid": True,
+        "grid.color": "#E2E8F0",
+        "grid.linestyle": "--",
+        "grid.alpha": 0.8,
+        "font.size": 10,
+        "axes.titlesize": 11,
+        "axes.titleweight": "bold",
+        "axes.labelsize": 10,
+    })
 
 
 def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str) -> str:
-    """
-    Figure 1 : Distribution des nombres de sinistres (MD vs BI), co-occurrence MD x BI
-    et évolution annuelle des fréquences (2021-2024).
-    """
-    fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
+    """Figure 1 : Comptages MD vs BI, co-occurrence MD x BI et fréquences annuelles avec IC de Poisson 95 %."""
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0))
 
-    # Panneau A : Comptages MD vs BI (échelle log pour visualiser les classes rares)
     ax = axes[0]
-    md_counts = df_train["claim_nb_tpl_md"].fillna(0).astype(int).value_counts().sort_index()
-    bi_counts = df_train["claim_nb_tpl_bi"].fillna(0).astype(int).value_counts().sort_index()
+    md_counts = df_train["claim_nb_tpl_md"].astype(int).value_counts().sort_index()
+    bi_counts = df_train["claim_nb_tpl_bi"].astype(int).value_counts().sort_index()
     all_k = sorted(set(md_counts.index).union(set(bi_counts.index)))
     x = np.arange(len(all_k))
     width = 0.36
 
-    bars_md = ax.bar(
-        x - width / 2,
-        [md_counts.get(k, 0) for k in all_k],
-        width,
-        label="Matériel (claim_nb_tpl_md)",
-        color="#1E40AF",
-    )
-    bars_bi = ax.bar(
-        x + width / 2,
-        [bi_counts.get(k, 0) for k in all_k],
-        width,
-        label="Corporel (claim_nb_tpl_bi)",
-        color="#D97706",
-    )
+    bars_md = ax.bar(x - width / 2, [md_counts.get(k, 0) for k in all_k], width, label="Matériel (claim_nb_tpl_md)", color="#1E40AF")
+    bars_bi = ax.bar(x + width / 2, [bi_counts.get(k, 0) for k in all_k], width, label="Corporel (claim_nb_tpl_bi)", color="#D97706")
     ax.set_yscale("log")
     ax.set_xticks(x)
     ax.set_xticklabels([f"N = {k}" for k in all_k])
@@ -366,22 +337,12 @@ def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str) -> st
                 fontweight="bold",
             )
 
-    # Panneau B : Répartition des polices sinistrées (MD seul, Mixte MD+BI, BI seul)
     ax = axes[1]
-    md_pos = df_train["claim_nb_tpl_md"].fillna(0) >= 1
-    bi_pos = df_train["claim_nb_tpl_bi"].fillna(0) >= 1
-    categories = [
-        "MD uniquement\n(MD>=1, BI=0)",
-        "Mixte MD & BI\n(MD>=1, BI>=1)",
-        "BI uniquement\n(MD=0, BI>=1)",
-    ]
-    values = [
-        int((md_pos & ~bi_pos).sum()),
-        int((md_pos & bi_pos).sum()),
-        int((~md_pos & bi_pos).sum()),
-    ]
-    colors = ["#2563EB", "#7C3AED", "#EA580C"]
-    bars = ax.bar(categories, values, color=colors, width=0.55)
+    md_pos = df_train["claim_nb_tpl_md"] >= 1
+    bi_pos = df_train["claim_nb_tpl_bi"] >= 1
+    categories = ["MD uniquement\n(MD>=1, BI=0)", "Mixte MD & BI\n(MD>=1, BI>=1)", "BI uniquement\n(MD=0, BI>=1)"]
+    values = [int((md_pos & ~bi_pos).sum()), int((md_pos & bi_pos).sum()), int((~md_pos & bi_pos).sum())]
+    bars = ax.bar(categories, values, color=["#2563EB", "#7C3AED", "#EA580C"], width=0.55)
     ax.set_ylabel("Nombre de polices sinistrées")
     n_md = f"{values[0] + values[1]:,}".replace(",", " ")
     n_tot = f"{sum(values):,}".replace(",", " ")
@@ -400,30 +361,71 @@ def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str) -> st
         )
     ax.set_ylim(0, max(values) * 1.15)
 
-    # Panneau C : Fréquence annualisée 2021-2024 (MD sur axe gauche, BI sur axe droit)
+    # Panneau C : Fréquences annuelles avec intervalles de confiance exacts de Poisson (Garwood 95 %) et origine à 0
     ax = axes[2]
     ax_bi = ax.twinx()
     ax_bi.grid(False)
 
-    years, freq_md, freq_bi = [], [], []
-    for yr, grp in df_train.groupby(df_train["admi_risk_year"].dropna().astype(int)):
-        e_sum = float(grp["admi_risk_exposure"].sum())
-        years.append(str(yr))
-        freq_md.append(float(grp["claim_nb_tpl_md"].sum()) / e_sum * 100.0)
-        freq_bi.append(float(grp["claim_nb_tpl_bi"].sum()) / e_sum * 100.0)
+    grp_yr = (
+        df_train.groupby(df_train["admi_risk_year"].dropna().astype(int))
+        .agg(
+            exp=("admi_risk_exposure", "sum"),
+            clm_md=("claim_nb_tpl_md", "sum"),
+            clm_bi=("claim_nb_tpl_bi", "sum"),
+        )
+        .sort_index()
+    )
+    years = [str(y) for y in grp_yr.index]
+    x_yr = np.arange(len(years))
+    exp_arr = grp_yr["exp"].to_numpy(dtype=np.float64)
+    md_arr = grp_yr["clm_md"].to_numpy(dtype=np.float64)
+    bi_arr = grp_yr["clm_bi"].to_numpy(dtype=np.float64)
 
-    l1 = ax.plot(years, freq_md, marker="o", linewidth=2.2, color="#1E40AF", label="Fréq. MD (%)")
-    l2 = ax_bi.plot(years, freq_bi, marker="s", linewidth=2.2, linestyle="--", color="#D97706", label="Fréq. BI (%)")
+    freq_md = (md_arr / exp_arr) * 100.0
+    freq_bi = (bi_arr / exp_arr) * 100.0
+    md_lo, md_hi = _garwood_interval(md_arr, exp_arr)
+    bi_lo, bi_hi = _garwood_interval(bi_arr, exp_arr)
+    md_lo_pct, md_hi_pct = md_lo * 100.0, md_hi * 100.0
+    bi_lo_pct, bi_hi_pct = bi_lo * 100.0, bi_hi * 100.0
+
+    ax.errorbar(
+        x_yr - 0.05,
+        freq_md,
+        yerr=[freq_md - md_lo_pct, md_hi_pct - freq_md],
+        fmt="-o",
+        linewidth=2.0,
+        capsize=4,
+        color="#1E40AF",
+        label="Fréq. MD +/- IC 95 % (%)",
+    )
+    ax.fill_between(x_yr - 0.05, md_lo_pct, md_hi_pct, color="#1E40AF", alpha=0.14)
+
+    ax_bi.errorbar(
+        x_yr + 0.05,
+        freq_bi,
+        yerr=[freq_bi - bi_lo_pct, bi_hi_pct - freq_bi],
+        fmt="--s",
+        linewidth=2.0,
+        capsize=4,
+        color="#D97706",
+        label="Fréq. BI +/- IC 95 % (%)",
+    )
+    ax_bi.fill_between(x_yr + 0.05, bi_lo_pct, bi_hi_pct, color="#D97706", alpha=0.14)
+
+    ax.set_xticks(x_yr)
+    ax.set_xticklabels(years)
+    ax.set_ylim(0.0, max(float(md_hi_pct.max()) * 1.35, 7.5))
+    ax_bi.set_ylim(0.0, max(float(bi_hi_pct.max()) * 1.65, 0.75))
     ax.set_xlabel("Année de souscription (admi_risk_year)")
     ax.set_ylabel("Fréquence Matérielle MD (%)", color="#1E40AF")
     ax_bi.set_ylabel("Fréquence Corporelle BI (%)", color="#D97706")
-    ax.set_title("C. Évolution temporelle des fréquences (2021-2024)")
+    ax.set_title("C. Fréquences annuelles et IC Poisson 95 % (2021-2024)")
 
-    lines = l1 + l2
-    labels = [l.get_label() for l in lines]
-    ax.legend(lines, labels, loc="upper right", frameon=True)
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_bi.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, fontsize=8.5)
 
-    fig.suptitle("Diagnostic Visuel 1 - Comptages, Co-occurrence et Fréquences (TRAIN)", fontsize=13, fontweight="bold")
+    fig.suptitle("Diagnostic Visuel 1 - Comptages, Co-occurrence et Stabilité Temporelle des Fréquences (TRAIN)", fontsize=13, fontweight="bold")
     fig.tight_layout()
     outpath = os.path.join(outdir, "target_claims_fig1_counts_frequencies.png")
     fig.savefig(outpath, dpi=180)
@@ -431,30 +433,29 @@ def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str) -> st
     return outpath
 
 
+plot_fig1_counts_and_frequencies = plot_fig1_counts_and_cooccurrence
+
+
 def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str) -> str:
-    """
-    Figure 2 : Distribution des coûts moyens par sinistre S_i = C_i / N_i (MD vs BI),
-    log-densité, boxplots comparatifs et évolution annuelle de la sévérité / prime pure.
-    """
+    """Figure 2 : Distribution des coûts moyens par sinistre S_i = C_i / N_i (MD vs BI)."""
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
 
     pos_md = df_train[df_train["claim_nb_tpl_md"] >= 1]
     pos_bi = df_train[df_train["claim_nb_tpl_bi"] >= 1]
-    s_md = (pos_md["claim_amt_cut_tpl_md"] / pos_md["claim_nb_tpl_md"]).dropna().values
-    s_bi = (pos_bi["claim_amt_cut_tpl_bi"] / pos_bi["claim_nb_tpl_bi"]).dropna().values
+    s_md = (pos_md["claim_amt_cut_tpl_md"] / pos_md["claim_nb_tpl_md"]).dropna().to_numpy(dtype=np.float64)
+    s_bi = (pos_bi["claim_amt_cut_tpl_bi"] / pos_bi["claim_nb_tpl_bi"]).dropna().to_numpy(dtype=np.float64)
+    mean_md_w = float(pos_md["claim_amt_cut_tpl_md"].sum() / pos_md["claim_nb_tpl_md"].sum())
 
-    # Panneau A : Histogramme des coûts MD (tronqué à P99 pour lisibilité)
     ax = axes[0, 0]
     p99_md = float(np.quantile(s_md, 0.99)) if len(s_md) > 0 else 1.0
     ax.hist(s_md[s_md <= p99_md], bins=45, color="#1E40AF", alpha=0.82, edgecolor="white")
-    ax.axvline(np.mean(s_md), color="#DC2626", linestyle="--", linewidth=1.8, label=f"Moyenne : {np.mean(s_md):,.0f} €")
-    ax.axvline(np.median(s_md), color="#10B981", linestyle="-.", linewidth=1.8, label=f"Médiane : {np.median(s_md):,.0f} €")
+    ax.axvline(mean_md_w, color="#DC2626", linestyle="--", linewidth=1.8, label=f"Moyenne : {mean_md_w:,.0f} €")
+    ax.axvline(float(np.median(s_md)), color="#10B981", linestyle="-.", linewidth=1.8, label=f"Médiane : {np.median(s_md):,.0f} €")
     ax.set_xlabel("Coût par sinistre S_i (€) [jusqu'au P99]")
     ax.set_ylabel("Nombre de polices sinistrées")
     ax.set_title(f"A. Distribution de claim_amt_cut_tpl_md (n = {len(s_md):,})")
     ax.legend(frameon=True)
 
-    # Panneau B : Histogramme sur échelle log10 (superposition MD vs BI)
     ax = axes[0, 1]
     log_md = np.log10(s_md[s_md > 0])
     log_bi = np.log10(s_bi[s_bi > 0])
@@ -466,7 +467,6 @@ def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str) -> str
     ax.set_title("B. Comparaison des distributions sur échelle log10 (MD vs BI)")
     ax.legend(frameon=True)
 
-    # Panneau C : Boxplots horizontaux sur échelle log10 + quantiles
     ax = axes[1, 0]
     data_box = [log_md] + ([log_bi] if len(log_bi) > 0 else [])
     labels_box = ["Matériel\n(claim_amt_cut_tpl_md)"] + (["Corporel\n(claim_amt_cut_tpl_bi)"] if len(log_bi) > 0 else [])
@@ -478,7 +478,6 @@ def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str) -> str
     ax.set_xlabel("log10(Coût par sinistre S_i en €)")
     ax.set_title("C. Dispersion et valeurs extrêmes (échelle log10)")
 
-    # Panneau D : Évolution annuelle (2021-2024) de la sévérité moyenne MD & BI
     ax = axes[1, 1]
     years, sev_md_yr, sev_bi_yr = [], [], []
     for yr, grp in df_train.groupby(df_train["admi_risk_year"].dropna().astype(int)):
@@ -522,68 +521,68 @@ def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str) -> str
     return outpath
 
 
-def plot_fig3_tails_and_joint_behavior(df_train: pd.DataFrame, outdir: str) -> str:
-    """
-    Figure 3 : Analyse des queues de sévérité (Mean Excess Plot, Hill Plot sur TPL_MD)
-    et nuage de points conjoint des coûts (MD vs BI) sur les sinistres mixtes.
-    """
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.8))
+def plot_fig3_tails_and_joint_behavior(
+    df_train: pd.DataFrame,
+    outdir: str,
+    train_ds: PolicyDataset | None = None,
+) -> str:
+    """Figure 3 : Queues de sévérité TPL_MD indexées 2024 (Mean Excess & Hill via analytics) et co-occurrence MD x BI."""
+    fig, axes = plt.subplots(1, 3, figsize=(17.0, 5.2))
 
-    pos_md = df_train[df_train["claim_nb_tpl_md"] >= 1]
-    s_md = np.sort((pos_md["claim_amt_cut_tpl_md"] / pos_md["claim_nb_tpl_md"]).dropna().values)
+    if train_ds is not None and train_ds.filter_positive_claims().size() >= MIN_EXCEEDANCES:
+        inflation_index = severity_inflation_index(train_ds, base_year=REFERENCE_YEAR)
+        claims_ds = train_ds.filter_positive_claims()
+        sev_raw = claims_ds.column_array("claim_amount") / claims_ds.column_array("claim_number")
+        years = claims_ds.column_array("admi_risk_year").astype(np.int64)
+        factors = np.array([inflation_index[int(y)] for y in years], dtype=np.float64)
+        s_idx = np.sort((sev_raw * factors)[sev_raw > 0.0])
+        p95 = float(np.quantile(s_idx, 0.95))
+        p99 = float(np.quantile(s_idx, 0.99))
 
-    # Panneau A : Mean Excess Plot e_n(u) = E[S - u | S > u] avec contrainte k(u) >= 30
-    ax = axes[0]
-    if len(s_md) > 40:
-        u_grid = np.linspace(np.quantile(s_md, 0.50), np.quantile(s_md, 0.99), 40)
-        u_valid, me_vals, ci_low, ci_high = [], [], [], []
-        for u in u_grid:
-            exc = s_md[s_md > u] - u
-            if len(exc) >= 30:
-                u_valid.append(u)
-                m = float(np.mean(exc))
-                se = float(np.std(exc, ddof=1) / np.sqrt(len(exc)))
-                me_vals.append(m)
-                ci_low.append(m - 1.96 * se)
-                ci_high.append(m + 1.96 * se)
+        me = compute_mean_excess(train_ds, min_exceedances=MIN_EXCEEDANCES, inflation_index=inflation_index)
+        evt = select_extreme_claim_threshold(train_ds, min_exceedances=MIN_EXCEEDANCES, inflation_index=inflation_index)
+        u_star = evt.recommended_threshold
+        u, e_u, reliable = me["thresholds"], me["mean_excess"], me["ci_reliable"]
 
-        ax.plot(u_valid, me_vals, color="#1E40AF", marker="o", markersize=4, linewidth=1.8, label="Excès moyen e_n(u)")
-        ax.fill_between(u_valid, ci_low, ci_high, color="#93C5FD", alpha=0.35, label="IC 95 % (k >= 30)")
-        p95 = float(np.quantile(s_md, 0.95))
-        ax.axvline(p95, color="#DC2626", linestyle="--", label=f"P95 = {p95:,.0f} €")
-        ax.set_xlabel("Seuil u (€)")
+        ax = axes[0]
+        ax.plot(u, e_u, color="#1E40AF", marker="o", markersize=3.8, linewidth=1.7, label="Excès moyen e_n(u)")
+        ax.fill_between(
+            u, me["ci_lower"], me["ci_upper"], where=reliable,
+            color="#93C5FD", alpha=0.38, label="IC 95 % (k >= 30, Hill < 1/2)",
+        )
+        ax.axvline(p95, color="#059669", linestyle="--", lw=1.3, label=f"P95 : {p95:,.0f} €")
+        ax.axvline(p99, color="#DC2626", linestyle=":", lw=1.5, label=f"P99 : {p99:,.0f} €")
+        ax.axvline(u_star, color="#7C3AED", linestyle="-.", lw=1.3, label=f"u* : {u_star:,.0f} €")
+        ax.set_xlabel(f"Seuil u (€ indexés {REFERENCE_YEAR})")
         ax.set_ylabel("Excès moyen E[S - u | S > u] (€)")
-        ax.set_title("A. Mean Excess Plot - Sévérité TPL_MD")
-        ax.legend(frameon=True, fontsize=8)
+        ax.set_title(f"A. Mean Excess Plot - TPL_MD (indexé {REFERENCE_YEAR})")
+        ax.legend(frameon=True, fontsize=7.8, loc="upper left")
 
-    # Panneau B : Estimateur de Hill xi_hat(k) pour k in [20, 250]
-    ax = axes[1]
-    max_k = min(250, len(s_md) - 2)
-    if max_k >= 25:
-        k_vals = np.arange(20, max_k + 1)
-        hill_vals = [hill_estimator(s_md, int(k)) for k in k_vals]
-        se_vals = [val / np.sqrt(k) for val, k in zip(hill_vals, k_vals)]
+        ax = axes[1]
+        hill = compute_hill_estimator(train_ds, min_k=MIN_EXCEEDANCES, max_k=250, inflation_index=inflation_index)
+        k_vals = hill["k_values"].astype(np.float64)
+        hill_vals = hill["hill_estimates"]
+        se_vals = hill_vals / np.sqrt(k_vals)
         ax.plot(k_vals, hill_vals, color="#047857", linewidth=2.0, label="Indice de Hill xi_hat(k)")
         ax.fill_between(
             k_vals,
-            np.array(hill_vals) - 1.96 * np.array(se_vals),
-            np.array(hill_vals) + 1.96 * np.array(se_vals),
+            hill_vals - 1.96 * se_vals,
+            hill_vals + 1.96 * se_vals,
             color="#6EE7B7",
             alpha=0.35,
             label="IC asymptotique 95 %",
         )
-        ax.axhline(0.5, color="#DC2626", linestyle=":", label="Seuil variance infinie (xi = 0.5)")
+        ax.axhline(0.5, color="#DC2626", linestyle=":", lw=1.4, label="Seuil variance infinie (xi = 0,5)")
         ax.set_xlabel("Nombre d'excès d'ordre k")
         ax.set_ylabel("Indice de queue de Hill xi_hat")
-        ax.set_title("B. Hill Plot - Queue Pareto TPL_MD")
-        ax.legend(frameon=True, fontsize=8)
+        ax.set_title(f"B. Hill Plot - TPL_MD (indexé {REFERENCE_YEAR})")
+        ax.legend(frameon=True, fontsize=8, loc="upper left")
 
-    # Panneau C : Co-occurrence des coûts sur les polices ayant MD >= 1 et BI >= 1
     ax = axes[2]
     both = df_train[(df_train["claim_nb_tpl_md"] >= 1) & (df_train["claim_nb_tpl_bi"] >= 1)]
     if len(both) > 0:
-        x_md = both["claim_amt_cut_tpl_md"].values
-        y_bi = both["claim_amt_cut_tpl_bi"].values
+        x_md = both["claim_amt_cut_tpl_md"].to_numpy(dtype=np.float64)
+        y_bi = both["claim_amt_cut_tpl_bi"].to_numpy(dtype=np.float64)
         ax.scatter(x_md, y_bi, alpha=0.65, color="#7C3AED", edgecolors="black", linewidth=0.4)
         ax.set_xscale("log")
         ax.set_yscale("log")
@@ -594,7 +593,11 @@ def plot_fig3_tails_and_joint_behavior(df_train: pd.DataFrame, outdir: str) -> s
     else:
         ax.text(0.5, 0.5, "Aucun sinistre mixte MD & BI", ha="center", va="center")
 
-    fig.suptitle("Diagnostic Visuel 3 - Valeurs Extrêmes (TPL_MD) et Dépendance Coûts MD x BI", fontsize=13, fontweight="bold")
+    fig.suptitle(
+        f"Diagnostic Visuel 3 - Valeurs Extrêmes (TPL_MD indexé {REFERENCE_YEAR}) et Dépendance Coûts MD x BI",
+        fontsize=13,
+        fontweight="bold",
+    )
     fig.tight_layout()
     outpath = os.path.join(outdir, "target_claims_fig3_extremes_joint.png")
     fig.savefig(outpath, dpi=180)
@@ -602,43 +605,20 @@ def plot_fig3_tails_and_joint_behavior(df_train: pd.DataFrame, outdir: str) -> s
     return outpath
 
 
-# ==============================================================================
-# 5. POINT D'ENTRÉE PRINCIPAL (CLI)
-# ==============================================================================
-def main():
-    parser = argparse.ArgumentParser(
-        description="Audit statistique et visualisation des 4 variables cibles (MD & BI)."
-    )
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=str,
-        default="Data/sample_auto_ulb.csv",
-        help="Chemin vers le fichier CSV (défaut: Data/sample_auto_ulb.csv)",
-    )
-    parser.add_argument(
-        "--outdir",
-        "-o",
-        type=str,
-        default="outputs/figures_targets_inspect",
-        help="Dossier de sauvegarde des figures (défaut: outputs/figures_targets_inspect)",
-    )
-    parser.add_argument(
-        "--apply-simon-r-fix",
-        action="store_true",
-        default=False,
-        help="Active la réparation R (reduce_to). Désactivé par défaut car la nouvelle base est déjà corrigée.",
-    )
-    parser.add_argument(
-        "--no-plots",
-        action="store_true",
-        default=False,
-        help="Désactive la génération des graphiques si on souhaite uniquement la sortie console.",
-    )
+def main() -> None:
+    """Point d'entrée CLI pour l'inspection statistique et visuelle des 4 variables cibles."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    parser = argparse.ArgumentParser(description="Audit statistique et visualisation des 4 variables cibles (MD & BI).")
+    parser.add_argument("--input", "-i", type=str, default="Data/sample_auto_ulb.csv", help="Chemin vers le fichier CSV")
+    parser.add_argument("--outdir", "-o", type=str, default="outputs/figures_targets_inspect", help="Dossier de sauvegarde des figures")
+    parser.add_argument("--apply-simon-r-fix", action="store_true", default=False, help="Active la réparation _parsing sur le DataFrame")
+    parser.add_argument("--no-plots", action="store_true", default=False, help="Désactive la génération des graphiques")
     args = parser.parse_args()
 
-    df = load_and_prepare_data(args.input, apply_r_fix=args.apply_simon_r_fix)
-    df_train = inspect_targets_statistics(df)
+    df, train_ds = load_and_prepare_data(args.input, apply_r_fix=args.apply_simon_r_fix)
+    df_train = inspect_targets_statistics(df, train_ds=train_ds)
 
     if not args.no_plots:
         os.makedirs(args.outdir, exist_ok=True)
@@ -650,7 +630,7 @@ def main():
         print(f"  [OK] Figure 1 sauvegardée : {f1}")
         f2 = plot_fig2_severity_distributions(df_train, args.outdir)
         print(f"  [OK] Figure 2 sauvegardée : {f2}")
-        f3 = plot_fig3_tails_and_joint_behavior(df_train, args.outdir)
+        f3 = plot_fig3_tails_and_joint_behavior(df_train, args.outdir, train_ds=train_ds)
         print(f"  [OK] Figure 3 sauvegardée : {f3}")
 
     print("\n" + "=" * 94)

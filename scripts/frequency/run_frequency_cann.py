@@ -34,7 +34,20 @@ from actuarial_pricing.modeling.frequency.cann import CANNFrequencyModel  # noqa
 from actuarial_pricing.modeling.frequency.gam import DEFAULT_SMOOTH_TERMS, PoissonGAMFrequencyModel, SmoothTerm  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.lift import lift_summary, ordered_gini  # noqa: E402
-from actuarial_pricing.modeling.validation import _build_stratified_folds, cross_validate_model, out_of_fold_predictions  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import (  # noqa: E402
+    build_cv_signature,
+    cached_out_of_fold,
+    resolve_oof_cache_dir,
+    save_cached_oof_cv,
+)
+from actuarial_pricing.modeling.validation import (  # noqa: E402
+    _build_stratified_folds,
+    _poisson_deviance,
+    build_cv_report,
+    cross_validate_frequency_with_oof,
+    cross_validate_model,
+    prepare_cv_folds,
+)
 from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _transformers  # noqa: E402
 
 ARCHITECTURES: tuple[tuple[int, ...], ...] = ((20,), (20, 10))
@@ -77,13 +90,72 @@ def _cann(hidden: tuple[int, ...], epochs: int, seed: int) -> CANNFrequencyModel
     return CANNFrequencyModel(PHASE, RF_FEATURES, base=GAM_FINAL.gam(), network_options=dict(hidden_layers=hidden, random_state=seed, **stop, **COMMON))
 
 
-def _cv_cann(hidden: tuple[int, ...], epochs: int, seed: int, train: PolicyDataset) -> dict:
+def _cv_cann(
+    hidden: tuple[int, ...],
+    epochs: int,
+    seed: int,
+    train: PolicyDataset,
+    prepared_folds=None,
+    fold_gams=None,
+) -> tuple[dict, np.ndarray, np.ndarray]:
     """Évalue une architecture et une durée d'apprentissage en validation croisée."""
     start = time.time()
-    cv = cross_validate_model(_cann(hidden, epochs, seed), train, n_splits=5, transformers=_transformers())
+    spec = _cann(hidden, epochs, seed)
+    if prepared_folds is None:
+        cv, oof, fids = cross_validate_frequency_with_oof(spec, train, n_splits=5, transformers=_transformers(), random_state=42)
+    else:
+        fold_scores: list[float] = []
+        oof = np.full(train.size(), np.nan)
+        fids = np.full(train.size(), -1, dtype=np.int64)
+        for k, (tr_f, va_f, va_idx) in enumerate(prepared_folds):
+            fitted = spec.fit_with_fitted_base(tr_f, fold_gams[k]) if fold_gams is not None else spec.fit(tr_f)
+            preds = fitted.predict(va_f)
+            oof[va_idx] = preds
+            fids[va_idx] = k
+            fold_scores.append(float(_poisson_deviance(fitted._claim_counts(va_f), preds)))
+        oof.setflags(write=False)
+        fids.setflags(write=False)
+        cv = build_cv_report(fold_scores)
     row = {"architecture": "-".join(map(str, hidden)), "epoques": epochs, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score, "temps_cv_s": time.time() - start, **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)}}
     print(f"CANN couches={row['architecture']:6s} époques={'arrêt' if epochs == 0 else epochs}  déviance 5-CV={cv.mean_score:.6f}  ({row['temps_cv_s']:.0f} s)", flush=True)
-    return row
+    return row, oof, fids
+
+
+def _cv_cann_checkpoints(
+    hidden: tuple[int, ...],
+    epochs_seq: tuple[int, ...],
+    seed: int,
+    train: PolicyDataset,
+    prepared_folds,
+    fold_gams,
+) -> dict[tuple[tuple[int, ...], int], tuple[dict, np.ndarray, np.ndarray]]:
+    """Évalue en une seule passe par pli toutes les durées fixes d'époques pour une architecture."""
+    start = time.time()
+    spec = _cann(hidden, max(epochs_seq), seed)
+    fold_scores: dict[int, list[float]] = {ep: [] for ep in epochs_seq}
+    oofs: dict[int, np.ndarray] = {ep: np.full(train.size(), np.nan) for ep in epochs_seq}
+    fids: dict[int, np.ndarray] = {ep: np.full(train.size(), -1, dtype=np.int64) for ep in epochs_seq}
+    for k, (tr_f, va_f, va_idx) in enumerate(prepared_folds):
+        ckpts = spec.fit_epoch_checkpoints(tr_f, epochs_seq, fitted_base=fold_gams[k])
+        for ep in epochs_seq:
+            preds = ckpts[ep].predict(va_f)
+            oofs[ep][va_idx] = preds
+            fids[ep][va_idx] = k
+            fold_scores[ep].append(float(_poisson_deviance(ckpts[ep]._claim_counts(va_f), preds)))
+    elapsed = time.time() - start
+    arch_str = "-".join(map(str, hidden))
+    out: dict[tuple[tuple[int, ...], int], tuple[dict, np.ndarray, np.ndarray]] = {}
+    for ep in epochs_seq:
+        cv = build_cv_report(fold_scores[ep])
+        oofs[ep].setflags(write=False)
+        fids[ep].setflags(write=False)
+        row = {
+            "architecture": arch_str, "epoques": ep, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score,
+            "temps_cv_s": elapsed, **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)},
+        }
+        print(f"CANN couches={arch_str:6s} époques={ep}  déviance 5-CV={cv.mean_score:.6f}  ({elapsed:.0f} s)", flush=True)
+        out[(hidden, ep)] = (row, oofs[ep], fids[ep])
+    return out
 
 
 def _prepare(data: PolicyDataset, fit_on: PolicyDataset) -> PolicyDataset:
@@ -120,11 +192,21 @@ def _candidates(spec: GamSpec, importance: pd.DataFrame, interactions: pd.DataFr
     return out
 
 
-def _evaluate(label: str, cand: GamSpec, current: GamSpec, current_folds: np.ndarray, train: PolicyDataset, prepared: PolicyDataset) -> dict:
+def _evaluate(
+    label: str,
+    cand: GamSpec,
+    current: GamSpec,
+    current_folds: np.ndarray,
+    train: PolicyDataset,
+    prepared: PolicyDataset,
+    prepared_folds=None,
+    current_glm=None,
+) -> dict:
     """Validation croisée du GAM candidat et test F de sa partie paramétrique."""
-    cv = cross_validate_model(cand.gam(), train, n_splits=5, transformers=_transformers())
+    cv = cross_validate_model(cand.gam(), train, n_splits=5, transformers=_transformers(), prepared_folds=prepared_folds)
     gain = current_folds - np.array(cv.fold_scores)
-    test = current.glm().fit(prepared).compare_nested(cand.glm().fit(prepared))
+    base_glm = current_glm if current_glm is not None else current.glm().fit(prepared)
+    test = base_glm.compare_nested(cand.glm().fit(prepared))
     adds_parameters = test["delta_df"] > 0
     keep = bool(gain.mean() > 0 and (not adds_parameters or test["f_p_value_qp"] < 0.05))
     print(f"  {label:45s} gain 5-CV={gain.mean():+.6f}  plis gagnés={(gain > 0).sum()}/5  p_F={test['f_p_value_qp'] if adds_parameters else float('nan'):.4f}  {'GARDÉ' if keep else ''}", flush=True)
@@ -235,12 +317,26 @@ def _plot_new_smooths(gam2: PoissonGAMFrequencyModel, base_terms: set[str], path
     return True
 
 
-def _read_correction(train: PolicyDataset, hidden: tuple[int, ...], epochs: int, seed: int, outdir: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _read_correction(
+    train: PolicyDataset,
+    hidden: tuple[int, ...],
+    epochs: int,
+    seed: int,
+    outdir: str,
+    *,
+    prepared_folds=None,
+    fold_gams=None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Ajuste le modèle combiné sans le dernier pli et lit sa correction sur ce pli."""
-    fit_idx, held_idx = _build_stratified_folds(train, 5, 42)[4]
-    fit_part = train.subset_by_indices(fit_idx)
-    held = _prepare(train.subset_by_indices(held_idx), fit_part)
-    diag = _cann(hidden, epochs, seed).fit(_prepare(fit_part, fit_part))
+    if prepared_folds is not None:
+        tr_f, held, _ = prepared_folds[4]
+        spec = _cann(hidden, epochs, seed)
+        diag = spec.fit_with_fitted_base(tr_f, fold_gams[4]) if fold_gams is not None else spec.fit(tr_f)
+    else:
+        fit_idx, held_idx = _build_stratified_folds(train, 5, 42)[4]
+        fit_part = train.subset_by_indices(fit_idx)
+        held = _prepare(train.subset_by_indices(held_idx), fit_part)
+        diag = _cann(hidden, epochs, seed).fit(_prepare(fit_part, fit_part))
     importance = diag.correction_importance(held, n_repeats=3, random_state=seed)
     print(importance.round(6).to_string(index=False))
     print(f"Déviance du pli tenu à l'écart : GAM {importance.attrs['base_deviance']:.6f}, GAM + réseau {importance.attrs['model_deviance']:.6f}", flush=True)
@@ -270,21 +366,75 @@ def main() -> None:
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
     prepared = _prepare(train, train)
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(args.outdir)
 
     # 1. Validation croisée du modèle combiné.
-    gam_cv = cross_validate_model(GAM_FINAL.gam(), train, n_splits=5, transformers=_transformers())
-    print(f"GAM_final : déviance 5-CV = {gam_cv.mean_score:.6f}", flush=True)
     paths = {k: os.path.join(args.outdir, f) for k, f in (("grid", "grille_cann_cv.csv"), ("imp", "importance_correction.csv"), ("inter", "interactions_correction.csv"))}
     reuse = args.reuse and all(os.path.exists(v) for v in paths.values())
+    gam_spec = GAM_FINAL.gam()
+    if reuse:
+        from actuarial_pricing.modeling.oof_cache import cached_cross_validate_with_oof
+        fold_gams = None
+        gam_cv, gam_oof, _ = cached_cross_validate_with_oof(
+            gam_spec, train, cache_dir=cache_dir, model_key="GAM_final",
+            n_splits=5, transformers=_transformers(), random_state=42, prepared_folds=prepared_folds,
+        )
+    else:
+        fold_gams = [gam_spec.fit(tr_f) for tr_f, _, _ in prepared_folds]
+        gam_fold_scores = []
+        gam_oof = np.full(train.size(), np.nan)
+        gam_fids = np.full(train.size(), -1, dtype=np.int64)
+        for k, (_, va_f, va_idx) in enumerate(prepared_folds):
+            preds = fold_gams[k].predict(va_f)
+            gam_oof[va_idx] = preds
+            gam_fids[va_idx] = k
+            gam_fold_scores.append(float(_poisson_deviance(fold_gams[k]._claim_counts(va_f), preds)))
+        gam_oof.setflags(write=False)
+        gam_fids.setflags(write=False)
+        gam_cv = build_cv_report(gam_fold_scores)
+        save_cached_oof_cv(
+            cache_dir,
+            "GAM_final",
+            build_cv_signature(train, gam_spec, _transformers(), n_splits=5, random_state=42),
+            gam_cv,
+            oof_predictions=gam_oof,
+            fold_ids=gam_fids,
+        )
+    print(f"GAM_final : déviance 5-CV = {gam_cv.mean_score:.6f}", flush=True)
+    best_cann_oof: np.ndarray | None = None
     if reuse:
         grid = pd.read_csv(paths["grid"], sep=";", encoding="utf-8")
     else:
         configs = [(h, e) for e in EPOCH_GRID for h in ARCHITECTURES]
-        grid = pd.DataFrame(Parallel(n_jobs=args.jobs)(delayed(_cv_cann)(h, e, args.seed, train) for h, e in configs))
+        stop_configs = [cfg for cfg in configs if cfg[1] == 0]
+        fixed_epochs = tuple(sorted({e for _, e in configs if e > 0}))
+        ckpt_archs = list(dict.fromkeys(h for h, e in configs if e > 0))
+        tasks = [delayed(_cv_cann)(h, 0, args.seed, train, prepared_folds, fold_gams) for h, _ in stop_configs]
+        if fixed_epochs:
+            tasks.extend(delayed(_cv_cann_checkpoints)(h, fixed_epochs, args.seed, train, prepared_folds, fold_gams) for h in ckpt_archs)
+        results = Parallel(n_jobs=args.jobs)(tasks)
+        by_config: dict[tuple[tuple[int, ...], int], tuple[dict, np.ndarray, np.ndarray]] = {}
+        for cfg, res in zip(stop_configs, results[:len(stop_configs)]):
+            by_config[cfg] = res
+        for ckpt_map in results[len(stop_configs):]:
+            by_config.update(ckpt_map)
+        grid = pd.DataFrame([by_config[cfg][0] for cfg in configs])
         grid.to_csv(paths["grid"], sep=";", index=False, encoding="utf-8")
     best = grid.loc[grid["dev_cv"].idxmin()]
     hidden, epochs = tuple(int(h) for h in str(best["architecture"]).split("-")), int(best["epoques"])
     print(f"CANN retenu : couches={hidden}, époques={epochs}, déviance 5-CV={best['dev_cv']:.6f}", flush=True)
+    if not reuse and (hidden, epochs) in by_config:
+        _, best_cann_oof, best_cann_fids = by_config[(hidden, epochs)]
+        best_cv = build_cv_report([float(best[f"pli_{k + 1}"]) for k in range(5)])
+        save_cached_oof_cv(
+            cache_dir,
+            "CANN",
+            build_cv_signature(train, _cann(hidden, epochs, args.seed), _transformers(), n_splits=5, random_state=42),
+            best_cv,
+            oof_predictions=best_cann_oof,
+            fold_ids=best_cann_fids,
+        )
     _plot_grid(grid, gam_cv.mean_score, os.path.join(args.outdir, "fig_cann_grille.png"))
 
     # 2. Lecture de la correction sur le dernier pli, tenu à l'écart.
@@ -292,7 +442,7 @@ def main() -> None:
         importance = pd.read_csv(paths["imp"], sep=";", encoding="utf-8")
         inter = pd.read_csv(paths["inter"], sep=";", encoding="utf-8")
     else:
-        importance, inter = _read_correction(train, hidden, epochs, args.seed, args.outdir)
+        importance, inter = _read_correction(train, hidden, epochs, args.seed, args.outdir, prepared_folds=prepared_folds, fold_gams=fold_gams)
 
     # 3. Sélection pas à pas du nouveau GAM.
     current, current_folds, steps = GAM_FINAL, np.array(gam_cv.fold_scores), []
@@ -301,7 +451,11 @@ def main() -> None:
         if not pending:
             break
         print(f"Étape {step} : {len(pending)} candidats", flush=True)
-        results = Parallel(n_jobs=args.jobs)(delayed(_evaluate)(lab, cand, current, current_folds, train, prepared) for lab, cand in pending)
+        current_glm = current.glm().fit(prepared)
+        results = Parallel(n_jobs=args.jobs)(
+            delayed(_evaluate)(lab, cand, current, current_folds, train, prepared, prepared_folds, current_glm)
+            for lab, cand in pending
+        )
         for r in results:
             steps.append({"etape": step, **{k: v for k, v in r.items() if k not in ("folds", "spec")}})
         kept = [r for r in results if r["garde"]]
@@ -318,12 +472,22 @@ def main() -> None:
     ids = [r.policy_id for r in train]
     y, e = train.column_array("claim_number"), train.column_array("admi_risk_exposure")
     lift_path = os.path.join(args.lift_dir, "predictions_frequence.csv")
+    if args.lift_dir == "outputs/frequence_lift" and not os.path.exists(lift_path):
+        sibling_lift = Path(args.outdir).resolve().parent / "frequence_lift" / "predictions_frequence.csv"
+        if sibling_lift.exists():
+            lift_path = str(sibling_lift)
     lift_preds = pd.read_csv(lift_path, sep=";", encoding="utf-8") if os.path.exists(lift_path) else None
     if lift_preds is not None and lift_preds["id"].tolist() == ids:
         oof = {"GLM": lift_preds["hors_pli__GLM"].to_numpy(), "GAM_final": lift_preds["hors_pli__GAM"].to_numpy()}
     else:
-        oof = {"GLM": out_of_fold_predictions(GAM_FINAL.glm(), train, 5, _transformers())[0], "GAM_final": out_of_fold_predictions(GAM_FINAL.gam(), train, 5, _transformers())[0]}
-    oof["CANN"] = out_of_fold_predictions(_cann(hidden, epochs, args.seed), train, 5, _transformers())[0]
+        oof = {
+            "GLM": cached_out_of_fold(GAM_FINAL.glm(), train, cache_dir=cache_dir, model_key="M_final", n_splits=5, transformers=_transformers(), random_state=42, prepared_folds=prepared_folds)[0],
+            "GAM_final": gam_oof,
+        }
+    if best_cann_oof is not None:
+        oof["CANN"] = best_cann_oof
+    else:
+        oof["CANN"] = cached_out_of_fold(_cann(hidden, epochs, args.seed), train, cache_dir=cache_dir, model_key="CANN", n_splits=5, transformers=_transformers(), random_state=42, prepared_folds=prepared_folds)[0]
     # La forme finale du GAM_2 est fixée par run_frequency_gam2_checks.py, à partir de la sélection ci-dessus.
     from run_frequency_gam2_checks import GAM_2_FINAL, GAM_2_START
 
@@ -333,7 +497,7 @@ def main() -> None:
 
     if _fields(gam2_spec) != _fields(GAM_2_START):
         print("ATTENTION : la sélection diffère du point de départ de run_frequency_gam2_checks.py ; relancer ce script.", flush=True)
-    oof["GAM_2"] = out_of_fold_predictions(GAM_2_FINAL.spec.gam(), train, 5, GAM_2_FINAL.transformers())[0]
+    oof["GAM_2"] = cached_out_of_fold(GAM_2_FINAL.spec.gam(), train, cache_dir=cache_dir, model_key="GAM_2", n_splits=5, transformers=GAM_2_FINAL.transformers(), random_state=42)[0]
     rows = []
     for name, mu in oof.items():
         row = {"modele": name, **lift_summary(y, mu, e)}

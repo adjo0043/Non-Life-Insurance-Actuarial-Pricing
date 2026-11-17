@@ -31,7 +31,8 @@ from actuarial_pricing.modeling.base import cumulative_phase_features  # noqa: E
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomForestFrequencyModel  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_model  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import cross_validate_model, prepare_cv_folds  # noqa: E402
 from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
     CategoryHarmonizer,
     DriverAgeCapper,
@@ -83,11 +84,34 @@ def _oob_grid(prepared: PolicyDataset, n_trees: int, seed: int) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _cv_row(name: str, model, train: PolicyDataset, prepared: PolicyDataset) -> tuple[dict, object]:
+def _cv_row(
+    name: str,
+    model,
+    train: PolicyDataset,
+    prepared: PolicyDataset,
+    *,
+    prepared_folds=None,
+    cache_dir=None,
+    model_key: str | None = None,
+    ignore_hyperparams: frozenset[str] = frozenset(),
+) -> tuple[dict, object]:
     """Ajuste un modèle sur train, l'évalue en validation croisée et renvoie sa ligne de tableau."""
     start = time.time()
     fm = model.fit(prepared)
-    cv = cross_validate_model(model, train, n_splits=5, transformers=_transformers())
+    if cache_dir is not None and model_key is not None:
+        cv = cached_cross_validate(
+            model,
+            train,
+            cache_dir=cache_dir,
+            model_key=model_key,
+            n_splits=5,
+            transformers=_transformers(),
+            random_state=42,
+            prepared_folds=prepared_folds,
+            ignore_hyperparams=ignore_hyperparams,
+        )
+    else:
+        cv = cross_validate_model(model, train, n_splits=5, transformers=_transformers(), prepared_folds=prepared_folds)
     be = fm._backend
     row = {
         "modele": name, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score,
@@ -173,14 +197,26 @@ def main() -> None:
     mtry, nodesize = int(best["mtry"]), int(best["nodesize"])
     print(f"Forêt retenue : mtry={mtry}, nodesize={nodesize}", flush=True)
     common = dict(features=M_FINAL_FEATURES, include_risk_year=True, interaction_terms=INTERACTIONS, kept_category_levels=M_FINAL_KEPT_LEVELS)
+    rf_champ_key = f"RF (mtry={mtry}, nodesize={nodesize})"
     models = {"M_final (GLM)": PoissonGLMFrequencyModel(PHASE, include_quadratic_age=True, **common)}
     if args.with_gam:
         models["GAM_final"] = PoissonGAMFrequencyModel(PHASE, **common)
-    models[f"RF (mtry={mtry}, nodesize={nodesize})"] = _rf(mtry, nodesize, args.trees, args.seed)
+    models[rf_champ_key] = _rf(mtry, nodesize, args.trees, args.seed)
     models["RF, variables de M_final"] = _rf(min(mtry, len(M_FINAL_FEATURES) + 1), nodesize, args.trees, args.seed, features=M_FINAL_FEATURES)
+    prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
+    cache_dir = resolve_oof_cache_dir(args.outdir)
+    cache_map = {
+        "M_final (GLM)": ("M_final", frozenset()),
+        "GAM_final": ("GAM_final", frozenset()),
+        rf_champ_key: ("RF", frozenset({"compute_oob"})),
+    }
     rows, fitted = [], {}
     for name, model in models.items():
-        row, fitted[name] = _cv_row(name, model, train, prepared)
+        m_key, ig = cache_map.get(name, (None, frozenset()))
+        row, fitted[name] = _cv_row(
+            name, model, train, prepared,
+            prepared_folds=prepared_folds, cache_dir=cache_dir, model_key=m_key, ignore_hyperparams=ig,
+        )
         rows.append(row)
     table = pd.DataFrame(rows)
     print(table.round(6).to_string(index=False))

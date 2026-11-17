@@ -111,20 +111,25 @@ _PROPAGATED_INDICATOR_COLUMNS: Final[tuple[str, ...]] = (
     "flg_driv_m_age",
     "flg_veh_age",
 )
+_EXPOSURE_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_exposure"})
+_RISK_YEAR_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_year"})
 
 
-def _propagate_indicator_cache(
+def _slice_cached_columns(
     source: "PolicyDataset",
     target: "PolicyDataset",
     idx_list: Sequence[int],
 ) -> None:
-    """Recopie dans ``target`` les indicateurs mis en cache de ``source`` découpés selon ``idx_list``."""
-    for flg_col in _PROPAGATED_INDICATOR_COLUMNS:
-        cached = source._col_cache.get(flg_col)
-        if cached is not None:
-            target._col_cache[flg_col] = _freeze(
-                np.asarray(cached[list(idx_list)], dtype=np.float64).reshape(-1)
-            )
+    """Recopie dans ``target`` toutes les colonnes déjà mises en cache de ``source`` selon ``idx_list``."""
+    if not source._col_cache:
+        return
+    idx_arr = np.asarray(idx_list, dtype=np.int64)
+    for col, cached in source._col_cache.items():
+        sliced = cached[idx_arr]
+        if sliced.base is not None or sliced is cached:
+            sliced = np.array(sliced, copy=True)
+        sliced.flags.writeable = False
+        target._col_cache[col] = sliced
 
 
 def _readonly_view(a: np.ndarray) -> np.ndarray:
@@ -162,15 +167,34 @@ class PolicyDataset:
         assert self._rep_ok()
 
     @classmethod
-    def _from_trusted(cls, records: list[PolicyRecord]) -> "PolicyDataset":
+    def _from_trusted(
+        cls,
+        records: list[PolicyRecord],
+        *,
+        id_set: Optional[set[int]] = None,
+        check_rep: bool = True,
+    ) -> "PolicyDataset":
         """Construit directement un jeu de données à partir d'une liste déjà validée."""
         ds = cls.__new__(cls)
         ds._records = records
-        ds._id_set = {r.policy_id for r in records}
+        ds._id_set = {r.policy_id for r in records} if id_set is None else id_set
         ds._mod_count = 0
         ds._invalidate_caches()
-        assert ds._rep_ok()
+        if check_rep:
+            assert ds._rep_ok()
         return ds
+
+    def _propagate_unchanged_from(
+        self,
+        source: "PolicyDataset",
+        modified: frozenset[str],
+    ) -> None:
+        """Recopie depuis ``source`` le cache des colonnes et indices non modifiés."""
+        for col, cached in source._col_cache.items():
+            if col not in modified:
+                self._col_cache[col] = cached
+        if "claim_number" not in modified and source._positive_claim_indices is not None:
+            self._positive_claim_indices = source._positive_claim_indices
 
     @classmethod
     def from_csv_file(
@@ -296,26 +320,51 @@ class PolicyDataset:
         if not batch:
             return
         self._records.extend(batch)
-        self._id_set |= new_ids
+        self._id_set = self._id_set | new_ids
         self._mod_count += 1
         self._invalidate_caches()
 
     def copy(self) -> "PolicyDataset":
         """Renvoie une copie indépendante du jeu de données."""
-        ds = PolicyDataset._from_trusted(list(self._records))
+        ds = PolicyDataset._from_trusted(list(self._records), id_set=self._id_set, check_rep=False)
         ds._positive_claim_indices = self._positive_claim_indices
         ds._col_cache = dict(self._col_cache)
         return ds
 
+    def _with_col_overrides(self, overrides: Mapping[str, np.ndarray]) -> "PolicyDataset":
+        """Copie légère remplaçant uniquement des colonnes en cache pour la prédiction par lots."""
+        n = len(self._records)
+        ds = PolicyDataset._from_trusted(self._records, id_set=self._id_set, check_rep=False)
+        ds._positive_claim_indices = self._positive_claim_indices
+        ds._propagate_unchanged_from(self, frozenset(overrides))
+        for col, arr in overrides.items():
+            vec = np.array(arr, copy=True)
+            if vec.shape != (n,):
+                raise ValueError(f"override column {col!r} expected length {n}, got shape {vec.shape}")
+            ds._col_cache[col] = _freeze(vec)
+        return ds
+
     def split_by_purpose(self) -> tuple["PolicyDataset", "PolicyDataset"]:
         """Sépare le jeu de données en deux sous-ensembles ``(train, game)``."""
-        train_idx = [i for i, r in enumerate(self._records) if r.purpose == "train"]
-        game_idx = [i for i, r in enumerate(self._records) if r.purpose == "game"]
-        train_ds = PolicyDataset._from_trusted([self._records[i] for i in train_idx])
-        game_ds = PolicyDataset._from_trusted([self._records[i] for i in game_idx])
-        _propagate_indicator_cache(self, train_ds, train_idx)
-        _propagate_indicator_cache(self, game_ds, game_idx)
-        return train_ds, game_ds
+        if self._col_cache:
+            train_idx = [i for i, r in enumerate(self._records) if r.purpose == "train"]
+            game_idx = [i for i, r in enumerate(self._records) if r.purpose == "game"]
+            train_ds = PolicyDataset._from_trusted([self._records[i] for i in train_idx], check_rep=False)
+            game_ds = PolicyDataset._from_trusted([self._records[i] for i in game_idx], check_rep=False)
+            _slice_cached_columns(self, train_ds, train_idx)
+            _slice_cached_columns(self, game_ds, game_idx)
+            return train_ds, game_ds
+        train_recs: list[PolicyRecord] = []
+        game_recs: list[PolicyRecord] = []
+        for r in self._records:
+            if r.purpose == "train":
+                train_recs.append(r)
+            elif r.purpose == "game":
+                game_recs.append(r)
+        return (
+            PolicyDataset._from_trusted(train_recs, check_rep=False),
+            PolicyDataset._from_trusted(game_recs, check_rep=False),
+        )
 
     def with_exposure(self, value: float = 1.0) -> "PolicyDataset":
         """Renvoie une copie dont toutes les polices ont l'exposition ``value`` (par défaut 1 an).
@@ -334,9 +383,11 @@ class PolicyDataset:
         """
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 < value <= EXPOSURE_UPPER_BOUND):
             raise ValueError(f"value must be a float in (0, {EXPOSURE_UPPER_BOUND}], got {value!r}")
-        records = [dataclasses.replace(r, admi_risk_exposure=float(value)) for r in self._records]
-        result = PolicyDataset._from_trusted(records)
-        _propagate_indicator_cache(self, result, range(len(self._records)))
+        fval = float(value)
+        records = [r._clone_trusted(admi_risk_exposure=fval) for r in self._records]
+        result = PolicyDataset._from_trusted(records, id_set=self._id_set, check_rep=False)
+        result._propagate_unchanged_from(self, _EXPOSURE_MODIFIED)
+        result._col_cache["admi_risk_exposure"] = _freeze(np.full(len(records), fval, dtype=np.float64))
         return result
 
     def with_risk_year(self, year: int) -> "PolicyDataset":
@@ -356,9 +407,10 @@ class PolicyDataset:
         """
         if isinstance(year, bool) or not isinstance(year, int) or not (1900 <= year <= 2100):
             raise ValueError(f"year must be an int in [1900, 2100], got {year!r}")
-        records = [dataclasses.replace(r, admi_risk_year=year) for r in self._records]
-        result = PolicyDataset._from_trusted(records)
-        _propagate_indicator_cache(self, result, range(len(self._records)))
+        records = [r._clone_trusted(admi_risk_year=year) for r in self._records]
+        result = PolicyDataset._from_trusted(records, id_set=self._id_set, check_rep=False)
+        result._propagate_unchanged_from(self, _RISK_YEAR_MODIFIED)
+        result._col_cache["admi_risk_year"] = _freeze(np.full(len(records), year, dtype=np.int64))
         return result
 
     def filter_positive_claims(self) -> "PolicyDataset":
@@ -369,8 +421,8 @@ class PolicyDataset:
         """
         idx = self._get_positive_claim_indices()
         idx_list = idx.tolist()
-        ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
-        _propagate_indicator_cache(self, ds, idx_list)
+        ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list], check_rep=False)
+        _slice_cached_columns(self, ds, idx_list)
         return ds
 
     def subset_by_indices(self, indices: Sequence[int]) -> "PolicyDataset":
@@ -403,8 +455,8 @@ class PolicyDataset:
             raise IndexError(f"indices out of range [0, {n}): {bad[:5]}")
         if len(set(idx_list)) != len(idx_list):
             raise ValueError("indices must be unique")
-        ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list])
-        _propagate_indicator_cache(self, ds, idx_list)
+        ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list], check_rep=False)
+        _slice_cached_columns(self, ds, idx_list)
         return ds
 
     def size(self) -> int:
@@ -484,7 +536,7 @@ class PolicyDataset:
                 valid = f_arr[~nan_mask]
                 if valid.size == 0 or bool(np.all(valid == 0.0)):
                     deg.add(col)
-                elif n >= 2 and not nan_mask.any() and float(np.ptp(valid)) == 0.0:
+                elif (valid.size >= 2 or not nan_mask.any()) and float(np.ptp(valid)) == 0.0:
                     deg.add(col)
         return frozenset(deg)
 
