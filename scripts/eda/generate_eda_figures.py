@@ -145,14 +145,33 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(description="Génère les 10 figures EDA, les diagnostics et les tableaux CSV.")
-    parser.add_argument("--input", "-i", type=str, default="Data/sample_auto_ulb.csv", help="Chemin du fichier CSV")
-    parser.add_argument("--outdir", "-o", type=str, default="outputs/figures_eda", help="Dossier de sortie")
+    parser.add_argument(
+        "--input",
+        "-i",
+        type=str,
+        default=str(_PROJECT_ROOT / "Data" / "sample_auto_ulb.csv"),
+        help="Chemin du fichier CSV",
+    )
+    parser.add_argument(
+        "--outdir",
+        "-o",
+        type=str,
+        default=str(_PROJECT_ROOT / "outputs" / "figures_eda"),
+        help="Dossier de sortie",
+    )
     parser.add_argument(
         "--no-index",
         action="store_true",
         help="Désactive l'indexation des sévérités au niveau de l'année de référence (fig5, fig8b et table associée).",
     )
     args = parser.parse_args()
+
+    input_path = Path(args.input)
+    if not input_path.exists() and not input_path.is_absolute():
+        candidate = _PROJECT_ROOT / input_path
+        if candidate.exists():
+            input_path = candidate
+    args.input = str(input_path)
 
     os.makedirs(args.outdir, exist_ok=True)
     setup_publication_style()
@@ -197,7 +216,7 @@ def main() -> None:
     results["censoring_audit"] = _audit_amount_censoring(args.input, train_ds)
     export_tables(results, one_way, args.outdir)
 
-    print(f"\n[TERMINÉ] 10 figures et tableaux CSV générés dans './{args.outdir}/'")
+    print(f"\n[TERMINÉ] 10 figures et tableaux CSV générés dans '{args.outdir}'")
 
 
 if __name__ == "__main__":

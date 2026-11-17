@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 from actuarial_pricing import (
     DEFAULT_PCA_FEATURES,
@@ -113,7 +116,11 @@ def load_and_filter_train_data(
 ) -> tuple[PolicyDataset, PolicyDataset, pd.DataFrame, pd.DataFrame]:
     """Charge le portefeuille via PolicyDataset, sépare train et game et vérifie l'intégrité."""
     if not os.path.exists(filepath):
-        sys.exit(f"[ERREUR] Fichier '{filepath}' introuvable depuis '{os.getcwd()}'.")
+        candidate = _PROJECT_ROOT / filepath
+        if not os.path.isabs(filepath) and candidate.exists():
+            filepath = str(candidate)
+        else:
+            sys.exit(f"[ERREUR] Fichier '{filepath}' introuvable depuis '{os.getcwd()}'.")
     print(f"[INFO] Lecture et validation du portefeuille via PolicyDataset.from_csv_file('{filepath}')...")
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         sep = ";" if ";" in f.readline() else ","
