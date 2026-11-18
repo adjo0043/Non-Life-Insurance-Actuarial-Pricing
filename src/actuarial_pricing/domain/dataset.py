@@ -115,12 +115,32 @@ _EXPOSURE_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_exposure"})
 _RISK_YEAR_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_year"})
 
 
+def _propagate_indicator_cache(
+    source: "PolicyDataset",
+    target: "PolicyDataset",
+    idx_list: Sequence[int],
+) -> None:
+    """Recopie dans ``target`` les indicateurs d'origine mis en cache de ``source`` selon ``idx_list``."""
+    if not source._col_cache:
+        return
+    idx_arr = np.asarray(idx_list, dtype=np.int64)
+    for col in _PROPAGATED_INDICATOR_COLUMNS:
+        cached = source._col_cache.get(col)
+        if cached is not None:
+            sliced = cached[idx_arr]
+            if sliced.base is not None or sliced is cached:
+                sliced = np.array(sliced, copy=True)
+            sliced.flags.writeable = False
+            target._col_cache[col] = sliced
+
+
 def _slice_cached_columns(
     source: "PolicyDataset",
     target: "PolicyDataset",
     idx_list: Sequence[int],
 ) -> None:
     """Recopie dans ``target`` toutes les colonnes déjà mises en cache de ``source`` selon ``idx_list``."""
+    target._overridden_cols = source._overridden_cols
     if not source._col_cache:
         return
     idx_arr = np.asarray(idx_list, dtype=np.int64)
@@ -141,12 +161,13 @@ def _readonly_view(a: np.ndarray) -> np.ndarray:
 class PolicyDataset:
     """Collection ordonnée de polices d'assurance (``PolicyRecord``) avec identifiants uniques."""
 
-    __slots__ = ("_records", "_id_set", "_positive_claim_indices", "_col_cache", "_mod_count")
+    __slots__ = ("_records", "_id_set", "_positive_claim_indices", "_col_cache", "_overridden_cols", "_mod_count")
 
     _records: list[PolicyRecord]
     _id_set: set[int]
     _positive_claim_indices: Optional[np.ndarray]
     _col_cache: dict[str, np.ndarray]
+    _overridden_cols: frozenset[str]
     _mod_count: int
 
     def __init__(self, records: Iterable[PolicyRecord] = ()) -> None:
@@ -190,6 +211,7 @@ class PolicyDataset:
         modified: frozenset[str],
     ) -> None:
         """Recopie depuis ``source`` le cache des colonnes et indices non modifiés."""
+        self._overridden_cols = source._overridden_cols - modified
         for col, cached in source._col_cache.items():
             if col not in modified:
                 self._col_cache[col] = cached
@@ -329,6 +351,7 @@ class PolicyDataset:
         ds = PolicyDataset._from_trusted(list(self._records), id_set=self._id_set, check_rep=False)
         ds._positive_claim_indices = self._positive_claim_indices
         ds._col_cache = dict(self._col_cache)
+        ds._overridden_cols = self._overridden_cols
         return ds
 
     def _with_col_overrides(self, overrides: Mapping[str, np.ndarray]) -> "PolicyDataset":
@@ -337,6 +360,7 @@ class PolicyDataset:
         ds = PolicyDataset._from_trusted(self._records, id_set=self._id_set, check_rep=False)
         ds._positive_claim_indices = self._positive_claim_indices
         ds._propagate_unchanged_from(self, frozenset(overrides))
+        ds._overridden_cols = self._overridden_cols | frozenset(overrides)
         for col, arr in overrides.items():
             vec = np.array(arr, copy=True)
             if vec.shape != (n,):
@@ -560,6 +584,23 @@ class PolicyDataset:
     def _invalidate_caches(self) -> None:
         self._positive_claim_indices = None
         self._col_cache = {}
+        self._overridden_cols = frozenset()
+
+    def __getstate__(self) -> tuple[list[PolicyRecord], dict[str, np.ndarray], frozenset[str], int]:
+        """Sérialise uniquement les enregistrements et les colonnes non reconstructibles en cache."""
+        keep_keys = set(_PROPAGATED_INDICATOR_COLUMNS) | set(self._overridden_cols)
+        kept_cache = {col: arr for col, arr in self._col_cache.items() if col in keep_keys}
+        return self._records, kept_cache, self._overridden_cols, self._mod_count
+
+    def __setstate__(self, state: tuple[list[PolicyRecord], dict[str, np.ndarray], frozenset[str], int]) -> None:
+        """Restaure l'état après désérialisation en figeant les tableaux en lecture seule."""
+        records, kept_cache, overridden_cols, mod_count = state
+        self._records = records
+        self._id_set = {r.policy_id for r in records}
+        self._positive_claim_indices = None
+        self._col_cache = {col: _freeze(np.array(arr, copy=False)) for col, arr in kept_cache.items()}
+        self._overridden_cols = overridden_cols
+        self._mod_count = mod_count
 
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence interne du jeu de données et de ses caches."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import pickle
 import sys
 from pathlib import Path
 
@@ -163,6 +164,13 @@ def test_p4_p5a_trusted_dataset_and_transformer_column_propagation() -> None:
     assert subset is tr_ds
     fitted_full = base.fit(tr_ds)
     assert fitted_full.predict(tr_ds).shape == (tr_ds.size(),)
+
+    # Deserialisation IPC (Windows / Linux / macOS) : _rep_ok() et indicateurs preserves, caches redondants omis
+    unpickled = pickle.loads(pickle.dumps(tr_ds))
+    assert unpickled._rep_ok()
+    assert set(unpickled._col_cache.keys()) <= {"flg_missing_ycf", "flg_driv_m_age", "flg_veh_age"}
+    for col in ("flg_missing_ycf", "flg_driv_m_age", "flg_veh_age", "driv_m_age", "veh_make"):
+        assert np.array_equal(unpickled.column_array(col), tr_ds.column_array(col))
 
 
 def test_p1_prepared_folds_equivalence() -> None:

@@ -192,22 +192,19 @@ def test_pure_premium_conservation_on_baselines(train_ds: PolicyDataset):
     assert math.isclose(float(pure_premium.sum()), float(observed_loss.sum()), rel_tol=1e-12)
 
 
-# ------------------------------------- Squelettes des 8 modèles non implémentés --
+# ------------------------------------- Squelettes des 5 modèles de sévérité non implémentés --
 @pytest.mark.parametrize(
     "cls",
     [
         GammaGLMSeverityModel,
         GAMSeverityModel,
-        RandomForestFrequencyModel,
         RandomForestSeverityModel,
-        GBMFrequencyModel,
         GBMSeverityModel,
-        NeuralNetFrequencyModel,
         NeuralNetSeverityModel,
     ],
 )
 def test_skeleton_families_validation_and_not_implemented(cls, train_ds: PolicyDataset):
-    """Vérifie que les 9 squelettes restants valident leurs hyperparamètres,
+    """Vérifie que les 5 squelettes de sévérité restants valident leurs hyperparamètres,
     protègent ``predict()`` et ``fit()``, et lèvent ``NotImplementedError`` dans
     ``_fit_impl`` et ``_predict_impl``.
     """
@@ -408,7 +405,7 @@ def test_skeleton_hyperparameter_validation():
     with pytest.raises(ValueError):
         GAMSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, smoothing_lambda=0.0)
     with pytest.raises(ValueError):
-        RandomForestFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, criterion="invalid")
+        RandomForestFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, max_features=0)
     with pytest.raises(ValueError):
         RandomForestSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, max_features=0.0)
     with pytest.raises(ValueError):
@@ -416,7 +413,7 @@ def test_skeleton_hyperparameter_validation():
     with pytest.raises(ValueError):
         GBMSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, num_leaves=1)
     with pytest.raises(ValueError):
-        NeuralNetFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, activation="sigmoid")
+        NeuralNetFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, activation="invalid")
     with pytest.raises(ValueError):
         NeuralNetSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, hidden_layers=())
 

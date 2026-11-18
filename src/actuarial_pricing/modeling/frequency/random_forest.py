@@ -99,6 +99,8 @@ def _grow_tree(
 ) -> tuple[DecisionTreeRegressor, tuple[np.ndarray, ...]]:
     """Ajuste un arbre de Poisson sur un tirage avec remise ; l'ordre des modalités vient de ce seul tirage."""
     counts = _bootstrap_counts(seed, y.size)
+    if float(np.dot(y, counts)) <= 0.0:
+        counts = np.ones(y.size, dtype=np.int64)
     rows = np.flatnonzero(counts)
     levels = cat_levels if cat_levels is not None else _extract_cat_levels(x_base, cat_idx)
     tables = _category_tables(x_base, cat_idx, n_levels, y, volumes, counts, cat_levels=levels)

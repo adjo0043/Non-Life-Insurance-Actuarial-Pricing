@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import math
-import os
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Callable, ClassVar, Final, Optional, Self, TypeVar
@@ -140,12 +138,8 @@ def _freeze_array(values: Sequence[float]) -> np.ndarray:
 
 
 def _run_parallel_networks(worker_fn: Callable[[int], _T], child_seeds: Sequence[int]) -> list[_T]:
-    """Entraîne les réseaux indépendants en parallèle par threads (NumPy libère le GIL)."""
-    if len(child_seeds) <= 1:
-        return [worker_fn(s) for s in child_seeds]
-    max_workers = min(len(child_seeds), max(1, os.cpu_count() or 4))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        return list(pool.map(worker_fn, child_seeds))
+    """Entraîne séquentiellement chaque réseau indépendant (évite les accès concurrents à OpenBLAS sous Windows)."""
+    return [worker_fn(s) for s in child_seeds]
 
 
 class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
