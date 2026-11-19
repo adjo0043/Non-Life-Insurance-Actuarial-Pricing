@@ -10,6 +10,7 @@ from .transformers import (
     UpperBoundCapper,
     extract_capping_and_missingness_indicators,
     extract_flg_driv_m_age,
+    extract_flg_driv_y_age,
     extract_flg_missing_ycf,
     extract_flg_veh_age,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "UpperBoundCapper",
     "extract_capping_and_missingness_indicators",
     "extract_flg_driv_m_age",
+    "extract_flg_driv_y_age",
     "extract_flg_missing_ycf",
     "extract_flg_veh_age",
 ]

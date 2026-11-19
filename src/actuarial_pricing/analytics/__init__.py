@@ -25,12 +25,10 @@ from .exposure import (
 )
 from .extremes import (
     CameronTrivediTestResult,
-    ExtremeThresholdDiagnostics,
     audit_claim_to_value_ratio,
     cameron_trivedi_test,
     compute_hill_estimator,
     compute_mean_excess,
-    select_extreme_claim_threshold,
 )
 
 __all__ = [
@@ -42,7 +40,6 @@ __all__ = [
     "DEFAULT_NUMERICAL_FEATURES",
     "DEFAULT_PCA_FEATURES",
     "ExposureProportionalityAudit",
-    "ExtremeThresholdDiagnostics",
     "GroupedClaimsTable",
     "audit_claim_to_value_ratio",
     "audit_driver_age_by_year",
@@ -57,7 +54,6 @@ __all__ = [
     "compute_pearson_matrix",
     "compute_spearman_matrix",
     "one_way_claims_table",
-    "select_extreme_claim_threshold",
     "severity_inflation_index",
     "summarize_claims_by_group",
 ]

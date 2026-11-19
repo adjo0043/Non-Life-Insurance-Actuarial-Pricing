@@ -32,6 +32,7 @@ __all__ = [
     "UpperBoundCapper",
     "extract_capping_and_missingness_indicators",
     "extract_flg_driv_m_age",
+    "extract_flg_driv_y_age",
     "extract_flg_missing_ycf",
     "extract_flg_veh_age",
 ]
@@ -152,12 +153,15 @@ class FeatureTransformer(ABC):
         pre_missing_ycf = np.array(dataset.column_array("flg_missing_ycf"), dtype=np.float64, copy=True)
         pre_missing_ycf.flags.writeable = False
         pre_flg_driv_age = dataset._col_cache.get("flg_driv_m_age")
+        pre_flg_driv_y_age = dataset._col_cache.get("flg_driv_y_age")
         pre_flg_veh_age = dataset._col_cache.get("flg_veh_age")
         transformed_records = [self.transform_record(record) for record in dataset]
         result = PolicyDataset._from_trusted(transformed_records, id_set=dataset._id_set, check_rep=False)
         result._col_cache["flg_missing_ycf"] = pre_missing_ycf
         if pre_flg_driv_age is not None:
             result._col_cache["flg_driv_m_age"] = pre_flg_driv_age
+        if pre_flg_driv_y_age is not None:
+            result._col_cache["flg_driv_y_age"] = pre_flg_driv_y_age
         if pre_flg_veh_age is not None:
             result._col_cache["flg_veh_age"] = pre_flg_veh_age
         assert self._rep_ok(), f"{type(self).__name__} rep invariant violated after transform_dataset()."
@@ -422,16 +426,17 @@ class DriverAgeCapper(FeatureTransformer):
             dataset: Jeu de données non vide à transformer.
 
         Returns:
-            Nouveau PolicyDataset valide avec les âges plafonnés et ``flg_driv_m_age`` tracé.
+            Nouveau PolicyDataset valide avec les âges plafonnés, ``flg_driv_m_age`` et
+            ``flg_driv_y_age`` calculés avant écrêtement.
         """
         self._validate_transform_dataset(dataset)
-        pre_flg = (
-            dataset._col_cache.get("flg_driv_m_age")
-            if (self.min_age, self.max_age) == DRIVER_AGE_CAPPING_BOUNDS
-            else None
-        )
+        default_bounds = (self.min_age, self.max_age) == DRIVER_AGE_CAPPING_BOUNDS
+        pre_flg = dataset._col_cache.get("flg_driv_m_age") if default_bounds else None
         if pre_flg is None:
             pre_flg = extract_flg_driv_m_age(dataset, min_age=self.min_age, max_age=self.max_age)
+        pre_flg_y = dataset._col_cache.get("flg_driv_y_age") if default_bounds else None
+        if pre_flg_y is None:
+            pre_flg_y = extract_flg_driv_y_age(dataset, min_age=self.min_age, max_age=self.max_age)
         pre_flg_veh = dataset._col_cache.get("flg_veh_age")
         if pre_flg_veh is None:
             pre_flg_veh = extract_flg_veh_age(dataset)
@@ -459,7 +464,11 @@ class DriverAgeCapper(FeatureTransformer):
             dataset,
             records,
             modified_cols,
-            extra_indicators={"flg_driv_m_age": pre_flg, "flg_veh_age": pre_flg_veh},
+            extra_indicators={
+                "flg_driv_m_age": pre_flg,
+                "flg_driv_y_age": pre_flg_y,
+                "flg_veh_age": pre_flg_veh,
+            },
         )
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
@@ -920,6 +929,39 @@ def extract_flg_driv_m_age(
     return flg
 
 
+def extract_flg_driv_y_age(
+    dataset: PolicyDataset,
+    *,
+    min_age: int = DRIVER_AGE_CAPPING_BOUNDS[0],
+    max_age: int = DRIVER_AGE_CAPPING_BOUNDS[1],
+) -> np.ndarray:
+    """Construit l'indicateur ``flg_driv_y_age`` (1.0 si driv_y_age < min_age ou > max_age, 0.0 sinon).
+
+    Signale les conducteurs additionnels dont l'âge sera modifié par ``DriverAgeCapper``
+    (par exemple les conducteurs de 16 ou 17 ans ramenés à 18). Vaut 0.0 lorsque
+    ``driv_y_age`` est manquant. Si ``dataset`` a déjà été écrêté avec les bornes par défaut,
+    l'indicateur calculé avant écrêtement et mis en cache est renvoyé.
+
+    Args:
+        dataset: Jeu de données non vide.
+        min_age: Borne d'âge inférieure.
+        max_age: Borne d'âge supérieure.
+
+    Returns:
+        Tableau NumPy float64 en lecture seule.
+    """
+    _validate_nonempty_dataset(dataset)
+    if not (_is_int(min_age) and _is_int(max_age)) or min_age > max_age:
+        raise ValueError(f"require int min_age <= max_age, got [{min_age!r}, {max_age!r}]")
+    if (min_age, max_age) == DRIVER_AGE_CAPPING_BOUNDS and "flg_driv_y_age" in dataset._col_cache:
+        return dataset.column_array("flg_driv_y_age")
+    ages = dataset.column_array("driv_y_age")
+    observed = np.isfinite(ages)
+    flg = np.where(observed & ((ages < min_age) | (ages > max_age)), 1.0, 0.0).astype(np.float64)
+    flg.flags.writeable = False
+    return flg
+
+
 def extract_flg_veh_age(
     dataset: PolicyDataset,
     *,
@@ -977,12 +1019,14 @@ def extract_capping_and_missingness_indicators(
         max_veh_age: Borne supérieure de l'âge du véhicule (par défaut 25 ans).
 
     Returns:
-        Dictionnaire en lecture seule contenant ``flg_driv_m_age``, ``flg_veh_age`` et ``flg_missing_ycf``.
+        Dictionnaire en lecture seule contenant ``flg_driv_m_age``, ``flg_driv_y_age``,
+        ``flg_veh_age`` et ``flg_missing_ycf``.
     """
     _validate_nonempty_dataset(dataset)
     return MappingProxyType(
         {
             "flg_driv_m_age": extract_flg_driv_m_age(dataset, min_age=min_driver_age, max_age=max_driver_age),
+            "flg_driv_y_age": extract_flg_driv_y_age(dataset, min_age=min_driver_age, max_age=max_driver_age),
             "flg_veh_age": extract_flg_veh_age(dataset, max_veh_age=max_veh_age),
             "flg_missing_ycf": extract_flg_missing_ycf(dataset),
         }

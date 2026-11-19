@@ -99,6 +99,7 @@ CONTROL_AND_INDICATOR_FEATURES: Final[frozenset[str]] = frozenset(
     {
         _YEAR_COLUMN,
         "flg_driv_m_age",
+        "flg_driv_y_age",
         "flg_veh_age",
         "flg_missing_ycf",
     }

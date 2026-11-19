@@ -263,16 +263,7 @@ def compute_pearson_matrix(
     columns: Sequence[str] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
-    """Calcule la matrice de corrélation linéaire de Pearson sur les colonnes numériques.
-
-    Args:
-        dataset: Jeu de données non vide.
-        numerical_cols: Noms des colonnes numériques à analyser (optionnel).
-        columns: Alias optionnel pour ``numerical_cols``.
-
-    Returns:
-        Objet CorrelationMatrixResult contenant la matrice symétrique de Pearson.
-    """
+    """Calcule la matrice de corrélation linéaire de Pearson sur les colonnes numériques."""
     target_cols = columns if columns is not None else numerical_cols
     return compute_correlation_matrix(dataset, columns=target_cols, method="pearson", weights=weights)
 
@@ -284,16 +275,7 @@ def compute_spearman_matrix(
     columns: Sequence[str] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
-    """Calcule la matrice de corrélation des rangs de Spearman sur les colonnes numériques.
-
-    Args:
-        dataset: Jeu de données non vide.
-        numerical_cols: Noms des colonnes numériques à analyser (optionnel).
-        columns: Alias optionnel pour ``numerical_cols``.
-
-    Returns:
-        Objet CorrelationMatrixResult contenant la matrice symétrique de Spearman.
-    """
+    """Calcule la matrice de corrélation des rangs de Spearman sur les colonnes numériques."""
     target_cols = columns if columns is not None else numerical_cols
     return compute_correlation_matrix(dataset, columns=target_cols, method="spearman", weights=weights)
 
@@ -360,9 +342,21 @@ def _discretize_column_for_cramers_v(
     return codes
 
 
-def _pairwise_cramers_v(codes_a: np.ndarray, codes_b: np.ndarray) -> float:
-    """Calcule le V de Cramér dans [0, 1] en excluant par paire les valeurs manquantes (codes < 0)."""
+def _pairwise_cramers_v(
+    codes_a: np.ndarray,
+    codes_b: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> float:
+    """Calcule le V de Cramér corrigé (Bergsma) dans [0, 1], éventuellement pondéré.
+
+    Lorsque ``weights`` est fourni, la table de contingence agrège les poids et la correction
+    de biais utilise la taille d'échantillon effective de Kish ``n_eff = (sum w)^2 / sum(w^2)``,
+    ce qui rend l'estimateur invariant au changement d'échelle des poids et exact si les poids
+    sont uniformes.
+    """
     valid = (codes_a >= 0) & (codes_b >= 0)
+    if weights is not None:
+        valid = valid & (weights > 0.0)
     n = int(valid.sum())
     if n < 2:
         return 0.0
@@ -374,21 +368,40 @@ def _pairwise_cramers_v(codes_a: np.ndarray, codes_b: np.ndarray) -> float:
     k = int(b_idx.max()) + 1 if b_idx.size else 0
     if r <= 1 or k <= 1:
         return 0.0
+
     obs = np.zeros((r, k), dtype=np.float64)
-    np.add.at(obs, (a_idx, b_idx), 1.0)
-    row_sums = obs.sum(axis=1, keepdims=True)
-    col_sums = obs.sum(axis=0, keepdims=True)
-    expected = (row_sums * col_sums) / float(n)
+    if weights is None:
+        np.add.at(obs, (a_idx, b_idx), 1.0)
+        total_w = float(n)
+        n_eff = float(n)
+    else:
+        w = weights[valid]
+        total_w = float(w.sum())
+        w_sq_sum = float(np.sum(w * w))
+        if total_w <= 0.0 or w_sq_sum <= 0.0:
+            return 0.0
+        np.add.at(obs, (a_idx, b_idx), w)
+        n_eff = (total_w * total_w) / w_sq_sum
+        if n_eff <= 1.0:
+            return 0.0
+
+    props = obs / total_w
+    row_sums = props.sum(axis=1, keepdims=True)
+    col_sums = props.sum(axis=0, keepdims=True)
+    expected = row_sums * col_sums
     nonzero = expected > 0.0
-    chi2 = float(np.sum(((obs[nonzero] - expected[nonzero]) ** 2) / expected[nonzero]))
-    phi2 = chi2 / float(n)
-    phi2corr = max(0.0, phi2 - float((k - 1) * (r - 1)) / float(max(n - 1, 1)))
-    rcorr = float(r) - float((r - 1) ** 2) / float(max(n - 1, 1))
-    kcorr = float(k) - float((k - 1) ** 2) / float(max(n - 1, 1))
+    phi2 = float(np.sum(((props[nonzero] - expected[nonzero]) ** 2) / expected[nonzero]))
+    denom_n = max(n_eff - 1.0, 1.0)
+    phi2_raw = phi2 - float((k - 1) * (r - 1)) / denom_n
+    # Évite qu'un résidu d'arrondi flottant (~1e-16) ne soit amplifié en ~1e-8 par sqrt()
+    if phi2_raw <= 1e-14 * max(1.0, phi2):
+        return 0.0
+    rcorr = float(r) - float((r - 1) ** 2) / denom_n
+    kcorr = float(k) - float((k - 1) ** 2) / denom_n
     denom = min(kcorr - 1.0, rcorr - 1.0)
     if denom <= 1e-15:
         return 0.0
-    v = float(np.sqrt(max(0.0, phi2corr / denom)))
+    v = float(np.sqrt(phi2_raw / denom))
     return float(np.clip(v, 0.0, 1.0))
 
 
@@ -401,6 +414,7 @@ def compute_cramers_v_matrix(
     n_bins: int = 5,
     columns: Sequence[str] | None = None,
     extra_arrays: Mapping[str, np.ndarray] | None = None,
+    weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
     """Calcule la matrice d'association du V de Cramér (dans [0, 1]).
 
@@ -412,6 +426,7 @@ def compute_cramers_v_matrix(
         n_bins: Nombre de classes quantiles pour les variables numériques (>= 2).
         columns: Alias optionnel pour ``categorical_cols``.
         extra_arrays: Colonnes calculées hors du jeu de données (ex. indicatrices ``flg_*``).
+        weights: Pondération (None, ``"exposure"`` ou tableau de poids explicite).
 
     Returns:
         Objet CorrelationMatrixResult contenant les coefficients V de Cramér dans [0.0, 1.0].
@@ -462,6 +477,7 @@ def compute_cramers_v_matrix(
         dataset.column_array(name)  # lève KeyError si la colonne est inconnue
 
     col_names = _filter_non_degenerate(dataset, col_names)
+    w_all = _resolve_weights(dataset, weights)
 
     coded_cols: list[np.ndarray] = []
     for name in col_names:
@@ -493,12 +509,13 @@ def compute_cramers_v_matrix(
             codes_x[~miss_x] = np.unique(valid_tok, return_inverse=True)[1].astype(np.int64)
         names_all.append(extra_name)
         coded_cols.append(codes_x)
+
     col_names = tuple(names_all)
     k = len(col_names)
     mat = np.eye(k, dtype=np.float64)
     for i in range(k):
         for j in range(i + 1, k):
-            v = _pairwise_cramers_v(coded_cols[i], coded_cols[j])
+            v = _pairwise_cramers_v(coded_cols[i], coded_cols[j], weights=w_all)
             mat[i, j] = v
             mat[j, i] = v
 
@@ -531,30 +548,7 @@ def compute_pca_diagnostics(
     columns: Sequence[str] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> Mapping[str, np.ndarray]:
-    """Réalise une Analyse en Composantes Principales (ACP) normée sur les variables numériques.
-
-    Centre et réduit les variables quantitatives complètes (par défaut ``veh_power``,
-    ``veh_weight``, ``veh_value``, ``veh_age``, ``driv_m_age``, ``cont_seniority``) et
-    retourne les valeurs propres, la part de variance expliquée, les coordonnées sur le
-    cercle des corrélations (``loadings``) et la qualité de représentation (``cos2``).
-
-    Args:
-        dataset: Jeu de données non vide.
-        numerical_cols: Noms des colonnes numériques à inclure (optionnel).
-        n_components: Nombre de composantes principales à retenir (par défaut toutes).
-        columns: Alias optionnel pour ``numerical_cols``.
-        weights: Poids des polices (None, ``"exposure"`` ou tableau) pour centrer, réduire et corréler.
-
-    Returns:
-        Dictionnaire en lecture seule contenant ``eigenvalues``, ``explained_variance_ratio``,
-        ``cumulative_variance_ratio``, ``loadings``, ``cos2`` et ``condition_indices``.
-
-    Raises:
-        TypeError: Si ``dataset`` ou ``n_components`` n'a pas le bon type.
-        EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si les colonnes ou ``n_components`` sont invalides.
-        KeyError: Si une colonne est inconnue.
-    """
+    """Réalise une Analyse en Composantes Principales (ACP) normée sur les variables numériques."""
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if n_components is not None and (isinstance(n_components, bool) or not isinstance(n_components, int)):
@@ -606,7 +600,6 @@ def compute_pca_diagnostics(
             z_mat[:, j] = 0.0
             zero_var_cols += 1
 
-    # Matrice de corrélation / covariance standardisée de taille (p, p)
     cov = (z_mat.T @ z_mat) / float(max(n, 1)) if w is None else ((z_mat.T * w) @ z_mat) / float(w.sum())
     cov = 0.5 * (cov + cov.T)
     eigvals, eigvecs = np.linalg.eigh(cov)
@@ -621,7 +614,6 @@ def compute_pca_diagnostics(
         explained_ratio_full = np.full(p, 1.0 / float(p), dtype=np.float64)
     cumulative_ratio_full = np.clip(np.cumsum(explained_ratio_full), 0.0, 1.0)
 
-    # Coordonnées sur le cercle des corrélations (loadings) et cos2
     circle_loadings = np.clip(eigvecs[:, :k] * np.sqrt(eigvals[:k]), -1.0, 1.0)
     cos2_mat = np.clip(circle_loadings ** 2, 0.0, 1.0)
 
@@ -649,21 +641,7 @@ def audit_driver_age_by_year(
     min_age: int = 18,
     max_age: int = 80,
 ) -> Mapping[int, Mapping[str, float | int]]:
-    """Réalise un audit de l'âge des conducteurs (principal et additionnel) par année d'exercice.
-
-    Args:
-        dataset: Jeu de données non vide.
-        min_age: Borne d'âge inférieure pour l'audit d'écrêtement (par défaut 18 ans).
-        max_age: Borne d'âge supérieure pour l'audit d'écrêtement (par défaut 80 ans).
-
-    Returns:
-        Dictionnaire en lecture seule indexé par année ``admi_risk_year`` (int).
-
-    Raises:
-        TypeError: Si ``dataset``, ``min_age`` ou ``max_age`` n'a pas le type attendu.
-        EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si ``min_age > max_age``.
-    """
+    """Réalise un audit de l'âge des conducteurs (principal et additionnel) par année d'exercice."""
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:

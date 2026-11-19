@@ -1,4 +1,4 @@
-"""Diagnostics de valeurs extrêmes, test de surdispersion de Cameron-Trivedi, choix du seuil d'écrêtement et ratio coût/valeur."""
+"""Diagnostics de valeurs extrêmes (excès moyen, Hill), test de surdispersion de Cameron-Trivedi et ratio coût/valeur."""
 
 from __future__ import annotations
 
@@ -14,12 +14,10 @@ from actuarial_pricing.domain.exceptions import EmptyDatasetError
 
 __all__ = [
     "CameronTrivediTestResult",
-    "ExtremeThresholdDiagnostics",
     "audit_claim_to_value_ratio",
     "cameron_trivedi_test",
     "compute_hill_estimator",
     "compute_mean_excess",
-    "select_extreme_claim_threshold",
 ]
 
 
@@ -65,55 +63,6 @@ def _extract_positive_severities(
     if severities.size == 0:
         raise ValueError("No strictly positive claim severities found.")
     return severities
-
-
-@dataclass(frozen=True)
-class ExtremeThresholdDiagnostics:
-    """Résultats d'analyse des excès moyens et de l'indice de queue de Hill sur une grille de seuils.
-
-    Args:
-        candidate_thresholds: Grille strictement croissante de seuils candidats (en euros).
-        mean_excess_values: Valeurs d'excès moyen empirique ``e(u) = moyenne(S - u | S > u) >= 0``.
-        hill_estimates: Estimations de l'indice de Hill ``xi(u) > 0`` pour chaque seuil.
-        recommended_threshold: Seuil d'écrêtement recommandé parmi ``candidate_thresholds``.
-        exceedance_counts: Nombre d'excès ``k(u)`` au-dessus de chaque seuil candidat.
-    """
-
-    candidate_thresholds: tuple[float, ...]
-    mean_excess_values: tuple[float, ...]
-    hill_estimates: tuple[float, ...]
-    recommended_threshold: float
-    exceedance_counts: tuple[int, ...] = ()
-
-    def _rep_ok(self) -> bool:
-        """Vérifie la cohérence des tuples de diagnostics et du seuil recommandé."""
-        if not (
-            isinstance(self.candidate_thresholds, tuple)
-            and isinstance(self.mean_excess_values, tuple)
-            and isinstance(self.hill_estimates, tuple)
-        ):
-            return False
-        k = len(self.candidate_thresholds)
-        if k == 0 or len(self.mean_excess_values) != k or len(self.hill_estimates) != k:
-            return False
-        if not all(_is_finite_real(u) and u > 0.0 for u in self.candidate_thresholds):
-            return False
-        if any(self.candidate_thresholds[i] >= self.candidate_thresholds[i + 1] for i in range(k - 1)):
-            return False
-        if not all(_is_finite_real(e) and e >= 0.0 for e in self.mean_excess_values):
-            return False
-        if not all(_is_finite_real(h) and h > 0.0 for h in self.hill_estimates):
-            return False
-        if not (_is_finite_real(self.recommended_threshold) and self.recommended_threshold > 0.0):
-            return False
-        if self.recommended_threshold not in self.candidate_thresholds:
-            return False
-        if self.exceedance_counts and (
-            len(self.exceedance_counts) != k
-            or not all(isinstance(c, int) and c >= 0 for c in self.exceedance_counts)
-        ):
-            return False
-        return True
 
 
 def compute_mean_excess(
@@ -316,146 +265,6 @@ def audit_claim_to_value_ratio(
             "veh_values": _freeze_array(veh_values[valid_mask]),
         }
     )
-
-
-def select_extreme_claim_threshold(
-    dataset: PolicyDataset,
-    candidate_thresholds: Sequence[float] | None = None,
-    *,
-    min_exceedances: int = 30,
-    inflation_index: Mapping[int, float] | None = None,
-) -> ExtremeThresholdDiagnostics:
-    """Évalue l'excès moyen et l'estimateur de Hill sur une grille de seuils et recommande un plafond.
-
-    Args:
-        dataset: Jeu de données contenant des sinistres positifs.
-        candidate_thresholds: Séquence strictement croissante de seuils positifs en euros (optionnel).
-        min_exceedances: Nombre minimal d'excès requis pour stabiliser le choix du seuil (30).
-        inflation_index: Facteurs d'indexation par exercice (optionnel).
-
-    Returns:
-        Objet ExtremeThresholdDiagnostics résumant les indicateurs et le seuil retenu.
-
-    Raises:
-        TypeError: Si ``dataset`` ou ``candidate_thresholds`` n'a pas le type attendu.
-        EmptyDatasetError: Si le jeu de données est vide ou ne comporte aucun sinistre positif.
-        ValueError: Si la grille de seuils est invalide ou si aucun seuil ne respecte ``min_exceedances``.
-    """
-    if not isinstance(dataset, PolicyDataset):
-        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
-    if dataset.size() == 0:
-        raise EmptyDatasetError("Cannot select an extreme claim threshold on an empty PolicyDataset.")
-    if isinstance(min_exceedances, bool) or not isinstance(min_exceedances, int) or min_exceedances < 1:
-        raise ValueError(f"min_exceedances must be an int >= 1, got {min_exceedances!r}.")
-
-    severities = _extract_positive_severities(dataset, inflation_index)
-
-    if candidate_thresholds is None:
-        q_grid = np.unique(np.quantile(severities, np.linspace(0.80, 0.99, 15)))
-        thresholds = [float(u) for u in q_grid if float(u) > 0.0]
-        if not thresholds:
-            thresholds = [float(np.median(severities))]
-    else:
-        if not isinstance(candidate_thresholds, Sequence) or isinstance(candidate_thresholds, (str, bytes)):
-            raise TypeError("candidate_thresholds must be a Sequence of positive floats.")
-        if len(candidate_thresholds) == 0:
-            raise ValueError("candidate_thresholds must not be empty.")
-
-        thresholds = []
-        for u in candidate_thresholds:
-            if not _is_finite_real(u) or float(u) <= 0.0:
-                raise ValueError(f"Every candidate threshold must be a finite float > 0, got {u!r}.")
-            thresholds.append(float(u))
-
-        for i in range(len(thresholds) - 1):
-            if thresholds[i] >= thresholds[i + 1]:
-                raise ValueError(
-                    f"candidate_thresholds must be strictly increasing; found {thresholds[i]} >= {thresholds[i + 1]}."
-                )
-
-    log_sev = np.log(severities)
-    fallback_hill = max(float(np.std(log_sev)) if log_sev.size > 1 else 0.25, 0.05)
-
-    mean_excess_list: list[float] = []
-    hill_list: list[float] = []
-    exceedance_counts: list[int] = []
-
-    for u in thresholds:
-        exceedances = severities[severities > u]
-        k_u = int(exceedances.size)
-        exceedance_counts.append(k_u)
-        if k_u >= 1:
-            e_u = float(np.mean(exceedances - u))
-            xi_u = float(np.mean(np.log(exceedances / u)))
-            mean_excess_list.append(max(0.0, e_u))
-            hill_list.append(max(1e-6, xi_u))
-        else:
-            # Valeur de repli lorsque le seuil dépasse le maximum observé sur un petit échantillon
-            mean_excess_list.append(0.0)
-            hill_list.append(hill_list[-1] if hill_list else fallback_hill)
-
-    eligible = [idx for idx, k_u in enumerate(exceedance_counts) if k_u >= min_exceedances]
-    if not eligible:
-        raise ValueError(
-            f"No candidate threshold leaves at least {min_exceedances} exceedances "
-            f"(max k(u) = {max(exceedance_counts)})."
-        )
-
-    m = len(thresholds)
-    m_elig = len(eligible)
-    if m_elig == 1 or m == 1:
-        recommended = thresholds[eligible[0]]
-    else:
-        hill_arr = np.asarray(hill_list, dtype=np.float64)
-        me_arr = np.asarray(mean_excess_list, dtype=np.float64)
-        u_arr = np.asarray(thresholds, dtype=np.float64)
-        elig_idx = np.asarray(eligible, dtype=np.int64)
-
-        # Pentes locales de la fonction d'excès moyen e(u) sur les seuils éligibles
-        slopes = np.zeros(m, dtype=np.float64)
-        for pos_i, i in enumerate(eligible):
-            if 0 < pos_i < m_elig - 1:
-                i_prev, i_next = eligible[pos_i - 1], eligible[pos_i + 1]
-                slopes[i] = (me_arr[i_next] - me_arr[i_prev]) / (u_arr[i_next] - u_arr[i_prev])
-            elif pos_i == 0:
-                i_next = eligible[1]
-                slopes[i] = (me_arr[i_next] - me_arr[i]) / (u_arr[i_next] - u_arr[i])
-            else:
-                i_prev = eligible[m_elig - 2]
-                slopes[i] = (me_arr[i] - me_arr[i_prev]) / (u_arr[i] - u_arr[i_prev])
-
-        hill_scale = max(float(np.std(hill_arr[elig_idx])), 1e-6)
-        slope_scale = max(float(np.std(slopes[elig_idx])), 1e-6)
-        du_diffs = np.diff(u_arr[elig_idx])
-        du_scale = max(float(np.median(du_diffs[du_diffs > 0.0])) if np.any(du_diffs > 0.0) else 1.0, 1e-12)
-
-        best_idx = eligible[0]
-        best_score = math.inf
-        for pos_i, idx in enumerate(eligible):
-            neighbors = [eligible[p] for p in (pos_i - 1, pos_i + 1) if 0 <= p < m_elig]
-            hill_rates = []
-            slope_rates = []
-            for j in neighbors:
-                step_j = max(abs(float(u_arr[idx] - u_arr[j])) / du_scale, 1e-12)
-                hill_rates.append(abs(float(hill_arr[idx] - hill_arr[j])) / step_j)
-                slope_rates.append(abs(float(slopes[idx] - slopes[j])) / step_j)
-            hill_instab = float(np.mean(hill_rates)) / hill_scale
-            slope_instab = float(np.mean(slope_rates)) / slope_scale
-            score = hill_instab + slope_instab
-            if score < best_score:
-                best_score = score
-                best_idx = idx
-        recommended = thresholds[best_idx]
-
-    diag = ExtremeThresholdDiagnostics(
-        candidate_thresholds=tuple(thresholds),
-        mean_excess_values=tuple(mean_excess_list),
-        hill_estimates=tuple(hill_list),
-        recommended_threshold=float(recommended),
-        exceedance_counts=tuple(int(k) for k in exceedance_counts),
-    )
-    assert diag._rep_ok()
-    return diag
 
 
 _VALID_CT_FORMS: frozenset[str] = frozenset({"linear", "quadratic"})

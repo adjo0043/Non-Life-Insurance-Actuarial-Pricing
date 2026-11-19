@@ -8,7 +8,6 @@ from .analytics import (
     DEFAULT_PCA_FEATURES,
     CameronTrivediTestResult,
     CorrelationMatrixResult,
-    ExtremeThresholdDiagnostics,
     audit_claim_to_value_ratio,
     audit_driver_age_by_year,
     cameron_trivedi_test,
@@ -19,7 +18,6 @@ from .analytics import (
     compute_pca_diagnostics,
     compute_pearson_matrix,
     compute_spearman_matrix,
-    select_extreme_claim_threshold,
 )
 from .domain import (
     DRIVER_AGE_CAPPING_BOUNDS,
@@ -75,6 +73,7 @@ from .preprocessing import (
     MissingValueImputer,
     extract_capping_and_missingness_indicators,
     extract_flg_driv_m_age,
+    extract_flg_driv_y_age,
     extract_flg_missing_ycf,
     extract_flg_veh_age,
 )
@@ -106,6 +105,7 @@ __all__ = [
     "MissingValueImputer",
     "extract_capping_and_missingness_indicators",
     "extract_flg_driv_m_age",
+    "extract_flg_driv_y_age",
     "extract_flg_missing_ycf",
     "extract_flg_veh_age",
     # analyses statistiques
@@ -116,7 +116,6 @@ __all__ = [
     "DEFAULT_NUMERICAL_FEATURES",
     "DEFAULT_PCA_FEATURES",
     "DRIVER_AGE_CAPPING_BOUNDS",
-    "ExtremeThresholdDiagnostics",
     "VEHICLE_AGE_CAP",
     "audit_claim_to_value_ratio",
     "audit_driver_age_by_year",
@@ -128,7 +127,6 @@ __all__ = [
     "compute_pca_diagnostics",
     "compute_pearson_matrix",
     "compute_spearman_matrix",
-    "select_extreme_claim_threshold",
     # modélisation
     "ALL_RATING_FEATURES",
     "CATEGORICAL_FEATURES",

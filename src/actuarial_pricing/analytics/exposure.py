@@ -31,7 +31,6 @@ DEFAULT_EXPOSURE_BAND_EDGES: Final[tuple[float, ...]] = (
     0.0, 0.02, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.999, 1.011,
 )
 _MISSING_LABEL: Final[str] = "Missing"
-_Z_95: Final[float] = 1.959963984540054
 
 
 def _freeze(arr: np.ndarray, dtype: type = np.float64) -> np.ndarray:
@@ -82,21 +81,7 @@ def _severity_factors(years: np.ndarray, severity_index: Optional[Mapping[int, f
 
 @dataclass(frozen=True)
 class GroupedClaimsTable:
-    """Sinistralité agrégée par groupe (une ligne par modalité ou tranche).
-
-    Args:
-        variable: Nom de la variable de regroupement.
-        labels: Libellés des groupes, dans l'ordre d'affichage.
-        n_policies: Nombre de polices par groupe.
-        exposure: Exposition cumulée ``sum e_i`` (années-police).
-        claims: Nombre de sinistres ``sum N_i``.
-        frequency: Fréquence annualisée ``sum N_i / sum e_i``.
-        freq_ci_low, freq_ci_high: IC exact de Poisson (Garwood) à 95 % de la fréquence.
-        severity_mean: Sévérité moyenne pondérée ``sum C_i / sum N_i`` (NaN sans sinistre).
-        severity_median: Médiane du coût moyen ``S_i = C_i / N_i`` des polices sinistrées.
-        severity_se: Erreur standard de la sévérité moyenne, pondérée par le nombre de sinistres
-            (NaN avec moins de deux sinistres ; rempli de NaN s'il n'est pas fourni).
-    """
+    """Sinistralité agrégée par groupe (une ligne par modalité ou tranche)."""
 
     variable: str
     labels: tuple[str, ...]
@@ -163,21 +148,7 @@ def summarize_claims_by_group(
     order: Optional[Sequence[str]] = None,
     severity_index: Optional[Mapping[int, float]] = None,
 ) -> GroupedClaimsTable:
-    """Agrège exposition, sinistres et sévérité selon un vecteur de libellés de groupe.
-
-    Args:
-        dataset: Jeu de données à cibles observées.
-        group_labels: Libellé de groupe de chaque police (longueur ``dataset.size()``).
-        variable: Nom affiché de la variable de regroupement.
-        order: Ordre d'affichage des groupes (par défaut : ordre lexicographique).
-        severity_index: Facteur par exercice appliqué aux montants avant le calcul des sévérités.
-
-    Returns:
-        GroupedClaimsTable.
-
-    Raises:
-        ValueError: Si ``severity_index`` ne couvre pas un exercice présent ou contient un facteur non positif.
-    """
+    """Agrège exposition, sinistres et sévérité selon un vecteur de libellés de groupe."""
     e, n, c, yr = _observed_claims(dataset)
     c = c * _severity_factors(yr, severity_index)
     labels_arr = np.asarray([str(v) for v in group_labels], dtype=object)
@@ -244,26 +215,7 @@ def _band_labels(values: np.ndarray, edges: Sequence[float], *, digits: int = 4)
 
 @dataclass(frozen=True)
 class ExposureProportionalityAudit:
-    """Test de la proportionnalité ``E[N_i] = lambda * e_i`` sous-jacente à l'offset ``log(exposition)``.
-
-    Sous le modèle homogène ``mu_i = lambda_hat * e_i`` avec ``N_i`` binaire, la statistique de
-    Pearson vaut ``X2 = sum_{N_i = 1} 1 / (lambda_hat * e_i) - sum N_i`` ; sous la proportionnalité,
-    ``E[sum_i N_i / (lambda * e_i)] = n``, d'où ``phi_P ~ 1``. La colonne
-    ``pearson_share`` indique quelles tranches produisent l'excès.
-
-    Args:
-        table: Sinistralité par tranche d'exposition.
-        pearson_contribution: Contribution de chaque tranche à ``X2`` (modèle homogène).
-        pearson_share: Part de ``X2`` (dans [0, 1]) par tranche.
-        lambda_hat: Fréquence homogène ``sum N / sum e``.
-        phi_pearson: ``X2 / (n - 1)`` sous le modèle homogène.
-        beta_log_exposure: Coefficient estimé de ``log(e_i)`` dans ``N ~ Poisson(exp(a + b * log(e)))``.
-        se_beta_log_exposure: Erreur-type de Poisson de ce coefficient.
-        deviance_offset: Déviance du modèle à offset fixé (b = 1).
-        deviance_free: Déviance du modèle à coefficient libre.
-        lr_statistic: ``deviance_offset - deviance_free`` (khi-deux à 1 ddl sous b = 1).
-        lr_p_value: p-valeur du test.
-    """
+    """Test de la proportionnalité ``E[N_i] = lambda * e_i`` sous-jacente à l'offset ``log(exposition)``."""
 
     table: GroupedClaimsTable
     pearson_contribution: np.ndarray
@@ -312,7 +264,13 @@ def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     return float(2.0 * np.sum(dev - (y - mu)))
 
 
-def _fit_poisson_log_exposure(y: np.ndarray, log_e: np.ndarray, *, max_iter: int = 100, tol: float = 1e-10) -> tuple[float, float, float]:
+def _fit_poisson_log_exposure(
+    y: np.ndarray,
+    log_e: np.ndarray,
+    *,
+    max_iter: int = 100,
+    tol: float = 1e-10,
+) -> tuple[float, float, float]:
     """Ajuste ``log(mu) = a + b * log(e)`` par Newton-Raphson et renvoie (b, se(b), déviance)."""
     y_sum = float(np.sum(y))
     if y_sum <= 0.0:
@@ -352,15 +310,7 @@ def audit_exposure_proportionality(
     dataset: PolicyDataset,
     band_edges: Sequence[float] = DEFAULT_EXPOSURE_BAND_EDGES,
 ) -> ExposureProportionalityAudit:
-    """Teste l'hypothèse de proportionnalité de la fréquence à l'exposition.
-
-    Args:
-        dataset: Jeu de données à cibles observées.
-        band_edges: Bornes [a, b) des tranches d'exposition.
-
-    Returns:
-        ExposureProportionalityAudit.
-    """
+    """Teste l'hypothèse de proportionnalité de la fréquence à l'exposition."""
     e, n, _, _ = _observed_claims(dataset)
     labels, order = _band_labels(e, band_edges)
     table = summarize_claims_by_group(dataset, labels, variable="admi_risk_exposure", order=order)
@@ -410,19 +360,7 @@ def one_way_claims_table(
     values: Optional[np.ndarray] = None,
     severity_index: Optional[Mapping[int, float]] = None,
 ) -> GroupedClaimsTable:
-    """Analyse univariée de la fréquence et de la sévérité selon une variable tarifaire.
-
-    Args:
-        dataset: Jeu de données à cibles observées.
-        column: Nom de la variable (lue dans ``dataset`` sauf si ``values`` est fourni).
-        bin_edges: Bornes [a, b) pour discrétiser une variable continue ; None pour une
-            variable catégorielle ou discrète (une ligne par valeur).
-        values: Valeurs explicites (ex. indicatrice calculée par un extracteur).
-        severity_index: Facteur par exercice appliqué aux montants (None : montants bruts).
-
-    Returns:
-        GroupedClaimsTable.
-    """
+    """Analyse univariée de la fréquence et de la sévérité selon une variable tarifaire."""
     arr = np.asarray(values) if values is not None else np.asarray(dataset.column_array(column))
     if arr.shape != (dataset.size(),):
         raise ValueError(f"values for {column!r} must have length {dataset.size()}.")
@@ -444,11 +382,7 @@ def claims_by_year_and_level(
     *,
     values: Optional[np.ndarray] = None,
 ) -> GroupedClaimsTable:
-    """Croise ``admi_risk_year`` avec une variable catégorielle ou une indicatrice.
-
-    Les libellés sont de la forme ``"2021 | 1"``. Sert à mesurer la confusion entre l'année
-    d'exercice et la collecte des données (``flg_missing_ycf``, ``driv_y_add_flg``).
-    """
+    """Croise ``admi_risk_year`` avec une variable catégorielle ou une indicatrice."""
     _, _, _, yr = _observed_claims(dataset)
     arr = np.asarray(values) if values is not None else np.asarray(dataset.column_array(column))
     if arr.shape != yr.shape:
@@ -460,23 +394,59 @@ def claims_by_year_and_level(
     return summarize_claims_by_group(dataset, labels, variable=f"admi_risk_year x {column}", order=order)
 
 
-def severity_inflation_index(dataset: PolicyDataset, *, base_year: int = 2024) -> Mapping[int, float]:
+def severity_inflation_index(
+    dataset: PolicyDataset,
+    *,
+    base_year: int = 2024,
+    cap_quantile: Optional[float] = None,
+) -> Mapping[int, float]:
     """Facteurs d'indexation des sévérités au niveau de ``base_year`` : ``S_base / S_t``.
 
-    ``S_t = sum C_i / sum N_i`` sur l'exercice t. Indice naïf :
-    il sert à rendre comparables les années dans l'analyse des valeurs extrêmes.
+    Args:
+        dataset: Jeu de données à cibles observées.
+        base_year: Exercice de référence ramené au facteur 1,0.
+        cap_quantile: Quantile optionnel dans ``(0, 1)`` (ex. ``0.95``) plafonnant les coûts
+            unitaires ``S_i = C_i / N_i`` avant le calcul de ``S_t`` afin d'éviter qu'un ou
+            deux sinistres extrêmes ne biaisent l'indice d'inflation d'un exercice entier.
+            ``None`` (par défaut) conserve la moyenne brute ``sum C_i / sum N_i``.
+
+    Returns:
+        Mapping en lecture seule ``{exercice: facteur}``.
 
     Raises:
-        ValueError: Si ``base_year`` est absente ou si une année n'a aucun sinistre.
+        ValueError: Si ``base_year`` est absente, ``cap_quantile`` invalide ou une année sans sinistre.
     """
     _, n, c, yr = _observed_claims(dataset)
     years = sorted(set(int(y) for y in yr.tolist()))
     if base_year not in years:
         raise ValueError(f"base_year {base_year} is not present in the dataset (years: {years}).")
+
+    if cap_quantile is not None:
+        if (
+            isinstance(cap_quantile, bool)
+            or not isinstance(cap_quantile, (int, float))
+            or not math.isfinite(float(cap_quantile))
+            or not (0.0 < float(cap_quantile) < 1.0)
+        ):
+            raise ValueError(f"cap_quantile must be in (0, 1), got {cap_quantile!r}.")
+        pos = n >= 1.0
+        if not bool(np.any(pos)):
+            raise ValueError("No positive claim found: cannot build a capped severity index.")
+        unit_sev = np.zeros_like(c, dtype=np.float64)
+        unit_sev[pos] = c[pos] / n[pos]
+        cap_val = float(np.quantile(unit_sev[pos], float(cap_quantile)))
+        c_eff = np.where(pos, n * np.minimum(unit_sev, cap_val), 0.0)
+    else:
+        c_eff = c
+
     sev: dict[int, float] = {}
     for y in years:
         m = yr == y
-        if n[m].sum() <= 0.0:
+        n_sum = float(n[m].sum())
+        if n_sum <= 0.0:
             raise ValueError(f"No claim in year {y}: cannot build a severity index.")
-        sev[y] = float(c[m].sum() / n[m].sum())
+        sev_y = float(c_eff[m].sum() / n_sum)
+        if sev_y <= 0.0:
+            raise ValueError(f"Non-positive severity in year {y}: cannot build a severity index.")
+        sev[y] = sev_y
     return MappingProxyType({y: sev[base_year] / sev[y] for y in years})

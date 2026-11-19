@@ -43,7 +43,9 @@ _PURPOSES: Final[tuple[str, ...]] = get_args(Purpose)
 # Une année bissextile vaut 366 / 365.25 ~= 1.00205 années-police.
 EXPOSURE_UPPER_BOUND: Final[float] = 1.01
 
+# Blocs de sinistralité par péril : RC dommages matériels (MD) et RC dommages corporels (BI).
 _CLAIM_COLUMNS: Final = ("claim_nb_tpl_md", "claim_amt_cut_tpl_md")
+_CLAIM_COLUMNS_BI: Final = ("claim_nb_tpl_bi", "claim_amt_cut_tpl_bi")
 
 # Colonnes lues par PolicyRecord.from_csv_row (les colonnes supplémentaires sont ignorées).
 REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
@@ -53,6 +55,7 @@ REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
     "driv_m_age", "driv_y_age", "driv_y_add_flg",
     "geo_postcode_2digits",
     *_CLAIM_COLUMNS,
+    *_CLAIM_COLUMNS_BI,
 )  # fmt: skip
 
 
@@ -76,7 +79,8 @@ class PolicyRecord(_ValidatedObject):
         vehicle: Caractéristiques du véhicule assuré.
         driver: Profil des conducteurs déclarés.
         geo_postcode_2digits: Zone postale belge à 2 chiffres (entre 10 et 99).
-        outcome: Sinistralité observée (None pour l'échantillon "game").
+        outcome: Sinistralité RC matérielle observée (None pour l'échantillon "game").
+        outcome_bi: Sinistralité RC corporelle observée (None pour l'échantillon "game").
     """
 
     policy_id: int
@@ -88,6 +92,7 @@ class PolicyRecord(_ValidatedObject):
     driver: DriverProfile
     geo_postcode_2digits: int
     outcome: Optional[ClaimOutcome] = None
+    outcome_bi: Optional[ClaimOutcome] = None
 
     def __post_init__(self) -> None:
         if _is_int(self.admi_risk_exposure):
@@ -119,10 +124,12 @@ class PolicyRecord(_ValidatedObject):
         plo, phi = POSTCODE_2DIGITS_RANGE
         if not (_is_int(self.geo_postcode_2digits) and plo <= self.geo_postcode_2digits <= phi):
             v.append(f"geo_postcode_2digits={self.geo_postcode_2digits!r} not an int in [{plo}, {phi}]")
-        if self.outcome is not None and not isinstance(self.outcome, ClaimOutcome):
-            v.append("outcome is neither None nor a ClaimOutcome")
-        if self.purpose != "train" and self.outcome is not None:
-            v.append(f"purpose={self.purpose!r} must not carry an outcome")
+        for name in ("outcome", "outcome_bi"):
+            out = getattr(self, name)
+            if out is not None and not isinstance(out, ClaimOutcome):
+                v.append(f"{name} is neither None nor a ClaimOutcome")
+            if self.purpose != "train" and out is not None:
+                v.append(f"purpose={self.purpose!r} must not carry {name}")
         return v
 
     @classmethod
@@ -170,28 +177,34 @@ class PolicyRecord(_ValidatedObject):
                 vehicle=vehicle,
                 driver=driver,
                 geo_postcode_2digits=geo_postcode_2digits,
-                outcome=cls._parse_outcome(row, purpose),
+                outcome=cls._parse_outcome(row, purpose, _CLAIM_COLUMNS),
+                outcome_bi=cls._parse_outcome(row, purpose, _CLAIM_COLUMNS_BI),
             )
         except DataQualityError as exc:
             raise type(exc)(f"policy id={raw_id}: {exc}") from exc
 
     @staticmethod
-    def _parse_outcome(row: Mapping[str, Optional[str]], purpose: str) -> Optional[ClaimOutcome]:
-        """Lit et valide le bloc de sinistralité d'une police d'entraînement."""
+    def _parse_outcome(
+        row: Mapping[str, Optional[str]],
+        purpose: str,
+        columns: tuple[str, str],
+    ) -> Optional[ClaimOutcome]:
+        """Lit et valide le bloc de sinistralité ``(nombre, montant)`` d'un péril pour une police d'entraînement."""
         if purpose != "train":
             return None  # force les variables de sinistres à None sur le jeu game
-        nb_raw, amt_raw = (_cell(row, c) for c in _CLAIM_COLUMNS)
+        nb_col, amt_col = columns
+        nb_raw, amt_raw = (_cell(row, c) for c in columns)
         missing = [is_na(x) for x in (nb_raw, amt_raw)]
         if all(missing):
             return None
         if any(missing):
             raise DataQualityError(
                 "partially missing claim block: "
-                + ", ".join(c for c, m in zip(_CLAIM_COLUMNS, missing) if m)
+                + ", ".join(c for c, m in zip(columns, missing) if m)
             )
         return ClaimOutcome(
-            claim_number=parse_int(nb_raw, "claim_nb_tpl_md"),
-            claim_amount=parse_amount(amt_raw, "claim_amt_cut_tpl_md"),  # type: ignore[arg-type]  # non NA ici
+            claim_number=parse_int(nb_raw, nb_col),
+            claim_amount=parse_amount(amt_raw, amt_col),  # type: ignore[arg-type]  # non NA ici
         )
 
     @property
@@ -236,4 +249,5 @@ class PolicyRecord(_ValidatedObject):
         object.__setattr__(obj, "driver", self.driver if driver is None else driver)
         object.__setattr__(obj, "geo_postcode_2digits", self.geo_postcode_2digits)
         object.__setattr__(obj, "outcome", self.outcome)
+        object.__setattr__(obj, "outcome_bi", self.outcome_bi)
         return obj

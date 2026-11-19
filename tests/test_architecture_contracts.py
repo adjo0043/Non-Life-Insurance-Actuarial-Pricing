@@ -13,9 +13,9 @@ import pytest
 
 from actuarial_pricing.analytics import (
     compute_cramers_v_matrix,
+    compute_mean_excess,
     compute_pca_diagnostics,
     compute_spearman_matrix,
-    select_extreme_claim_threshold,
 )
 from actuarial_pricing.domain import (
     ClaimOutcome,
@@ -333,7 +333,7 @@ def test_modeling_fit_predict_and_skeletons() -> None:
     corr_res = compute_spearman_matrix(train_ds, ["veh_age", "veh_power"])
     cramers_res = compute_cramers_v_matrix(train_ds, ["veh_make", "veh_fuel", "veh_age"], n_bins=3)
     pca_res = compute_pca_diagnostics(train_ds, ["veh_age", "veh_power"], n_components=2)
-    evt_res = select_extreme_claim_threshold(train_ds, [500.0, 900.0], min_exceedances=1)
+    evt_res = compute_mean_excess(train_ds, [500.0, 900.0], min_exceedances=1)
     cv_res = cross_validate_model(
         unfitted_baseline,
         train_ds,
@@ -354,7 +354,8 @@ def test_modeling_fit_predict_and_skeletons() -> None:
         "condition_indices",
     }
     assert all(not arr.flags.writeable for arr in pca_res.values())
-    assert evt_res._rep_ok() is True
+    assert len(evt_res["thresholds"]) == 2
+    assert all(not arr.flags.writeable for arr in evt_res.values())
     assert cv_res._rep_ok() is True
     assert 2021 in stab_res and math.isfinite(stab_res[2021])
 
@@ -387,6 +388,7 @@ def test_tariff_engine_end_to_end() -> None:
             policy_id=9_000_001,
             purpose="game",
             outcome=None,
+            outcome_bi=None,
             vehicle=dataclasses.replace(train_records[0].vehicle, veh_make="byd"),
         ),
         dataclasses.replace(
@@ -394,6 +396,7 @@ def test_tariff_engine_end_to_end() -> None:
             policy_id=9_000_002,
             purpose="game",
             outcome=None,
+            outcome_bi=None,
         ),
     ]
     game_ds = PolicyDataset(game_records)

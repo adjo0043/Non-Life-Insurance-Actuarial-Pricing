@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import dataclasses
 import io
 import math
 import operator
@@ -28,9 +27,17 @@ def _opt(x: Optional[float]) -> float:
     return _NAN if x is None else float(x)
 
 
-def _claim(attr: str) -> Callable[[PolicyRecord], float]:
+_Peril = Literal["md", "bi"]
+_PERILS: Final[tuple[str, ...]] = ("md", "bi")
+_OUTCOME_FIELD: Final[Mapping[str, str]] = {"md": "outcome", "bi": "outcome_bi"}
+
+
+def _claim(attr: str, peril: _Peril = "md") -> Callable[[PolicyRecord], float]:
+    field = _OUTCOME_FIELD[peril]
+
     def get(r: PolicyRecord) -> float:
-        return _NAN if r.outcome is None else float(getattr(r.outcome, attr))
+        out = getattr(r, field)
+        return _NAN if out is None else float(getattr(out, attr))
 
     return get
 
@@ -83,18 +90,36 @@ _COLUMNS: Final[Mapping[str, tuple[Callable[[PolicyRecord], Any], _Kind]]] = {
         lambda r: 1.0 if (r.driver.driv_m_age < _MIN_CAP_AGE or r.driver.driv_m_age > _MAX_CAP_AGE) else 0.0,
         "float",
     ),
+    # 0.0 si aucun conducteur additionnel n'est renseigné (driv_y_age manquant)
+    "flg_driv_y_age": (
+        lambda r: 1.0
+        if (
+            r.driver.driv_y_age is not None
+            and (r.driver.driv_y_age < _MIN_CAP_AGE or r.driver.driv_y_age > _MAX_CAP_AGE)
+        )
+        else 0.0,
+        "float",
+    ),
     "flg_veh_age": (lambda r: 1.0 if r.vehicle.veh_age > VEHICLE_AGE_CAP else 0.0, "float"),
     "flg_missing_ycf": (lambda r: 1.0 if r.vehicle.veh_years_claim_free is None else 0.0, "float"),
     # géographie (zone postale à 2 chiffres)
     "geo_postcode_2digits": (lambda r: r.geo_postcode_2digits, "int"),
-    # sinistres (NaN si inconnu)
+    # sinistres du péril actif (NaN si inconnu) : RC matérielle par défaut, RC corporelle dans
+    # une vue ``for_peril("bi")``. Toute l'analyse et la modélisation lisent ces deux colonnes.
     "claim_number": (_claim("claim_number"), "float"),
     "claim_amount": (_claim("claim_amount"), "float"),
+    # sinistres par péril, indépendants de la vue active
+    "claim_number_md": (_claim("claim_number", "md"), "float"),
+    "claim_amount_md": (_claim("claim_amount", "md"), "float"),
+    "claim_number_bi": (_claim("claim_number", "bi"), "float"),
+    "claim_amount_bi": (_claim("claim_amount", "bi"), "float"),
 }
 _COLUMN_ALIASES: Final[Mapping[str, str]] = {
     "policy_id": "id",
-    "claim_nb_tpl_md": "claim_number",
-    "claim_amt_cut_tpl_md": "claim_amount",
+    "claim_nb_tpl_md": "claim_number_md",
+    "claim_amt_cut_tpl_md": "claim_amount_md",
+    "claim_nb_tpl_bi": "claim_number_bi",
+    "claim_amt_cut_tpl_bi": "claim_amount_bi",
 }
 
 
@@ -109,29 +134,11 @@ def _freeze(a: np.ndarray) -> np.ndarray:
 _PROPAGATED_INDICATOR_COLUMNS: Final[tuple[str, ...]] = (
     "flg_missing_ycf",
     "flg_driv_m_age",
+    "flg_driv_y_age",
     "flg_veh_age",
 )
 _EXPOSURE_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_exposure"})
 _RISK_YEAR_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_year"})
-
-
-def _propagate_indicator_cache(
-    source: "PolicyDataset",
-    target: "PolicyDataset",
-    idx_list: Sequence[int],
-) -> None:
-    """Recopie dans ``target`` les indicateurs d'origine mis en cache de ``source`` selon ``idx_list``."""
-    if not source._col_cache:
-        return
-    idx_arr = np.asarray(idx_list, dtype=np.int64)
-    for col in _PROPAGATED_INDICATOR_COLUMNS:
-        cached = source._col_cache.get(col)
-        if cached is not None:
-            sliced = cached[idx_arr]
-            if sliced.base is not None or sliced is cached:
-                sliced = np.array(sliced, copy=True)
-            sliced.flags.writeable = False
-            target._col_cache[col] = sliced
 
 
 def _slice_cached_columns(
@@ -437,8 +444,36 @@ class PolicyDataset:
         result._col_cache["admi_risk_year"] = _freeze(np.full(len(records), year, dtype=np.int64))
         return result
 
+    def for_peril(self, peril: _Peril) -> "PolicyDataset":
+        """Renvoie une vue dont ``claim_number`` et ``claim_amount`` portent sur le péril demandé.
+
+        La vue partage les polices du jeu d'origine ; seules les deux colonnes de sinistres du
+        péril actif sont remplacées. Les filtres (``filter_positive_claims``), découpages,
+        transformateurs et analyses appliqués à la vue portent donc sur ce péril. Les colonnes
+        ``claim_number_md`` / ``claim_number_bi`` (et montants) restent disponibles dans toute vue.
+        La vue est perdue si le jeu est ensuite modifié par ``add`` ou ``extend``.
+
+        Args:
+            peril: ``"md"`` (RC dommages matériels) ou ``"bi"`` (RC dommages corporels).
+
+        Returns:
+            Nouveau PolicyDataset.
+
+        Raises:
+            ValueError: Si ``peril`` n'est ni ``"md"`` ni ``"bi"``.
+        """
+        if peril not in _PERILS:
+            raise ValueError(f"peril must be one of {_PERILS}, got {peril!r}")
+        overrides = {
+            "claim_number": self.column_array(f"claim_number_{peril}"),
+            "claim_amount": self.column_array(f"claim_amount_{peril}"),
+        }
+        ds = self._with_col_overrides(overrides)
+        ds._positive_claim_indices = None  # recalculé sur le péril actif
+        return ds
+
     def filter_positive_claims(self) -> "PolicyDataset":
-        """Renvoie le sous-ensemble des polices ayant au moins un sinistre (nb_sinistres >= 1).
+        """Renvoie le sous-ensemble des polices ayant au moins un sinistre (nb_sinistres >= 1) du péril actif.
 
         Les indicateurs d'origine mis en cache (``flg_missing_ycf``, ``flg_driv_m_age``,
         ``flg_veh_age``) sont découpés et propagés vers le nouveau jeu de données.
@@ -539,7 +574,7 @@ class PolicyDataset:
         return _readonly_view(cached)
 
     def positive_claim_indices(self) -> np.ndarray:
-        """Renvoie les indices des polices ayant au moins un sinistre (nb_sinistres >= 1)."""
+        """Renvoie les indices des polices ayant au moins un sinistre (nb_sinistres >= 1) du péril actif."""
         return _readonly_view(self._get_positive_claim_indices())
 
     def degenerate_columns(self) -> frozenset[str]:
@@ -547,7 +582,6 @@ class PolicyDataset:
         if len(self._records) == 0:
             return frozenset(_EXPLANATORY_FEATURES)
         deg: set[str] = set()
-        n = len(self._records)
         for col in _EXPLANATORY_FEATURES:
             arr = self.column_array(col)
             if arr.dtype.kind == "U":
@@ -573,12 +607,9 @@ class PolicyDataset:
 
     def _get_positive_claim_indices(self) -> np.ndarray:
         if self._positive_claim_indices is None:
-            pos = [
-                i
-                for i, r in enumerate(self._records)
-                if r.outcome is not None and r.outcome.claim_number >= 1
-            ]
-            self._positive_claim_indices = _freeze(np.asarray(pos, dtype=np.int64))
+            # Lu sur la colonne du péril actif (NaN >= 1 vaut False pour les polices game)
+            counts = self.column_array("claim_number")
+            self._positive_claim_indices = _freeze(np.flatnonzero(counts >= 1.0).astype(np.int64))
         return self._positive_claim_indices
 
     def _invalidate_caches(self) -> None:

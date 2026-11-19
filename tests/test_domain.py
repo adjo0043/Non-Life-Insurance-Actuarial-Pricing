@@ -199,6 +199,69 @@ def test_policy_corrupted_tokens(ds):
     assert r.geo_postcode_2digits == 10
 
 
+def test_policy_bodily_injury_outcome(ds):
+    """Vérifie la lecture du bloc RC corporel (BI) à côté du bloc RC matériel (MD)."""
+    assert ds[0].outcome_bi == ClaimOutcome(0, 0.0)
+    # Montant BI corrompu à 12 décimales réparé par parse_amount
+    assert ds[3].outcome_bi.claim_number == 1
+    assert math.isclose(ds[3].outcome_bi.claim_amount, 22896.5, rel_tol=1e-12)
+    assert ds[4].outcome_bi is None  # game
+    with pytest.raises(DataQualityError):
+        dataclasses.replace(ds[4], outcome_bi=ClaimOutcome(0, 0.0))
+    # _clone_trusted conserve le bloc BI
+    assert ds.with_exposure(1.0)[3].outcome_bi == ds[3].outcome_bi
+
+    bi_n = ds.column_array("claim_number_bi")
+    assert list(bi_n[:4]) == [0.0, 0.0, 0.0, 1.0] and np.isnan(bi_n[4])
+    assert np.array_equal(ds.column_array("claim_nb_tpl_bi")[:4], bi_n[:4])
+    assert math.isclose(float(ds.column_array("claim_amt_cut_tpl_bi")[3]), 22896.5, rel_tol=1e-12)
+
+    # Bloc BI partiellement manquant ou colonne BI absente : rejet
+    row = ROWS[0].split(";")
+    row[6] = "NA"
+    with pytest.raises(DataQualityError, match="partially missing"):
+        PolicyDataset.from_csv_text("\n".join([HEADER, ";".join(row)]))
+    header_no_bi = HEADER.replace("claim_nb_tpl_bi;", "")
+    row_no_bi = ROWS[0].split(";")
+    del row_no_bi[4]
+    with pytest.raises(DataQualityError, match="missing required columns"):
+        PolicyDataset.from_csv_text("\n".join([header_no_bi, ";".join(row_no_bi)]))
+
+
+def test_dataset_for_peril_view(ds):
+    """Vérifie que for_peril("bi") bascule claim_number / claim_amount et tous les filtres sur le péril BI."""
+    # Police avec un sinistre corporel sans sinistre matériel
+    bi_only = dataclasses.replace(ds[0], policy_id=8, outcome_bi=ClaimOutcome(1, 500.0))
+    base = PolicyDataset([*ds, bi_only])
+    assert [r.policy_id for r in base.filter_positive_claims()] == [4]
+
+    bi = base.for_peril("bi")
+    assert bi._rep_ok()
+    assert list(bi.positive_claim_indices()) == [3, 5]
+    assert [r.policy_id for r in bi.filter_positive_claims()] == [4, 8]
+    assert float(bi.column_array("claim_amount")[5]) == 500.0
+    # Les colonnes par péril ne dépendent pas de la vue
+    assert np.array_equal(bi.column_array("claim_nb_tpl_md"), base.column_array("claim_number"), equal_nan=True)
+    assert np.array_equal(bi.column_array("claim_number"), base.column_array("claim_number_bi"), equal_nan=True)
+
+    # La vue suit les découpages et les copies
+    train_bi, game_bi = bi.split_by_purpose()
+    assert list(train_bi.column_array("claim_number")) == [0.0, 0.0, 0.0, 1.0, 1.0]
+    assert np.isnan(game_bi.column_array("claim_number")).all()
+    sub = bi.subset_by_indices([5, 0])
+    assert list(sub.column_array("claim_number")) == [1.0, 0.0]
+    assert [r.policy_id for r in sub.filter_positive_claims()] == [8]
+    assert list(bi.with_exposure(1.0).positive_claim_indices()) == [3, 5]
+    assert list(bi.copy().positive_claim_indices()) == [3, 5]
+
+    # Retour au péril matériel
+    md = bi.for_peril("md")
+    assert np.array_equal(md.column_array("claim_number"), base.column_array("claim_number"), equal_nan=True)
+    assert list(md.positive_claim_indices()) == [3]
+    with pytest.raises(ValueError):
+        base.for_peril("total")  # type: ignore[arg-type]
+
+
 def test_policy_game_forces_outcome_to_none(ds):
     g = ds[4]
     assert g.outcome is None and g.claim_to_vehicle_value_ratio() is None
@@ -213,6 +276,7 @@ def test_policy_game_forces_outcome_to_none(ds):
     ds_forced = PolicyDataset.from_csv_text("\n".join([HEADER, game_with_claims]))
     assert ds_forced[0].purpose == "game"
     assert ds_forced[0].outcome is None
+    assert ds_forced[0].outcome_bi is None
 
 
 def test_policy_partial_claims_rejected():
@@ -348,6 +412,9 @@ def test_full_database_loads():
     train, game = ds.split_by_purpose()
     assert (len(train), len(game)) == (127_745, 42_573)
     assert len(ds.filter_positive_claims()) == 3_059
+    assert len(ds.for_peril("bi").filter_positive_claims()) == 229
+    train_bi = train.for_peril("bi")
+    assert float(train_bi.column_array("claim_amount").max()) == 100_000.0
     assert ds.column_array("admi_risk_exposure").max() <= 1.01
     postcodes = ds.column_array("geo_postcode_2digits")
     assert postcodes.min() >= 10 and postcodes.max() <= 99

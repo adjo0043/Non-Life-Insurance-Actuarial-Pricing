@@ -18,7 +18,7 @@ Le pipeline de tarification suit cinq étapes successives :
    - Identification automatique des variables explicatives constantes ou entièrement manquantes via `degenerate_columns()`.
 3. **Prétraitement et analyse exploratoire (`preprocessing/` et `analytics/`)** :
    - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), plafonnement entier supérieur (`UpperBoundCapper`), écrêtement par quantiles des variables véhicule (`QuantileClipper`), regroupement des modalités catégorielles rares ou inconnues (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf` (tous ré-exportés par `preprocessing/__init__.py`).
-   - Étude de la proportionnalité à l'exposition (`audit_exposure_proportionality`), tables de sinistralité univariées et croisements annuels (`one_way_claims_table`, `claims_by_year_and_level`, `summarize_claims_by_group`, `severity_inflation_index`), dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP pondérée par l'exposition), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`, `select_extreme_claim_threshold`) — ré-exportés par `analytics/__init__.py`.
+   - Étude de la proportionnalité à l'exposition (`audit_exposure_proportionality`), tables de sinistralité univariées et croisements annuels (`one_way_claims_table`, `claims_by_year_and_level`, `summarize_claims_by_group`, `severity_inflation_index`), dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP pondérée par l'exposition), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`) — ré-exportés par `analytics/__init__.py`.
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
    - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (GLM, GAM, Forêt aléatoire, GBM, Réseau de neurones, CANN).
    - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number`.
@@ -43,7 +43,7 @@ src/actuarial_pricing/
 │   ├── __init__.py
 │   ├── exposure.py          # Proportionnalité à l'exposition, analyses univariées et croisements annuels
 │   ├── correlation.py       # Pearson, Spearman, V de Cramér, ACP et audit d'âge annuel
-│   └── extremes.py          # Excès moyen, indice de Hill, ratio coût/valeur et seuil u*
+│   └── extremes.py          # Excès moyen, indice de Hill, test de Cameron-Trivedi et ratio coût/valeur
 ├── modeling/                # Modélisation de la fréquence et de la sévérité
 │   ├── __init__.py
 │   ├── base.py              # ActuarialModel, FrequencyModel, SeverityModel, phases
@@ -141,11 +141,10 @@ Tous les objets et fonctions d'analyse ci-dessous sont exposés par `analytics/_
   - `compute_cramers_v_matrix(dataset, categorical_cols, n_bins=5)` calcule la matrice d'association du V de Cramér corrigé du biais dans `[0, 1]` entre variables catégorielles et variables numériques discrétisées (en excluant les `NaN` paire par paire).
   - `compute_pca_diagnostics(dataset, numerical_cols, n_components, weights="exposure")` effectue une Analyse en Composantes Principales normée (pondérée ou non par l'exposition) et renvoie les valeurs propres, parts de variance expliquée, coordonnées du cercle des corrélations (`loadings`), qualités de représentation (`cos2`) et indices de conditionnement.
   - `audit_driver_age_by_year(dataset, min_age=18, max_age=80)` détaille par année d'exercice (`admi_risk_year`) la distribution de `driv_m_age` et `driv_y_age`, les trois états de `driv_y_add_flg` et les taux d'écrêtement.
-- **Queues de sévérité, surdispersion et seuil d'écrêtement (`analytics/extremes.py`)** :
+- **Queues de sévérité, surdispersion et ratio coût/valeur (`analytics/extremes.py`)** :
   - `cameron_trivedi_test(dataset, mu_hat, form="linear")` exécute le test de surdispersion par régression auxiliaire de Cameron et Trivedi sous forme linéaire (NB1) ou quadratique (NB2) et renvoie un `CameronTrivediTestResult` (`alpha_hat`, `std_error`, `t_statistic`, `p_value_one_sided`, `p_value_two_sided`, `pearson_phi`, `var_mean_ratio`, `is_overdispersed`).
   - `compute_mean_excess(dataset, thresholds, min_exceedances=30, inflation_index=...)` et `compute_hill_estimator(dataset, min_k=30, max_k=400, inflation_index=...)` calculent l'excès moyen empirique (avec IC à 95 % masqué lorsque $\hat{\xi} \ge 0.5$) et l'indice de queue de Hill sur les sinistres positifs.
   - `audit_claim_to_value_ratio(dataset, ratio_threshold=1.0)` audite le ratio `average_severity / veh_value` et identifie les sinistrés dépassant la valeur assurée du véhicule.
-  - `select_extreme_claim_threshold(dataset, candidate_thresholds, min_exceedances=30, inflation_index=...)` renvoie dans `ExtremeThresholdDiagnostics` le seuil d'écrêtement recommandé `u*` présentant la meilleure stabilité de queue.
 
 ---
 

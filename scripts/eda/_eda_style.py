@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from typing import Final
+
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -15,14 +17,26 @@ from actuarial_pricing.analytics import GroupedClaimsTable  # noqa: E402
 # ==============================================================================
 # 0. PARAMÈTRES DE L'ANALYSE EXPLORATOIRE
 # ==============================================================================
-REFERENCE_YEAR: int = 2024
-MIN_EXCEEDANCES: int = 30
-RARE_LEVEL_MIN_EXPOSURE: float = 100.0
-N_QUANTILE_BINS: int = 8
-GEO_COORD_QUANTILE_BINS: int = 20
+REFERENCE_YEAR: Final[int] = 2024
+INFLATION_CAP_QUANTILE: Final[float] = 0.95
+RARE_LEVEL_MIN_EXPOSURE: Final[float] = 100.0
+N_QUANTILE_BINS: Final[int] = 8
 
-# Variables des analyses univariées : (colonne, discrétisation par quantiles ?)
-ONE_WAY_VARIABLES: tuple[tuple[str, bool], ...] = (
+# Variables véhicule dont on documente les quantiles extrêmes [0,5 % ; 99,5 %] (bornes de QuantileClipper)
+VEHICLE_QUANTILE_COLUMNS: Final[tuple[str, ...]] = ("veh_power", "veh_value", "veh_weight")
+
+# Seuils des règles de cohérence entre variables d'une même police (voir audit_record_consistency).
+# Les seuils réglementaires ou techniques sont des repères externes au cours [Hors sources].
+CAR_MAX_PLAUSIBLE_WEIGHT_KG: Final[float] = 5_000.0     # au-delà, poids impossible pour une voiture
+B_LICENCE_MAX_MASS_KG: Final[float] = 3_500.0           # masse maximale autorisée du permis B
+SUPERCAR_POWER_TO_WEIGHT_KW_PER_KG: Final[float] = 0.35  # rapport puissance/poids exceptionnel
+B_LICENCE_MIN_AGE: Final[int] = 18                       # âge minimal du permis B
+ACCOMPANIED_DRIVING_MIN_AGE: Final[int] = 17             # âge minimal de la conduite accompagnée
+MICRO_CLAIM_EUR: Final[float] = 10.0                     # coût unitaire en dessous duquel un sinistre est à vérifier
+
+# Variables des analyses univariées de fréquence : (colonne, discrétisation par quantiles ?)
+# driv_m_age dispose d'une figure dédiée pour la fréquence (fig3).
+ONE_WAY_VARIABLES: Final[tuple[tuple[str, bool], ...]] = (
     ("veh_power", True),
     ("veh_value", True),
     ("veh_weight", True),
@@ -37,10 +51,15 @@ ONE_WAY_VARIABLES: tuple[tuple[str, bool], ...] = (
     ("driv_y_add_flg", False),
 )
 
+# Variables des analyses univariées de sévérité (inclut driv_m_age, absent de fig3)
+SEVERITY_ONE_WAY_VARIABLES: Final[tuple[tuple[str, bool], ...]] = (
+    ("driv_m_age", True),
+) + ONE_WAY_VARIABLES
+
 # ==============================================================================
 # 1. PALETTES ACCESSIBLES (OKABE-ITO) & CHARTE GRAPHIQUE
 # ==============================================================================
-OKABE_ITO: dict[str, str] = {
+OKABE_ITO: Final[dict[str, str]] = {
     "blue": "#0072B2",
     "orange": "#D55E00",
     "green": "#009E73",
@@ -50,9 +69,8 @@ OKABE_ITO: dict[str, str] = {
     "black": "#222222",
     "grey": "#7F7F7F",
 }
-PALETTE: dict[str, str] = OKABE_ITO
 
-YEAR_PALETTE: dict[int, str] = {
+YEAR_PALETTE: Final[dict[int, str]] = {
     2021: "#0072B2",  # Bleu (Année COVID)
     2022: "#56B4E9",  # Bleu ciel
     2023: "#009E73",  # Vert
@@ -89,9 +107,6 @@ def setup_publication_style() -> None:
     })
 
 
-set_infovis_style = setup_publication_style
-
-
 def save_figure(fig: plt.Figure, out_path: str) -> None:
     """Sauvegarde une figure Matplotlib sur disque sans masquer les erreurs d'écriture."""
     parent_dir = os.path.dirname(os.path.abspath(out_path))
@@ -110,18 +125,6 @@ def save_table(df: pd.DataFrame | pd.Series, out_path: str, *, index: bool = Fal
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     df.to_csv(out_path, sep=";", index=index, encoding="utf-8")
-
-
-def format_cat_series(series: pd.Series, is_int_code: bool = False) -> pd.Series:
-    """Normalise une série catégorielle en chaîne de caractères pour l'audit des modalités."""
-    if is_int_code:
-        num = pd.to_numeric(series, errors="coerce")
-        return pd.Series(
-            [f"{int(v)}" if not np.isnan(v) else "Missing" for v in num],
-            index=series.index,
-            dtype=str,
-        )
-    return series.fillna("Missing").astype(str).str.strip()
 
 
 def _quantile_edges(values: np.ndarray, n_bins: int) -> list[float]:
@@ -160,10 +163,11 @@ def _print_grouped_table(table: GroupedClaimsTable, *, extra: dict[str, np.ndarr
         print(line)
 
 
-def export_tables(results: dict[str, object], one_way: list[GroupedClaimsTable], out_dir: str) -> None:
-    """Exporte les tableaux de diagnostics en CSV (séparateur ';', décimale '.') pour le rapport."""
+def export_tables(results: dict[str, object], one_way_freq: list[GroupedClaimsTable], out_dir: str) -> None:
+    """Exporte les tableaux de diagnostics EDA en CSV (séparateur ';', décimale '.')."""
     tab_dir = os.path.join(out_dir, "tables")
     os.makedirs(tab_dir, exist_ok=True)
+
     audit = results["exposure_audit"]
     df_exp = pd.DataFrame(audit.table.to_records())  # type: ignore[attr-defined]
     df_exp["pearson_share"] = audit.pearson_share  # type: ignore[attr-defined]
@@ -181,10 +185,12 @@ def export_tables(results: dict[str, object], one_way: list[GroupedClaimsTable],
         }]),
         os.path.join(tab_dir, "exposure_test.csv"),
     )
+
     for key in ("year_x_flg_missing_ycf", "year_x_driv_y_add_flg"):
         save_table(pd.DataFrame(results[key].to_records()), os.path.join(tab_dir, f"{key}.csv"))  # type: ignore[attr-defined]
+
     save_table(
-        pd.DataFrame([r for t in one_way for r in t.to_records()]),
+        pd.DataFrame([r for t in one_way_freq for r in t.to_records()]),
         os.path.join(tab_dir, "one_way_frequency_severity.csv"),
     )
     save_table(
@@ -192,16 +198,27 @@ def export_tables(results: dict[str, object], one_way: list[GroupedClaimsTable],
         os.path.join(tab_dir, "severity_inflation_index.csv"),
         index=True,
     )
-    if "vehicle_outliers" in results:
-        save_table(results["vehicle_outliers"], os.path.join(tab_dir, "outliers_vehicule.csv"))  # type: ignore[arg-type]
-    if "geo_redundancy" in results:
-        save_table(results["geo_redundancy"], os.path.join(tab_dir, "geo_redundancy.csv"), index=True)  # type: ignore[arg-type]
+
     if "one_way_indexed" in results:
         save_table(
             pd.DataFrame([r for t in results["one_way_indexed"] for r in t.to_records()]),  # type: ignore[attr-defined]
             os.path.join(tab_dir, "severite_one_way_indexee.csv"),
         )
-    for key, name in (("weighted_pca", "acp_ponderee.csv"), ("censoring_audit", "audit_ecretement.csv")):
+
+    if "bi_one_way" in results:
+        save_table(
+            pd.DataFrame([r for t in results["bi_one_way"] for r in t.to_records()]),  # type: ignore[attr-defined]
+            os.path.join(tab_dir, "frequence_corporelle_one_way.csv"),
+        )
+
+    for key, filename in (
+        ("geo_hierarchy", "geo_hierarchie.csv"),
+        ("train_vs_game_audit", "train_vs_game_audit.csv"),
+        ("vehicle_outliers", "outliers_vehicule.csv"),
+        ("record_consistency", "incoherences_polices.csv"),
+        ("censoring_audit", "audit_ecretement.csv"),
+    ):
         if key in results:
-            save_table(results[key], os.path.join(tab_dir, name))  # type: ignore[arg-type]
+            save_table(results[key], os.path.join(tab_dir, filename))  # type: ignore[arg-type]
+
     print(f"[SAUVEGARDÉ] tableaux CSV dans {tab_dir}")
