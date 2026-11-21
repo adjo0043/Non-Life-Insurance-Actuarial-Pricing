@@ -11,7 +11,7 @@ L'objectif du projet est de prédire la **fréquence** (nombre attendu de sinist
 Le pipeline prend déjà en charge :
 - le nettoyage automatique du fichier CSV (`to_num`, `no_dots`, `reduce_to`), la normalisation des codes postaux sur 2 chiffres (`6000 -> 60`) et la protection du jeu d'évaluation (`outcome = None` sur `game`) ;
 - le prétraitement sans fuite de données (`DriverAgeCapper`, `UpperBoundCapper`, `QuantileClipper`, `CategoryHarmonizer`, `MissingValueImputer`) et l'analyse exploratoire (corrélations de Pearson et Spearman, V de Cramér, ACP, audit d'âge par année, excès moyen, indice de Hill, ajustement GPD et seuils de grands sinistres) ;
-- l'ensemble des modèles de fréquence (`BaselineExposureFrequencyModel`, `PoissonGLMFrequencyModel`, `PoissonGAMFrequencyModel`, `PoissonRandomForestFrequencyModel`, `GBMFrequencyModel`, `PoissonNeuralNetworkFrequencyModel`, `CANNFrequencyModel`), le modèle de référence de sévérité (`BaselineMeanSeverityModel`), les mesures de lift (`modeling/lift.py`), la validation croisée / temporelle et le moteur de tarification (`TechnicalTariffEngine`).
+- l'ensemble des modèles de fréquence (`BaselineExposureFrequencyModel`, `PoissonGLMFrequencyModel`, `PoissonGAMFrequencyModel`, `PoissonRandomForestFrequencyModel`, `GBMFrequencyModel`, `PoissonNeuralNetworkFrequencyModel`), le modèle de référence de sévérité (`BaselineMeanSeverityModel`), la validation croisée (`modeling/validation.py`) et le moteur de tarification (`TechnicalTariffEngine`).
 
 ---
 
@@ -33,15 +33,12 @@ Le pipeline prend déjà en charge :
 │   │   ├── run_frequency_glm_phases.py      # Spécifications GLM par phases, tests emboîtés et VIF
 │   │   ├── run_frequency_glm_diagnostics.py # Sélection séquentielle et diagnostics du GLM
 │   │   ├── Run_frequency_gam.py             # Comparaison GLM M_final vs GAM et effets lissés
-│   │   ├── run_frequency_cann.py            # Modèle combiné GAM + réseau (CANN) et sélection de GAM_2
 │   │   ├── run_frequency_gam2_checks.py     # Sélection pas à pas de la spécification GAM_2
 │   │   ├── run_frequency_rf.py              # Calibration hors sac et validation croisée de la RF
 │   │   ├── run_frequency_gbm.py             # Calibration et validation croisée du gradient boosting
 │   │   ├── run_frequency_nn.py              # Calibration et validation croisée du réseau de neurones
 │   │   ├── run_frequency_ycf_check.py       # Comparaison RF, GBM et réseau avec/sans années sans sinistre
-│   │   ├── run_frequency_lift.py            # Mesures de lift, courbes de Lorenz et comparaison à 7 modèles
 │   │   ├── run_frequency_interpretation.py  # Dépendances partielles, importance par permutation et réel/attendu
-│   │   ├── run_frequency_temporal.py        # Validation temporelle (2021-2023 -> 2024) et stabilité par exercice
 │   │   └── run_game_audit.py                # Prédiction de la fréquence sur game et contrôles de cohérence
 │   ├── severity/
 │   │   └── run_severity_threshold.py # Seuil d'excédent par loi de Pareto généralisée (GPD)
@@ -53,8 +50,7 @@ Le pipeline prend déjà en charge :
 │       ├── analytics/               # Exposition, corrélations, ACP, audits et valeurs extrêmes
 │       ├── modeling/
 │       │   ├── base.py              # Classes mères FrequencyModel, SeverityModel et phases
-│       │   ├── validation.py        # Validation croisée, prédictions hors pli et stabilité temporelle
-│       │   ├── lift.py              # Courbes de concentration/Lorenz, ICC, ABC et Gini (ordonné)
+│       │   ├── validation.py        # Validation croisée et prédictions hors pli
 │       │   ├── frequency/           # Dossier Étudiant 1 (modèles de fréquence)
 │       │   ├── severity/            # Dossier Étudiant 2 (modèles de sévérité)
 │       │   └── families.py          # Façade ré-exportant les modèles
@@ -106,7 +102,6 @@ Tous les modèles héritent de `FrequencyModel` (ajustement sur toutes les polic
 - `random_forest.py` : `PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel` *(implémenté et fonctionnel)*
 - `gbm.py` : `GBMFrequencyModel` *(implémenté et fonctionnel)*
 - `neural_network.py` : `PoissonNeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel` *(implémenté et fonctionnel)*
-- `cann.py` : `CANNFrequencyModel` *(implémenté et fonctionnel)*
 
 ### Étudiant 2 - Modélisation de la Sévérité (`src/actuarial_pricing/modeling/severity/`)
 Tous les modèles héritent de `SeverityModel` (filtrage automatique sur les polices sinistrées `claim_number >= 1` et pondération par `claim_number`) :
@@ -152,14 +147,11 @@ Commandes individuelles de modélisation, de comparaison et d'audit de la fréqu
 ```bash
 python scripts/frequency/run_frequency_glm_phases.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
 python scripts/frequency/Run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
-python scripts/frequency/run_frequency_cann.py -i Data/sample_auto_ulb.csv -o outputs/frequence_cann
 python scripts/frequency/run_frequency_gam2_checks.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam2
 python scripts/frequency/run_frequency_rf.py -i Data/sample_auto_ulb.csv -o outputs/frequence_rf
 python scripts/frequency/run_frequency_gbm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gbm
 python scripts/frequency/run_frequency_nn.py -i Data/sample_auto_ulb.csv -o outputs/frequence_nn
-python scripts/frequency/run_frequency_lift.py -i Data/sample_auto_ulb.csv -o outputs/frequence_lift
 python scripts/frequency/run_frequency_interpretation.py -i Data/sample_auto_ulb.csv -o outputs/frequence_interpretation
-python scripts/frequency/run_frequency_temporal.py -i Data/sample_auto_ulb.csv -o outputs/frequence_temporelle
 python scripts/frequency/run_game_audit.py -i Data/sample_auto_ulb.csv -o outputs/game_audit
 ```
 

@@ -27,14 +27,57 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from actuarial_pricing.domain.dataset import PolicyDataset, _propagate_indicator_cache  # noqa: E402
-from actuarial_pricing.modeling.lift import poisson_deviance_terms  # noqa: E402
-from actuarial_pricing.modeling.validation import _build_stratified_folds, prepare_cv_folds  # noqa: E402
-from run_frequency_cann import _prepare  # noqa: E402
+from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
+from actuarial_pricing.modeling.validation import _poisson_deviance, prepare_cv_folds  # noqa: E402
 from run_frequency_gam2_checks import GAM_2_FINAL  # noqa: E402
-from run_frequency_lift import EXTRA_MODELS, STYLE, _models  # noqa: E402
 from run_frequency_rf import _transformers  # noqa: E402
-from run_frequency_temporal import COLORS, _models as _seven_models  # noqa: E402
+from run_game_audit import _models as _kept_models, _out_of_fold  # noqa: E402
+
+# Couleurs et marqueurs fixes pour les modèles conservés (5 familles + variante GAM_2).
+STYLE = {
+    "GLM": ("#2a78d6", "o"),
+    "GAM": ("#eb6834", "s"),
+    "Forêt": ("#1baf7a", "^"),
+    "GBM": ("#eda100", "D"),
+    "Réseau": ("#e87ba4", "v"),
+}
+COLORS = {
+    "GLM": "#0b0b0b",
+    "GAM_final": "#2a78d6",
+    "GAM_2": "#1baf7a",
+    "Forêt": "#4a3aa8",
+    "GBM": "#e0a100",
+    "Réseau": "#d6336c",
+}
+AVE_STYLE = {
+    "GLM": ("#2a78d6", "o"),
+    "GAM_final": ("#eb6834", "s"),
+    "GAM_2": ("#4a3aa8", "P"),
+    "Forêt": ("#1baf7a", "^"),
+    "GBM": ("#eda100", "D"),
+    "Réseau": ("#e87ba4", "v"),
+}
+
+
+def _prepare(data: PolicyDataset, fit_on: PolicyDataset) -> PolicyDataset:
+    """Applique la chaîne de prétraitement ajustée sur fit_on."""
+    out, ref = data, fit_on
+    for tr in _transformers():
+        fitted = tr.fit(ref)
+        out, ref = fitted.transform_dataset(out), fitted.transform_dataset(ref)
+    return out
+
+
+def _five_models(seed: int, outputs: str) -> dict:
+    """Construit les cinq familles principales de modèles (GLM, GAM, Forêt, GBM, Réseau)."""
+    all_models = _kept_models(seed, outputs)
+    return {
+        "GLM": all_models["GLM"][0],
+        "GAM": all_models["GAM_final"][0],
+        "Forêt": all_models["Forêt"][0],
+        "GBM": all_models["GBM"][0],
+        "Réseau": all_models["Réseau"][0],
+    }
 
 # Variable : (emplacement dans l'enregistrement, libellé, grille).
 TERMS = {
@@ -72,7 +115,7 @@ def _with_value(data: PolicyDataset, feature: str, value: float) -> PolicyDatase
             new = int(round(value)) if isinstance(old, int) else float(value)
             records.append(dataclasses.replace(r, **{part: dataclasses.replace(inner, **{feature: new})}))
     out = PolicyDataset._from_trusted(records)
-    _propagate_indicator_cache(data, out, range(data.size()))
+    out._propagate_unchanged_from(data, frozenset({feature}))
     return out
 
 
@@ -130,7 +173,7 @@ def _transform(fitted_chain: list, data: PolicyDataset) -> PolicyDataset:
 
 
 def permutation_importance_cv(train: PolicyDataset, seed: int, outputs: str) -> pd.DataFrame:
-    """Mesure, pour les sept modèles, la hausse de déviance hors pli quand une variable est permutée.
+    """Mesure, pour les modèles conservés, la hausse de déviance hors pli quand une variable est permutée.
 
     Args:
         train: Polices de train brutes.
@@ -140,7 +183,7 @@ def permutation_importance_cv(train: PolicyDataset, seed: int, outputs: str) -> 
     Returns:
         Tableau modele, variable, pli, importance (hausse de la déviance moyenne du pli).
     """
-    models = {name: model for name, (model, _) in _seven_models(seed, outputs).items()}
+    models = {name: model for name, (model, _) in _kept_models(seed, outputs).items()}
     chain_of = {name: "gam2" if name == "GAM_2" else "commune" for name in models}
     prepared_folds_commune = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
     prepared_folds_gam2 = prepare_cv_folds(train, n_splits=5, transformers=GAM_2_FINAL.transformers(), random_state=42)
@@ -152,21 +195,14 @@ def permutation_importance_cv(train: PolicyDataset, seed: int, outputs: str) -> 
         y = val_commune.column_array("claim_number")
         fit_parts = {"commune": fit_commune, "gam2": fit_gam2}
         base_data = {"commune": val_commune, "gam2": val_gam2}
-        fitted: dict[str, object] = {}
-        order_fit = sorted(models.keys(), key=lambda n: (0 if n == "GAM_final" else 1))
-        for name in order_fit:
-            model = models[name]
-            if name == "CANN" and "GAM_final" in fitted and hasattr(model, "fit_with_fitted_base"):
-                fitted[name] = model.fit_with_fitted_base(fit_commune, fitted["GAM_final"])
-            else:
-                fitted[name] = model.fit(fit_parts[chain_of[name]])
-        base = {name: float(np.mean(poisson_deviance_terms(y, m.predict(base_data[chain_of[name]])))) for name, m in fitted.items()}
+        fitted = {name: model.fit(fit_parts[chain_of[name]]) for name, model in models.items()}
+        base = {name: _poisson_deviance(y, m.predict(base_data[chain_of[name]])) for name, m in fitted.items()}
         for j, variable in enumerate(PERMUTED):
             order = np.random.default_rng([seed, k, j]).permutation(val_commune.size())
             data = {key: _permuted_prepared(ds, variable, order) for key, ds in base_data.items()}
             for name in models:
                 m = fitted[name]
-                rows.append({"modele": name, "variable": variable, "pli": k, "importance": float(np.mean(poisson_deviance_terms(y, m.predict(data[chain_of[name]])))) - base[name]})
+                rows.append({"modele": name, "variable": variable, "pli": k, "importance": _poisson_deviance(y, m.predict(data[chain_of[name]])) - base[name]})
         print(f"pli {k + 1} : importance calculée en {time.time() - start:.0f} s", flush=True)
     return pd.DataFrame(rows)
 
@@ -176,8 +212,8 @@ def _plot_importance(table: pd.DataFrame, path: str) -> None:
     mean = table.groupby(["modele", "variable"])["importance"].agg(["mean", "min", "max"]).reset_index()
     order = mean.groupby("variable")["mean"].mean().sort_values().index.tolist()
     names = list(COLORS)
-    fig, axes = plt.subplots(2, 4, figsize=(17, 8.4), sharex=True)
-    plt.subplots_adjust(wspace=0.08, hspace=0.16)
+    fig, axes = plt.subplots(2, 3, figsize=(13.5, 8.4), sharex=True)
+    plt.subplots_adjust(wspace=0.08, hspace=0.18)
     y = np.arange(len(order))
     for ax, name in zip(axes.flat, names):
         sub = mean[mean["modele"] == name].set_index("variable").reindex(order)
@@ -187,29 +223,38 @@ def _plot_importance(table: pd.DataFrame, path: str) -> None:
         ax.set_title(name, fontsize=10, fontweight="bold")
         ax.set_yticks(y, order if ax in axes[:, 0] else [""] * len(order), fontsize=8)
         _style(ax)
-    for ax in axes[1, :3]:
+    for ax in axes[1, :]:
         ax.set_xlabel("Hausse de la déviance hors pli (x 10^-4)", fontsize=9)
-    axes[1, 3].axis("off")
-    axes[1, 3].text(0.05, 0.6, "Barre : moyenne des 5 plis.\nTrait : minimum et maximum\nentre les plis.\nUne variable absente d'un\nmodèle a une importance nulle.", fontsize=9, color=MUTED, va="center")
+    fig.text(
+        0.5,
+        -0.02,
+        "Barre : moyenne des 5 plis. Trait : minimum et maximum entre les plis. Une variable absente d'un modèle a une importance nulle.",
+        ha="center",
+        fontsize=8.5,
+        color=MUTED,
+    )
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
 
 
-def observed_over_expected(train: PolicyDataset, outputs: str) -> pd.DataFrame:
+def observed_over_expected(train: PolicyDataset, outputs: str, *, seed: int = 42) -> pd.DataFrame:
     """Calcule le rapport sinistres observés sur sinistres prédits hors pli, par classe de trois variables du véhicule.
 
     Args:
         train: Polices de train brutes.
-        outputs: Dossier des sorties des autres scripts, où sont lues les prédictions hors pli.
+        outputs: Dossier des sorties des autres scripts, contenant le cache OOF ``.cache_oof``.
+        seed: Graine des modèles pour la résolution de la signature du cache.
 
     Returns:
         Tableau variable, classe, modele, sinistres, rapport, demi_largeur (bruit d'échantillonnage à 95 %).
     """
-    ids = [r.policy_id for r in train]
-    preds = pd.read_csv(os.path.join(outputs, "frequence_lift", "predictions_frequence.csv"), sep=";", encoding="utf-8").set_index("id").loc[ids]
-    extra = pd.read_csv(os.path.join(outputs, "frequence_cann", "predictions_hors_pli_cann_gam2.csv"), sep=";", encoding="utf-8").set_index("id").loc[ids]
-    cols = {name: preds[f"hors_pli__{name}"].to_numpy() for name in STYLE}
-    cols.update({name: extra[col].to_numpy() for name, (col, _, _) in EXTRA_MODELS.items()})
+    cols: dict[str, np.ndarray] = {}
+    for name, (model, transformers) in _kept_models(seed, outputs).items():
+        oof = _out_of_fold(train, name, outputs, model=model, transformers=transformers, seed=seed)
+        if oof is not None:
+            cols[name] = oof
+    if not cols:
+        return pd.DataFrame()
     y, e = train.column_array("claim_number"), train.column_array("admi_risk_exposure")
     rows = []
     for variable in AVE_VARIABLES:
@@ -234,7 +279,8 @@ def observed_over_expected(train: PolicyDataset, outputs: str) -> pd.DataFrame:
 
 def _plot_observed_over_expected(table: pd.DataFrame, path: str) -> None:
     """Un panneau par variable : rapport observé sur prédit de chaque modèle, et bruit d'échantillonnage autour de 1."""
-    style = {**STYLE, **{name: (color, marker) for name, (_, color, marker) in EXTRA_MODELS.items()}}
+    present = list(dict.fromkeys(table["modele"]))
+    style = {name: AVE_STYLE[name] for name in present if name in AVE_STYLE}
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.4), gridspec_kw={"width_ratios": [1, 2.2, 2.2]})
     plt.subplots_adjust(wspace=0.2)
     for ax, variable in zip(axes, AVE_VARIABLES):
@@ -247,9 +293,10 @@ def _plot_observed_over_expected(table: pd.DataFrame, path: str) -> None:
                 ax.fill_between([k - 0.35, k + 0.35], 1 - half, 1 + half, color="#c9c8c3", alpha=0.45, label="Bruit d'échantillonnage (95 %)" if k == 0 else None)
         else:
             ax.fill_between(x, 1 - noise, 1 + noise, color="#c9c8c3", alpha=0.45, label="Bruit d'échantillonnage (95 %)")
+        offset_center = 0.5 * (len(style) - 1)
         for k, (name, (color, marker)) in enumerate(style.items()):
             r = sub[sub["modele"] == name].set_index("classe").loc[labels, "rapport"]
-            ax.plot(x + 0.06 * (k - 3), r, marker=marker, color=color, ms=5, lw=0.0 if len(x) < 3 else 1.0, label=name)
+            ax.plot(x + 0.06 * (k - offset_center), r, marker=marker, color=color, ms=5, lw=0.0 if len(x) < 3 else 1.0, label=name)
         ax.axhline(1.0, color=MUTED, lw=0.8)
         ax.set_xticks(x, labels, fontsize=7.5, rotation=0 if len(x) < 3 else 30, ha="center" if len(x) < 3 else "right")
         ax.set_xlim(-0.6, len(x) - 0.4)
@@ -257,7 +304,7 @@ def _plot_observed_over_expected(table: pd.DataFrame, path: str) -> None:
         _style(ax)
     axes[0].set_ylabel("Sinistres observés / sinistres prédits hors pli", fontsize=9)
     handles, labels = axes[2].get_legend_handles_labels()
-    fig.legend(handles, labels, fontsize=8, frameon=False, ncol=8, loc="lower center", bbox_to_anchor=(0.5, -0.1))
+    fig.legend(handles, labels, fontsize=8, frameon=False, ncol=len(style) + 1, loc="lower center", bbox_to_anchor=(0.5, -0.1))
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
 
@@ -292,7 +339,7 @@ def main() -> None:
         pdp = pd.read_csv(csv_path, sep=";", encoding="utf-8")[["feature", "value", "model", "annual_frequency"]]
     else:
         fitted = {}
-        for name, model in _models(args.seed, outputs_root=Path(args.outputs)).items():
+        for name, model in _five_models(args.seed, args.outputs).items():
             start = time.time()
             fitted[name] = model.fit(prepared)
             print(f"{name:7s} ajusté en {time.time() - start:.0f} s", flush=True)
@@ -357,8 +404,8 @@ def main() -> None:
     _plot_importance(importance, os.path.join(args.outdir, "fig_importance_permutation.png"))
     print("\nHausse de déviance hors pli par permutation (x 10^-4, moyenne des plis) :")
     print((1e4 * importance.pivot_table(index="variable", columns="modele", values="importance")).round(2).sort_values("GLM", ascending=False).to_string())
-    if os.path.exists(os.path.join(args.outputs, "frequence_cann", "predictions_hors_pli_cann_gam2.csv")):
-        ave = observed_over_expected(train, args.outputs)
+    ave = observed_over_expected(train, args.outputs, seed=args.seed)
+    if not ave.empty:
         ave.to_csv(os.path.join(args.outdir, "reel_attendu.csv"), sep=";", index=False, encoding="utf-8")
         _plot_observed_over_expected(ave, os.path.join(args.outdir, "fig_reel_attendu.png"))
         print("\nSinistres observés sur prédits hors pli :")

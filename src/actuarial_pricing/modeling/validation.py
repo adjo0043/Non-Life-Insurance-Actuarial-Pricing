@@ -1,11 +1,10 @@
-"""Validation croisée hors échantillon et analyse de stabilité temporelle par exercice."""
+"""Validation croisée hors échantillon et prédictions hors pli."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Optional
 
 import numpy as np
@@ -21,7 +20,6 @@ __all__ = [
     "build_cv_report",
     "cross_validate_frequency_with_oof",
     "cross_validate_model",
-    "evaluate_temporal_stability",
     "out_of_fold_predictions",
     "prepare_cv_folds",
 ]
@@ -361,116 +359,6 @@ def build_cv_report(
     )
     assert report._rep_ok(), "CrossValidationReport violated representation invariant."
     return report
-
-
-def evaluate_temporal_stability(
-    model: ActuarialModel,
-    dataset: PolicyDataset,
-    *,
-    train_years: Optional[Iterable[int]] = None,
-    test_years: Optional[Iterable[int]] = None,
-    transformers: Sequence[FeatureTransformer] = (),
-) -> Mapping[int, float]:
-    """Évalue la stabilité temporelle des prédictions et relativités d'un modèle par année de souscription.
-
-    Args:
-        model: Modèle actuariel à évaluer.
-        dataset: Jeu de données non vide.
-        train_years: Années utilisées pour ajuster le modèle de référence (toutes si None).
-        test_years: Années sur lesquelles évaluer la dérive (toutes les années présentes si None).
-        transformers: Séquence de transformateurs à ajuster sur l'échantillon de référence.
-
-    Returns:
-        Dictionnaire en lecture seule associant chaque année évaluée à son score de dérive / déviance.
-
-    Raises:
-        TypeError: Si ``model`` ou ``dataset`` n'a pas le type attendu.
-        EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si ``train_years`` ou ``test_years`` est vide ou contient des années absentes.
-    """
-    if not isinstance(model, ActuarialModel):
-        raise TypeError(f"model must be an ActuarialModel, got {type(model).__name__}")
-    if not isinstance(dataset, PolicyDataset):
-        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
-    if dataset.size() == 0:
-        raise EmptyDatasetError("Cannot evaluate temporal stability on an empty PolicyDataset.")
-
-    parsed_train: Optional[list[int]] = None
-    parsed_test: Optional[list[int]] = None
-    for label, years in (("train_years", train_years), ("test_years", test_years)):
-        if years is not None:
-            year_list = list(years)
-            if not year_list:
-                raise ValueError(f"{label} must not be empty when provided.")
-            if not all(_is_int(y) and 1900 <= y <= 2100 for y in year_list):
-                raise ValueError(f"{label} must contain valid underwriting years in [1900, 2100].")
-            if label == "train_years":
-                parsed_train = year_list
-            else:
-                parsed_test = year_list
-
-    years_arr = dataset.column_array("admi_risk_year").astype(np.int64)
-    available_years = sorted(set(years_arr.tolist()))
-
-    # Ajuste le modèle de référence sur train_years (ou sur l'ensemble du jeu si non spécifié)
-    if parsed_train is not None:
-        train_idx = np.flatnonzero(np.isin(years_arr, parsed_train)).tolist()
-        if not train_idx:
-            raise ValueError(f"No records found in dataset for train_years={parsed_train}.")
-        ref_train_ds = dataset.subset_by_indices(train_idx)
-    else:
-        ref_train_ds = dataset
-
-    fitted_transformers: list[FeatureTransformer] = []
-    for t in transformers:
-        ft = t.fit(ref_train_ds)
-        ref_train_ds = ft.transform_dataset(ref_train_ds)
-        fitted_transformers.append(ft)
-
-    ref_model = model.fit(ref_train_ds)
-    eval_years = parsed_test if parsed_test is not None else available_years
-
-    results: dict[int, float] = {}
-
-    for yr in eval_years:
-        yr_idx = np.flatnonzero(years_arr == yr).tolist()
-        if not yr_idx:
-            raise ValueError(f"No records found in dataset for underwriting year {yr}.")
-        yr_ds = dataset.subset_by_indices(yr_idx)
-        for ft in fitted_transformers:
-            yr_ds = ft.transform_dataset(yr_ds)
-
-        if isinstance(ref_model, SeverityModel):
-            yr_pos = yr_ds.filter_positive_claims()
-            if yr_pos.size() == 0:
-                results[int(yr)] = 0.0
-                continue
-            ref_preds = ref_model.predict(yr_pos)
-            y_obs = ref_model._observed_average_severity(yr_pos)
-            w_obs = ref_model._severity_weights(yr_pos)
-            dev = _gamma_deviance(y_obs, ref_preds, w_obs)
-            # Réajuste sur l'année considérée pour mesurer la dérive des relativités
-            if float(np.sum(ref_model._claim_amounts(yr_pos))) > 0.0:
-                yr_model = model.fit(yr_pos)
-                yr_preds = yr_model.predict(yr_pos)
-                rel_drift = float(np.mean(np.abs(np.log(np.maximum(yr_preds, 1e-12) / np.maximum(ref_preds, 1e-12)))))
-                results[int(yr)] = float(0.5 * dev + 0.5 * rel_drift)
-            else:
-                results[int(yr)] = float(dev)
-        else:
-            assert isinstance(ref_model, FrequencyModel)
-            ref_preds = ref_model.predict(yr_ds)
-            y_obs = ref_model._claim_counts(yr_ds)
-            dev = _poisson_deviance(y_obs, ref_preds)
-            if float(np.sum(yr_ds.column_array("claim_number"))) > 0.0:
-                yr_model = model.fit(yr_ds)
-                yr_preds = yr_model.predict(yr_ds)
-                rel_drift = float(np.mean(np.abs(np.log(np.maximum(yr_preds, 1e-12) / np.maximum(ref_preds, 1e-12)))))
-                results[int(yr)] = float(0.5 * dev + 0.5 * rel_drift)
-            else:
-                results[int(yr)] = float(dev)
-
-    return MappingProxyType(results)
 
 
 def out_of_fold_predictions(

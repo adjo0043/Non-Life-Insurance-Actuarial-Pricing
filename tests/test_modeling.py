@@ -42,7 +42,6 @@ from actuarial_pricing.modeling import (
     SeverityModel,
     cross_validate_model,
     cumulative_phase_features,
-    evaluate_temporal_stability,
     frequency,
     severity,
 )
@@ -363,6 +362,7 @@ def test_poisson_glm_diagnostics_relativities_and_nested_comparison(
         policy_id=999901,
         purpose="game",
         outcome=None,
+        outcome_bi=None,
         vehicle=dataclasses.replace(train_ds[0].vehicle, veh_make="byd"),
     )
     rec_unseen = dataclasses.replace(
@@ -370,6 +370,7 @@ def test_poisson_glm_diagnostics_relativities_and_nested_comparison(
         policy_id=999902,
         purpose="game",
         outcome=None,
+        outcome_bi=None,
         vehicle=dataclasses.replace(train_ds[1].vehicle, veh_make="_OTHER_OR_UNSEEN_"),
     )
     unseen_ds = PolicyDataset([rec_byd, rec_unseen])
@@ -478,13 +479,7 @@ def test_validation_with_leak_free_transformers(train_ds: PolicyDataset):
     assert cv_temp._rep_ok()
     assert cv_temp.strategy == "forward_temporal"
 
-    stab = evaluate_temporal_stability(model, train_ds, transformers=(capper, harmonizer, imputer))
-    assert set(stab.keys()) == {2021, 2024}
-    assert all(v >= 0.0 and math.isfinite(v) for v in stab.values())
-
     with pytest.raises(EmptyDatasetError):
         cross_validate_model(model, PolicyDataset())
-    with pytest.raises(EmptyDatasetError):
-        evaluate_temporal_stability(model, PolicyDataset())
     with pytest.raises(ValueError):
         cross_validate_model(model, train_ds, n_splits=1)

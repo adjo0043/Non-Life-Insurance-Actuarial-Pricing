@@ -2,7 +2,6 @@
 
 from .frequency import (
     BaselineExposureFrequencyModel,
-    CANNFrequencyModel,
     GAMFrequencyModel,
     GBMFrequencyModel,
     NeuralNetFrequencyModel,
@@ -24,7 +23,6 @@ from .severity import (
 __all__ = [
     "BaselineExposureFrequencyModel",
     "BaselineMeanSeverityModel",
-    "CANNFrequencyModel",
     "GAMFrequencyModel",
     "GAMSeverityModel",
     "GBMFrequencyModel",

@@ -37,7 +37,6 @@ from .validation import (
     build_cv_report,
     cross_validate_frequency_with_oof,
     cross_validate_model,
-    evaluate_temporal_stability,
     prepare_cv_folds,
 )
 
@@ -77,11 +76,10 @@ __all__ = [
     "RandomForestSeverityModel",
     "DEFAULT_SMOOTH_TERMS",
     "SmoothTerm",
-    # validation croisée et stabilité temporelle
+    # validation croisée
     "CrossValidationReport",
     "build_cv_report",
     "cross_validate_frequency_with_oof",
     "cross_validate_model",
-    "evaluate_temporal_stability",
     "prepare_cv_folds",
 ]

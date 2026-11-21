@@ -28,10 +28,7 @@ PIPELINE: tuple[tuple[str, str, bool, bool], ...] = (
     ("run_frequency_nn.py", "frequence_nn", True, False),
     ("run_frequency_ycf_check.py", "frequence_ycf", False, True),
     ("run_frequency_gam2_checks.py", "frequence_gam2", True, False),
-    ("run_frequency_cann.py", "frequence_cann", True, False),
-    ("run_frequency_lift.py", "frequence_lift", False, False),
     ("run_frequency_interpretation.py", "frequence_interpretation", False, True),
-    ("run_frequency_temporal.py", "frequence_temporelle", False, True),
     ("run_game_audit.py", "game_audit", False, True),
 )
 

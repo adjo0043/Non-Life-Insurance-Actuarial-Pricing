@@ -25,8 +25,10 @@ if str(_SRC) not in sys.path:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
+from actuarial_pricing.modeling.frequency.gam import DEFAULT_SMOOTH_TERMS, PoissonGAMFrequencyModel, SmoothTerm  # noqa: E402
+from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir, save_cached_oof_cv, build_cv_signature  # noqa: E402
-from actuarial_pricing.modeling.validation import cross_validate_frequency_with_oof, cross_validate_model, prepare_cv_folds  # noqa: E402
+from actuarial_pricing.modeling.validation import cross_validate_frequency_with_oof, prepare_cv_folds  # noqa: E402
 from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
     CategoryHarmonizer,
     DriverAgeCapper,
@@ -34,12 +36,47 @@ from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
     QuantileClipper,
     UpperBoundCapper,
 )
-from run_frequency_cann import GAM_FINAL, GamSpec  # noqa: E402
+from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE  # noqa: E402
+
+
+@dataclass(frozen=True)
+class GamSpec:
+    """Spécification d'un GAM : variables, modalités gardées, interactions et termes lisses."""
+
+    features: tuple[str, ...]
+    kept: tuple[tuple[str, tuple[str, ...]], ...]
+    interactions: tuple[tuple[str, str], ...]
+    smooth: tuple[SmoothTerm, ...]
+
+    def gam(self) -> PoissonGAMFrequencyModel:
+        """GAM correspondant."""
+        return PoissonGAMFrequencyModel(
+            PHASE,
+            features=self.features,
+            include_risk_year=True,
+            interaction_terms=self.interactions,
+            kept_category_levels=dict(self.kept) or None,
+            smooth_terms=self.smooth,
+        )
+
+    def glm(self) -> PoissonGLMFrequencyModel:
+        """Partie paramétrique, avec le terme quadratique de l'âge à la place de sa spline (comme M_final)."""
+        return PoissonGLMFrequencyModel(
+            PHASE,
+            features=self.features,
+            include_risk_year=True,
+            interaction_terms=self.interactions,
+            kept_category_levels=dict(self.kept) or None,
+            include_quadratic_age=True,
+        )
+
+
+GAM_FINAL = GamSpec(M_FINAL_FEATURES, tuple(M_FINAL_KEPT_LEVELS.items()), INTERACTIONS, DEFAULT_SMOOTH_TERMS)
 
 YEAR_PAIRS = tuple(("flg_missing_ycf", f"admi_risk_year[T.{y}]") for y in (2021, 2022, 2023))
 VEH_AGE_CAP = {"veh_age": 25}
 SENIORITY_CAP = 20
-# GAM_2 retenu par la sélection guidée par le réseau.
+# Spécification GAM_2 de départ : ajout de veh_type à GAM_FINAL.
 GAM_2_START = replace(GAM_FINAL, features=GAM_FINAL.features + ("veh_type",))
 
 

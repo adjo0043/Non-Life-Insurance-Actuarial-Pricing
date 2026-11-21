@@ -74,9 +74,6 @@ def _model_spec(model: ActuarialModel, *, ignore_hyperparams: frozenset[str] = f
         "reference_prediction_year": int(model.reference_prediction_year),
         "hyperparameters": _canonicalize(hp),
     }
-    base_spec = getattr(model, "_base_spec", None)
-    if isinstance(base_spec, ActuarialModel):
-        spec["base_spec"] = _model_spec(base_spec)
     return spec
 
 

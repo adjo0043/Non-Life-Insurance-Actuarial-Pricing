@@ -20,9 +20,9 @@ Le pipeline de tarification suit cinq étapes successives :
    - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), plafonnement entier supérieur (`UpperBoundCapper`), écrêtement par quantiles des variables véhicule (`QuantileClipper`), regroupement des modalités catégorielles rares ou inconnues (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_veh_age` et `flg_missing_ycf` (tous ré-exportés par `preprocessing/__init__.py`).
    - Étude de la proportionnalité à l'exposition (`audit_exposure_proportionality`), tables de sinistralité univariées et croisements annuels (`one_way_claims_table`, `claims_by_year_and_level`, `summarize_claims_by_group`, `severity_inflation_index`), dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP pondérée par l'exposition), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`) — ré-exportés par `analytics/__init__.py`.
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
-   - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (GLM, GAM, Forêt aléatoire, GBM, Réseau de neurones, CANN).
+   - **Étudiant 1 (Fréquence)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (GLM, GAM, Forêt aléatoire, GBM, Réseau de neurones).
    - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number`.
-   - Évaluation hors échantillon par validation croisée (`cross_validate_model`, `cross_validate_frequency_with_oof`), mesures de lift (`modeling/lift.py`) et stabilité temporelle (`evaluate_temporal_stability`).
+   - Évaluation hors échantillon par validation croisée (`cross_validate_model`, `cross_validate_frequency_with_oof`).
 5. **Calcul de la prime pure et de la prime technique (`pricing/tariff.py`)** :
    - Assemblage des prédictions de fréquence et de sévérité dans `TechnicalTariffEngine` selon la formule `prime_pure = frequence * severite` (avec prise en charge optionnelle d'une couche de grands sinistres et d'un facteur de calibration global).
 
@@ -47,8 +47,7 @@ src/actuarial_pricing/
 ├── modeling/                # Modélisation de la fréquence et de la sévérité
 │   ├── __init__.py
 │   ├── base.py              # ActuarialModel, FrequencyModel, SeverityModel, phases
-│   ├── validation.py        # Validation croisée, prédictions hors pli et stabilité temporelle
-│   ├── lift.py              # Courbes de concentration/Lorenz, ICC, ILC, ABC et Gini (ordonné)
+│   ├── validation.py        # Validation croisée et prédictions hors pli
 │   ├── frequency/           # Dossier Étudiant 1 : Modèles de fréquence
 │   │   ├── __init__.py
 │   │   ├── _tree_features.py # Préparation commune et dépendance partielle pour les arbres
@@ -57,8 +56,7 @@ src/actuarial_pricing/
 │   │   ├── gam.py           # PoissonGAMFrequencyModel / GAMFrequencyModel (fonctionnel)
 │   │   ├── random_forest.py # PoissonRandomForestFrequencyModel / RandomForestFrequencyModel (fonctionnel)
 │   │   ├── gbm.py           # GBMFrequencyModel (fonctionnel)
-│   │   ├── neural_network.py # PoissonNeuralNetworkFrequencyModel / NeuralNetFrequencyModel (fonctionnel)
-│   │   └── cann.py          # CANNFrequencyModel (fonctionnel)
+│   │   └── neural_network.py # PoissonNeuralNetworkFrequencyModel / NeuralNetFrequencyModel (fonctionnel)
 │   ├── severity/            # Dossier Étudiant 2 : Modèles de sévérité
 │   │   ├── __init__.py
 │   │   ├── baseline.py      # BaselineMeanSeverityModel (fonctionnel)
@@ -184,9 +182,8 @@ Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement 
 | **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Réseau de neurones** | `neural_network.py` (`PoissonNeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
-| **CANN (combiné)** | `cann.py` (`CANNFrequencyModel`) | - | Fonctionnel (Fréquence) |
 
-Le fichier `modeling/families.py` est une façade de ré-export regroupant l'ensemble de ces classes de modèles (`BaselineExposureFrequencyModel`, `BaselineMeanSeverityModel`, `PoissonGLMFrequencyModel`, `GammaGLMSeverityModel`, `PoissonGAMFrequencyModel`, `GAMFrequencyModel`, `GAMSeverityModel`, `PoissonRandomForestFrequencyModel`, `RandomForestFrequencyModel`, `RandomForestSeverityModel`, `GBMFrequencyModel`, `GBMSeverityModel`, `PoissonNeuralNetworkFrequencyModel`, `NeuralNetFrequencyModel`, `NeuralNetSeverityModel`, `CANNFrequencyModel`).
+Le fichier `modeling/families.py` est une façade de ré-export regroupant l'ensemble de ces classes de modèles (`BaselineExposureFrequencyModel`, `BaselineMeanSeverityModel`, `PoissonGLMFrequencyModel`, `GammaGLMSeverityModel`, `PoissonGAMFrequencyModel`, `GAMFrequencyModel`, `GAMSeverityModel`, `PoissonRandomForestFrequencyModel`, `RandomForestFrequencyModel`, `RandomForestSeverityModel`, `GBMFrequencyModel`, `GBMSeverityModel`, `PoissonNeuralNetworkFrequencyModel`, `NeuralNetFrequencyModel`, `NeuralNetSeverityModel`).
 
 ### 4.4 Modèle GLM de Fréquence (`PoissonGLMFrequencyModel`)
 
@@ -225,9 +222,9 @@ La classe immuable `TechnicalTariffEngine` combine un modèle de fréquence entr
 
 ---
 
-## 6. Validation Hors Échantillon et Stabilité Temporelle (`modeling/validation.py`)
+## 6. Validation Hors Échantillon (`modeling/validation.py`)
 
-Le module `validation.py` formalise l'évaluation des modèles de fréquence et de sévérité :
+Le module `validation.py` formalise l'évaluation des modèles de fréquence et de sévérité par validation croisée :
 
 - **Déviances théoriques** :
   - `_poisson_deviance` : déviance unitaire moyenne de Poisson sur le nombre de sinistres.
@@ -236,10 +233,6 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
   - Prend en charge deux stratégies : K-fold stratifié par sinistre et année (`"stratified_kfold"`) ou découpage temporel séquentiel (`"forward_temporal"`).
   - Ajuste les transformateurs (`FeatureTransformer`) **uniquement sur le pli d'entraînement** de chaque itération, garantissant l'absence totale de fuite d'information.
   - Renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`) ainsi que, pour `cross_validate_frequency_with_oof`, le vecteur des prédictions hors pli et l'identifiant du pli alignés sur le portefeuille.
-- **Mesures de lift (`modeling/lift.py`)** :
-  - Calcule les courbes de concentration et de Lorenz pondérées par l'exposition (`lift_curves`, `lift_summary`), leurs intégrales (`ICC`, `ILC`, `ABC`), l'indice de Gini, la courbe de Lorenz ordonnée et le Gini ordonné (`ordered_lorenz`, `ordered_gini`) ainsi que les intervalles de confiance par bootstrap apparié (`bootstrap_lift`).
-- **Stabilité temporelle (`evaluate_temporal_stability`)** :
-  - Ajuste le modèle sur une ou plusieurs années d'exercice de référence et mesure la dérive des prédictions et de la déviance sur chaque année `admi_risk_year`.
 
 ---
 
@@ -257,9 +250,9 @@ Le module `validation.py` formalise l'évaluation des modèles de fréquence et 
   - `scripts/frequency/` :
     - `run_all_frequency.py` : exécute séquentiellement l'ensemble des scripts de fréquence dans l'ordre des dépendances.
     - `run_frequency_glm_phases.py` et `run_frequency_glm_diagnostics.py` : sélection par phases, tests emboîtés, VIF et diagnostics du GLM de fréquence.
-    - `Run_frequency_gam.py`, `run_frequency_cann.py` et `run_frequency_gam2_checks.py` : ajustement du GAM de fréquence, modèle combiné GAM + réseau (CANN) et sélection pas à pas de `GAM_2`.
+    - `Run_frequency_gam.py` et `run_frequency_gam2_checks.py` : ajustement du GAM de fréquence et sélection pas à pas de `GAM_2`.
     - `run_frequency_rf.py`, `run_frequency_gbm.py`, `run_frequency_nn.py` et `run_frequency_ycf_check.py` : calibration et validation croisée de la forêt aléatoire, du GBM et du réseau de neurones (avec et sans années sans sinistre).
-    - `run_frequency_lift.py`, `run_frequency_interpretation.py` et `run_frequency_temporal.py` : comparaison hors pli (déviance et lift à 7 modèles), dépendances partielles, importance par permutation, rapport observé/attendu et validation temporelle (`2021-2023 -> 2024`).
+    - `run_frequency_interpretation.py` : dépendances partielles, importance par permutation en validation croisée et rapport observé/attendu.
     - `run_game_audit.py` : prédiction de la fréquence sur le portefeuille `game` et contrôles de cohérence.
   - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
 - **Suite de tests automatisés (`tests/`)** :

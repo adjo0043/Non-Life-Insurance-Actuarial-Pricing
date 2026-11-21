@@ -25,11 +25,9 @@ from actuarial_pricing.modeling import (
     PoissonGLMFrequencyModel,
     cross_validate_model,
 )
-from actuarial_pricing.modeling.frequency.cann import CANNFrequencyModel
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel
 from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomForestFrequencyModel
-from actuarial_pricing.modeling.lift import bootstrap_lift
 from actuarial_pricing.modeling.validation import (
     build_cv_report,
     cross_validate_frequency_with_oof,
@@ -168,8 +166,8 @@ def test_p4_p5a_trusted_dataset_and_transformer_column_propagation() -> None:
     # Deserialisation IPC (Windows / Linux / macOS) : _rep_ok() et indicateurs preserves, caches redondants omis
     unpickled = pickle.loads(pickle.dumps(tr_ds))
     assert unpickled._rep_ok()
-    assert set(unpickled._col_cache.keys()) <= {"flg_missing_ycf", "flg_driv_m_age", "flg_veh_age"}
-    for col in ("flg_missing_ycf", "flg_driv_m_age", "flg_veh_age", "driv_m_age", "veh_make"):
+    assert set(unpickled._col_cache.keys()) <= {"flg_missing_ycf", "flg_driv_m_age", "flg_driv_y_age", "flg_veh_age"}
+    for col in ("flg_missing_ycf", "flg_driv_m_age", "flg_driv_y_age", "flg_veh_age", "driv_m_age", "veh_make"):
         assert np.array_equal(unpickled.column_array(col), tr_ds.column_array(col))
 
 
@@ -366,8 +364,8 @@ def test_rf_and_gbm_optimizations_consistency() -> None:
     assert len(dev_df) >= gbm._backend["best_iteration"] >= 1
 
 
-def test_n1_n2_n3_n4_nn_and_cann_bit_identical() -> None:
-    """Verifie N1 (checkpoints), N2 (base GAM reutilisee), N3 (dedup H) et N4 (ensemble parallele)."""
+def test_n1_n4_nn_checkpoints_bit_identical() -> None:
+    """Verifie N1 (checkpoints) et N4 (ensemble parallele) pour le reseau de neurones."""
     raw = _synthetic_dataset(120, seed=17)
     prep = raw
     for tr in _std_transformers():
@@ -386,7 +384,7 @@ def test_n1_n2_n3_n4_nn_and_cann_bit_identical() -> None:
         random_state=42,
         min_category_exposure=5.0,
     )
-    # N1 + N4 pour NN seul
+    # N1 + N4 pour NN
     ckpt_nn = PoissonNeuralNetworkFrequencyModel(
         ModelingPhase.PHASE_3_GEOGRAPHIC, feats, max_epochs=max(epochs), **base_nn_opts
     ).fit_epoch_checkpoints(prep, epochs)
@@ -396,43 +394,9 @@ def test_n1_n2_n3_n4_nn_and_cann_bit_identical() -> None:
         ).fit(prep)
         assert np.array_equal(ckpt_nn[ep].predict(prep), single_nn.predict(prep)), f"N1 NN ecart ep={ep}"
 
-    # N1 + N2 + N3 pour CANN
-    gam_spec = PoissonGAMFrequencyModel(
-        ModelingPhase.PHASE_3_GEOGRAPHIC,
-        features=("driv_m_age", "veh_age", "cont_seniority", "veh_fuel", "flg_missing_ycf"),
-        kept_category_levels={"veh_fuel": ("petrol",)},
-    )
-    fitted_gam = gam_spec.fit(prep)
-    cann_spec = CANNFrequencyModel(
-        ModelingPhase.PHASE_3_GEOGRAPHIC,
-        feats,
-        base=gam_spec,
-        network_options=dict(max_epochs=6, **base_nn_opts),
-    )
-    cann_ckpts = cann_spec.fit_epoch_checkpoints(prep, epochs, fitted_base=fitted_gam)
-    for ep in epochs:
-        cann_ref = CANNFrequencyModel(
-            ModelingPhase.PHASE_3_GEOGRAPHIC,
-            feats,
-            base=gam_spec,
-            network_options=dict(max_epochs=ep, **base_nn_opts),
-        ).fit(prep)
-        cann_n2 = CANNFrequencyModel(
-            ModelingPhase.PHASE_3_GEOGRAPHIC,
-            feats,
-            base=gam_spec,
-            network_options=dict(max_epochs=ep, **base_nn_opts),
-        ).fit_with_fitted_base(prep, fitted_gam)
-        assert np.array_equal(cann_n2.predict(prep), cann_ref.predict(prep)), f"N2 CANN ecart ep={ep}"
-        assert np.array_equal(cann_ckpts[ep].predict(prep), cann_ref.predict(prep)), f"N1 CANN ecart ep={ep}"
 
-    inter = cann_ckpts[6].correction_interactions(prep, ("driv_m_age", "veh_age", "veh_fuel"), max_rows=50, random_state=0)
-    assert list(inter.columns[:3]) == ["feature_1", "feature_2", "h_statistic"]
-    assert np.all(np.isfinite(inter["h_statistic"].to_numpy()))
-
-
-def test_m1_gam_and_l1_bootstrap_lift() -> None:
-    """Verifie M1 (GAM lambda selection) et L1 (bootstrap_lift)."""
+def test_m1_gam_lambda_selection() -> None:
+    """Verifie M1 (GAM lambda selection)."""
     raw = _synthetic_dataset(120, seed=29)
     prep = raw
     for tr in _std_transformers():
@@ -446,13 +410,3 @@ def test_m1_gam_and_l1_bootstrap_lift() -> None:
     preds = gam.predict(prep)
     assert preds.shape == (prep.size(),) and np.all(preds > 0.0)
     assert len(gam.smooth_summary()) >= 2
-
-    rng = np.random.default_rng(0)
-    y = prep.column_array("claim_number")
-    e = prep.column_array("admi_risk_exposure")
-    mu_a = preds
-    mu_b = preds * rng.uniform(0.9, 1.1, size=preds.size)
-    boot = bootstrap_lift(y, {"GLM": mu_a, "GAM": mu_b}, e, n_boot=15, base="GLM", random_state=42)
-    assert set(boot["model"]) == {"GLM", "GAM"}
-    assert len(boot) == 30
-    assert boot["deviance"].notna().all()

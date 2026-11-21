@@ -22,29 +22,104 @@ if str(_SRC) not in sys.path:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
-from run_frequency_temporal import _apply, _models  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached_oof_cv  # noqa: E402
+from run_frequency_gam2_checks import GAM_2_FINAL, GAM_FINAL  # noqa: E402
+from run_frequency_gbm import _gbm  # noqa: E402
+from run_frequency_nn import _nn  # noqa: E402
+from run_frequency_rf import _rf, _transformers  # noqa: E402
 
 EXPECTED_GAME_SIZE = 42573
 LEVEL_TOLERANCE = 0.05
 QUANTILES = (0.01, 0.25, 0.50, 0.75, 0.99)
 CATEGORICAL = ("veh_fuel", "veh_make", "veh_type", "veh_use", "geo_postcode_2digits")
 NUMERIC = ("driv_m_age", "veh_age", "veh_power", "veh_value", "veh_weight", "cont_seniority")
-# Colonne des prédictions hors pli de chaque modèle : (fichier, colonne).
-OOF_COLUMNS = {
-    "GLM": ("frequence_lift/predictions_frequence.csv", "hors_pli__GLM"), "GAM_final": ("frequence_lift/predictions_frequence.csv", "hors_pli__GAM"),
-    "Forêt": ("frequence_lift/predictions_frequence.csv", "hors_pli__Forêt"), "GBM": ("frequence_lift/predictions_frequence.csv", "hors_pli__GBM"),
-    "Réseau": ("frequence_lift/predictions_frequence.csv", "hors_pli__Réseau"), "GAM_2": ("frequence_cann/predictions_hors_pli_cann_gam2.csv", "hors_pli__GAM_2"),
-    "CANN": ("frequence_cann/predictions_hors_pli_cann_gam2.csv", "hors_pli__CANN"),
+# Clés de cache OOF (.cache_oof) associées aux modèles de fréquence conservés.
+OOF_CACHE_KEYS: dict[str, tuple[str, frozenset[str]]] = {
+    "GLM": ("M_final", frozenset()),
+    "GAM_final": ("GAM_final", frozenset()),
+    "GAM_2": ("GAM_2", frozenset()),
+    "Forêt": ("RF", frozenset({"compute_oob"})),
+    "GBM": ("GBM", frozenset()),
+    "Réseau": ("NN", frozenset()),
 }
 
 
-def _out_of_fold(train: PolicyDataset, name: str, outputs: str) -> np.ndarray | None:
-    """Prédictions hors pli du modèle sur train, dans l'ordre des polices, ou None si le fichier manque."""
-    file, column = OOF_COLUMNS[name]
-    path = os.path.join(outputs, file)
+def _best(path: str, keys: tuple[str, ...], score: str, defaults: dict[str, object]) -> dict[str, object]:
+    """Ligne de plus faible déviance dans une grille écrite par un autre script, ou réglages par défaut."""
     if not os.path.exists(path):
+        return dict(defaults)
+    grid = pd.read_csv(path, sep=";", encoding="utf-8")
+    best = grid.loc[grid[score].idxmin()]
+    print(f"{os.path.basename(path)} : {', '.join(f'{k}={best[k]}' for k in keys)}", flush=True)
+    return {k: best[k] for k in keys}
+
+
+def _models(seed: int, outputs: str) -> dict:
+    """Modèles de fréquence conservés, chacun avec sa chaîne de prétraitement."""
+    rf = _best(
+        os.path.join(outputs, "frequence_rf", "grille_rf_oob.csv"),
+        ("mtry", "nodesize"),
+        "dev_oob",
+        {"mtry": 3, "nodesize": 100},
+    )
+    gbm = _best(
+        os.path.join(outputs, "frequence_gbm", "grille_gbm_cv.csv"),
+        ("interaction_depth", "min_leaf"),
+        "dev_cv",
+        {"interaction_depth": 4, "min_leaf": 500},
+    )
+    nn = _best(
+        os.path.join(outputs, "frequence_nn", "grille_nn_cv.csv"),
+        ("architecture", "l2", "epoques"),
+        "dev_cv",
+        {"architecture": "20-10", "l2": 1e-4, "epoques": 40},
+    )
+    layers = lambda s: tuple(int(h) for h in str(s).split("-"))  # noqa: E731
+    return {
+        "GLM": (GAM_FINAL.glm(), _transformers()),
+        "GAM_final": (GAM_FINAL.gam(), _transformers()),
+        "GAM_2": (GAM_2_FINAL.spec.gam(), GAM_2_FINAL.transformers()),
+        "Forêt": (_rf(int(rf["mtry"]), int(rf["nodesize"]), 500, seed, oob=False), _transformers()),
+        "GBM": (_gbm(int(gbm["interaction_depth"]), int(gbm["min_leaf"]), seed), _transformers()),
+        "Réseau": (_nn(layers(nn["architecture"]), float(nn["l2"]), int(nn["epoques"]), seed), _transformers()),
+    }
+
+
+def _apply(transformers: list, fit_part: PolicyDataset, test_part: PolicyDataset) -> tuple[PolicyDataset, PolicyDataset]:
+    """Ajuste la chaîne sur fit_part et l'applique aux deux échantillons."""
+    for tr in transformers:
+        fitted = tr.fit(fit_part)
+        fit_part, test_part = fitted.transform_dataset(fit_part), fitted.transform_dataset(test_part)
+    return fit_part, test_part
+
+
+def _out_of_fold(
+    train: PolicyDataset,
+    name: str,
+    outputs: str,
+    *,
+    model=None,
+    transformers: list | None = None,
+    seed: int = 42,
+) -> np.ndarray | None:
+    """Prédictions hors pli du modèle sur train depuis le cache CV, ou None si absentes."""
+    cache_dir = Path(outputs).resolve() / ".cache_oof"
+    if not cache_dir.exists():
         return None
-    return pd.read_csv(path, sep=";", encoding="utf-8").set_index("id").loc[[r.policy_id for r in train], column].to_numpy()
+    if model is None or transformers is None:
+        model, transformers = _models(seed, outputs)[name]
+    model_key, ignore_hp = OOF_CACHE_KEYS[name]
+    sig = build_cv_signature(
+        train,
+        model,
+        transformers,
+        n_splits=5,
+        strategy="stratified_kfold",
+        random_state=42,
+        ignore_hyperparams=ignore_hp,
+    )
+    hit = load_cached_oof_cv(cache_dir, model_key, sig, expected_size=train.size(), require_oof=True)
+    return None if hit is None else hit[1]
 
 
 def _row(check: str, value: object, expected: object, ok: bool) -> dict:
@@ -124,7 +199,7 @@ def main() -> None:
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/game_audit")
     parser.add_argument("--outputs", default="outputs", help="dossier des sorties des autres scripts")
-    parser.add_argument("--model", default="Forêt", choices=sorted(OOF_COLUMNS), help="modèle de fréquence retenu")
+    parser.add_argument("--model", default="Forêt", choices=sorted(OOF_CACHE_KEYS), help="modèle de fréquence retenu")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
@@ -136,7 +211,7 @@ def main() -> None:
     exposure = game.column_array("admi_risk_exposure")
     pd.DataFrame({"id": [r.policy_id for r in game], "exposition": exposure, "sinistres_predits": mu, "frequence_annuelle_predite": mu / exposure}).to_csv(
         os.path.join(args.outdir, "predictions_game_frequence.csv"), sep=";", index=False, encoding="utf-8")
-    oof = _out_of_fold(train, args.model, args.outputs)
+    oof = _out_of_fold(train, args.model, args.outputs, model=model, transformers=transformers, seed=args.seed)
     audit = audit_table(train, game, mu, oof)
     groups = group_table(train, game, mu, oof)
     audit.to_csv(os.path.join(args.outdir, "audit_game.csv"), sep=";", index=False, encoding="utf-8")

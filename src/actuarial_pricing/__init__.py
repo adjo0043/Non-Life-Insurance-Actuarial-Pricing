@@ -63,7 +63,6 @@ from .modeling import (
     DEFAULT_SMOOTH_TERMS,
     cross_validate_model,
     cumulative_phase_features,
-    evaluate_temporal_stability,
 )
 from .preprocessing import (
     UNSEEN_CATEGORY_TOKEN,
@@ -157,7 +156,6 @@ __all__ = [
     "DEFAULT_SMOOTH_TERMS",
     "cross_validate_model",
     "cumulative_phase_features",
-    "evaluate_temporal_stability",
     # tarification
     "TechnicalTariffEngine",
 ]

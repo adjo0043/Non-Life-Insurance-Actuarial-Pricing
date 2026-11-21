@@ -43,7 +43,6 @@ from actuarial_pricing.modeling import (
     RandomForestFrequencyModel,
     RandomForestSeverityModel,
     cross_validate_model,
-    evaluate_temporal_stability,
 )
 from actuarial_pricing.preprocessing import (
     UNSEEN_CATEGORY_TOKEN,
@@ -341,7 +340,6 @@ def test_modeling_fit_predict_and_skeletons() -> None:
         transformers=(DriverAgeCapper(18, 80), CategoryHarmonizer(), MissingValueImputer()),
         strategy="stratified_kfold",
     )
-    stab_res = evaluate_temporal_stability(unfitted_baseline, train_ds)
 
     assert corr_res._rep_ok() is True
     assert cramers_res._rep_ok() is True
@@ -357,7 +355,6 @@ def test_modeling_fit_predict_and_skeletons() -> None:
     assert len(evt_res["thresholds"]) == 2
     assert all(not arr.flags.writeable for arr in evt_res.values())
     assert cv_res._rep_ok() is True
-    assert 2021 in stab_res and math.isfinite(stab_res[2021])
 
 
 # =========================================================================== #
