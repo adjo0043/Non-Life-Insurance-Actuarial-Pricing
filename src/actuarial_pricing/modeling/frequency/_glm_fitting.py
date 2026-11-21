@@ -85,7 +85,7 @@ def _fit_penalized_poisson_irls(
         beta[0] = math.log(max(total_y / total_exp, 1e-8))
 
     pen_diag = np.full(p, max(float(l2_penalty), 1e-5), dtype=np.float64)
-    pen_diag[0] = 1e-8
+    pen_diag[0] = 0.0
     P = np.diag(pen_diag)
 
     def _objective(b: np.ndarray) -> float:
@@ -412,25 +412,25 @@ def compare_nested_glm_backends(
         raise ValueError("both models must be fitted on the same policies")
 
     delta_df = float(large_backend["df_model"] - small_backend["df_model"])
+    if delta_df <= 0.0:
+        raise ValueError(
+            f"larger_model must have strictly more degrees of freedom than the smaller model (delta_df={delta_df})"
+        )
     delta_deviance = float(small_backend["deviance"] - large_backend["deviance"])
 
-    if delta_df > 0.0 and delta_deviance > 0.0:
+    if delta_deviance > 0.0:
         chi2_p_value = float(scipy.stats.chi2.sf(delta_deviance, df=delta_df))
     else:
         chi2_p_value = 1.0
 
     phi_1 = max(float(large_dispersion or large_backend["phi_pearson"]), 1e-12)
     df_resid_1 = max(float(large_backend["df_resid"]), 1.0)
-    if delta_df > 0.0:
-        f_stat_qp = float((max(delta_deviance, 0.0) / delta_df) / phi_1)
-        f_p_value_qp = (
-            float(scipy.stats.f.sf(f_stat_qp, dfn=delta_df, dfd=df_resid_1))
-            if f_stat_qp > 0.0
-            else 1.0
-        )
-    else:
-        f_stat_qp = 0.0
-        f_p_value_qp = 1.0
+    f_stat_qp = float((max(delta_deviance, 0.0) / delta_df) / phi_1)
+    f_p_value_qp = (
+        float(scipy.stats.f.sf(f_stat_qp, dfn=delta_df, dfd=df_resid_1))
+        if f_stat_qp > 0.0
+        else 1.0
+    )
 
     delta_aic = float(large_backend["aic"] - small_backend["aic"])
     delta_bic = float(large_backend["bic"] - small_backend["bic"])

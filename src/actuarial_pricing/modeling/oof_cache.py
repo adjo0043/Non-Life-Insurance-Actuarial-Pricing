@@ -12,11 +12,12 @@ from typing import Any, Optional
 import numpy as np
 
 from actuarial_pricing.domain.dataset import PolicyDataset
-from actuarial_pricing.modeling.base import ActuarialModel, FrequencyModel
+from actuarial_pricing.modeling.base import ActuarialModel, FrequencyModel, SeverityModel
 from actuarial_pricing.modeling.validation import (
     CrossValidationReport,
     build_cv_report,
     cross_validate_frequency_with_oof,
+    cross_validate_model,
     out_of_fold_predictions,
 )
 from actuarial_pricing.preprocessing.transformers import FeatureTransformer
@@ -30,6 +31,13 @@ __all__ = [
     "resolve_oof_cache_dir",
     "save_cached_oof_cv",
 ]
+
+_INDICATOR_COLUMNS: tuple[str, ...] = (
+    "flg_missing_ycf",
+    "flg_driv_m_age",
+    "flg_driv_y_age",
+    "flg_veh_age",
+)
 
 
 def _canonicalize(value: Any) -> Any:
@@ -47,14 +55,29 @@ def _canonicalize(value: Any) -> Any:
     return repr(value)
 
 
-def _dataset_digest(dataset: PolicyDataset) -> str:
-    """Empreinte SHA-256 déterministe du jeu de données (ordre des polices, cibles et expositions)."""
+def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
+    """Empreinte SHA-256 déterministe du jeu de données (polices, cibles, variables et indicateurs en cache)."""
     h = hashlib.sha256()
     h.update(f"n={dataset.size()};".encode("utf-8"))
     ids = "\n".join(str(v) for v in dataset.column_array("id").tolist()).encode("utf-8")
     h.update(ids)
     for col in ("claim_number", "admi_risk_exposure", "admi_risk_year"):
         h.update(np.ascontiguousarray(dataset.column_array(col)).tobytes())
+    available = set(PolicyDataset.available_columns())
+    for col in columns:
+        if col in available:
+            h.update(f"|col:{col}:".encode("utf-8"))
+            arr = dataset.column_array(col)
+            if arr.dtype.kind in "UO":
+                h.update("\n".join(str(v) for v in arr.tolist()).encode("utf-8"))
+            else:
+                h.update(np.ascontiguousarray(arr).tobytes())
+    col_cache = getattr(dataset, "_col_cache", {})
+    if isinstance(col_cache, Mapping):
+        for ind in _INDICATOR_COLUMNS:
+            if ind in col_cache:
+                h.update(f"|cached:{ind}:".encode("utf-8"))
+                h.update(np.ascontiguousarray(col_cache[ind]).tobytes())
     return h.hexdigest()
 
 
@@ -64,7 +87,7 @@ def _transformer_spec(tr: FeatureTransformer) -> dict[str, Any]:
 
 
 def _model_spec(model: ActuarialModel, *, ignore_hyperparams: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """Décrit un modèle par sa classe, sa phase, ses variables et ses hyperparamètres."""
+    """Décrit un modèle par sa classe, sa phase, ses variables, ses options de base et ses hyperparamètres."""
     hp = {k: v for k, v in model.hyperparameters.items() if k not in ignore_hyperparams}
     spec: dict[str, Any] = {
         "class": f"{type(model).__module__}.{type(model).__qualname__}",
@@ -72,8 +95,19 @@ def _model_spec(model: ActuarialModel, *, ignore_hyperparams: frozenset[str] = f
         "features": list(model.features),
         "include_risk_year": bool(model.include_risk_year),
         "reference_prediction_year": int(model.reference_prediction_year),
+        "base_model": None
+        if model.base_model is None
+        else {
+            "spec": _model_spec(model.base_model, ignore_hyperparams=ignore_hyperparams),
+            "training_years": sorted(int(y) for y in model.base_model.training_years),
+            "repr": repr(model.base_model),
+        },
         "hyperparameters": _canonicalize(hp),
     }
+    if isinstance(model, FrequencyModel):
+        spec["exposure_treatment"] = str(model.exposure_treatment)
+    if isinstance(model, SeverityModel):
+        spec["model_value_ratio"] = bool(model.model_value_ratio)
     return spec
 
 
@@ -97,7 +131,7 @@ def build_cv_signature(
     """Calcule la signature canonique SHA-256 identifiant un passage de validation croisée."""
     payload = {
         "version": 1,
-        "dataset_digest": _dataset_digest(dataset),
+        "dataset_digest": _dataset_digest(dataset, columns=model.features),
         "n_splits": int(n_splits),
         "strategy": str(strategy),
         "random_state": None if random_state is None else int(random_state),
@@ -199,7 +233,26 @@ def cached_cross_validate(
     ignore_hyperparams: frozenset[str] = frozenset(),
 ) -> CrossValidationReport:
     """Renvoie le ``CrossValidationReport`` depuis le cache si possible, sinon calcule CV et OOF."""
-    if cache_dir is not None and strategy == "stratified_kfold":
+    if strategy != "stratified_kfold":
+        if cache_dir is not None:
+            sig = build_cv_signature(
+                dataset, model, transformers,
+                n_splits=n_splits, strategy=strategy, random_state=random_state, ignore_hyperparams=ignore_hyperparams,
+            )
+            hit = load_cached_oof_cv(cache_dir, model_key, sig, expected_size=dataset.size(), require_oof=False)
+            if hit is not None:
+                return hit[0]
+            report = cross_validate_model(
+                model, dataset, n_splits=n_splits, transformers=transformers,
+                strategy=strategy, random_state=random_state, prepared_folds=prepared_folds,
+            )
+            save_cached_oof_cv(cache_dir, model_key, sig, report)
+            return report
+        return cross_validate_model(
+            model, dataset, n_splits=n_splits, transformers=transformers,
+            strategy=strategy, random_state=random_state, prepared_folds=prepared_folds,
+        )
+    if cache_dir is not None:
         sig = build_cv_signature(
             dataset, model, transformers,
             n_splits=n_splits, strategy=strategy, random_state=random_state, ignore_hyperparams=ignore_hyperparams,

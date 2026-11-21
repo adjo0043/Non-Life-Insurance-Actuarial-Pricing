@@ -63,7 +63,7 @@ class BaselineExposureFrequencyModel(FrequencyModel):
         return self._lambda_bar
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Calcule la fréquence moyenne ``lambda_bar = sum(claim_number) / sum(exposition)``.
+        """Calcule la fréquence moyenne ``lambda_bar = sum(claim_number) / sum(exp(offset))``.
 
         Args:
             prepared_dataset: Jeu de données d'entraînement contenant toutes les polices.
@@ -75,16 +75,19 @@ class BaselineExposureFrequencyModel(FrequencyModel):
             ValueError: Si aucun sinistre n'est observé dans l'échantillon d'entraînement.
         """
         total_claims = math.fsum(self._claim_counts(prepared_dataset))
-        total_exposure = math.fsum(self._exposure(prepared_dataset))
+        if getattr(self, "_base_model", None) is None:
+            total_volume = math.fsum(self._exposure(prepared_dataset))
+        else:
+            total_volume = math.fsum(np.exp(np.clip(self._total_log_offset(prepared_dataset), -30.0, 30.0)).tolist())
         if total_claims <= 0.0:
             raise ValueError(
                 "no claim in the training sample: "
                 "the claim frequency estimate would not be strictly positive"
             )
-        return self._fitted_copy(prepared_dataset, _lambda_bar=total_claims / total_exposure)
+        return self._fitted_copy(prepared_dataset, _lambda_bar=total_claims / total_volume)
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le nombre attendu de sinistres ``lambda_bar * exposition`` pour chaque police.
+        """Prédit le nombre attendu de sinistres ``lambda_bar * exp(offset)`` pour chaque police.
 
         Args:
             dataset: Jeu de données à prédire.
@@ -93,7 +96,9 @@ class BaselineExposureFrequencyModel(FrequencyModel):
             Tableau NumPy 1D des nombres de sinistres attendus.
         """
         assert self._lambda_bar is not None
-        return self._lambda_bar * self._exposure(dataset)
+        if getattr(self, "_base_model", None) is None:
+            return self._lambda_bar * self._exposure(dataset)
+        return self._lambda_bar * np.exp(np.clip(self._total_log_offset(dataset), -30.0, 30.0))
 
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence de ``_lambda_bar`` avec l'état d'entraînement."""

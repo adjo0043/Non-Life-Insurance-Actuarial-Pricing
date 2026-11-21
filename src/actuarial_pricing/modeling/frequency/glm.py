@@ -31,10 +31,14 @@ from actuarial_pricing.modeling.frequency._glm_design import (
     _is_int,
     _is_non_degenerate_binary,
     _is_real,
+    _is_valid_category_groups,
     _is_valid_interaction_terms,
     _is_valid_kept_category_levels,
+    _is_valid_numeric_bins,
     _level_totals,
+    _normalize_category_groups,
     _normalize_kept_category_levels,
+    _normalize_numeric_bins,
     build_glm_design_matrix_fit,
     build_glm_design_matrix_predict,
 )
@@ -75,6 +79,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
     _include_quadratic_age: bool
     _min_category_exposure: float
     _kept_category_levels: Optional[Mapping[str, tuple[str, ...]]]
+    _category_groups: Optional[Mapping[str, Mapping[str, str]]]
+    _numeric_bins: Optional[Mapping[str, tuple[tuple[float, float, str], ...]]]
     _backend: Optional[Mapping[str, Any]]
     dispersion: Optional[float]
 
@@ -95,6 +101,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         include_quadratic_age: bool = False,
         min_category_exposure: float = 100.0,
         kept_category_levels: Optional[Mapping[str, Sequence[str]]] = None,
+        category_groups: Optional[Mapping[str, Mapping[str, str]]] = None,
+        numeric_bins: Optional[Mapping[str, Any]] = None,
         exposure_treatment: str = "offset",
     ) -> None:
         """Initialise un modèle GLM de Poisson pour la fréquence des sinistres.
@@ -114,6 +122,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             include_quadratic_age: Si True, ajoute le terme d'âge centré au carré.
             min_category_exposure: Exposition minimale (en années-police) par modalité catégorielle.
             kept_category_levels: Modalités conservées distinctes par colonne catégorielle.
+            category_groups: Regroupement nommé des modalités par variable catégorielle.
+            numeric_bins: Discrétisation en tranches nommées des variables numériques.
             exposure_treatment: Traitement de l'exposition (``"offset"`` ou ``"free"``).
 
         Raises:
@@ -163,6 +173,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         self._include_quadratic_age = include_quadratic_age
         self._min_category_exposure = min_category_exposure
         self._kept_category_levels = _normalize_kept_category_levels(kept_category_levels)
+        self._category_groups = _normalize_category_groups(category_groups)
+        self._numeric_bins = _normalize_numeric_bins(numeric_bins)
         self._backend = None
         self.dispersion = None
         if not self._rep_ok():
@@ -202,6 +214,16 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         return self._kept_category_levels
 
     @property
+    def category_groups(self) -> Optional[Mapping[str, Mapping[str, str]]]:
+        """Regroupement nommé des modalités par variable catégorielle (ou None)."""
+        return self._category_groups
+
+    @property
+    def numeric_bins(self) -> Optional[Mapping[str, tuple[tuple[float, float, str], ...]]]:
+        """Tranches de discrétisation par variable numérique (ou None)."""
+        return self._numeric_bins
+
+    @property
     def coefficients(self) -> Optional[Mapping[str, float]]:
         """Renvoie le mapping en lecture seule des coefficients estimés (ou None si non ajusté)."""
         if not self._is_fitted or self._backend is None:
@@ -220,6 +242,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             "include_quadratic_age": self._include_quadratic_age,
             "min_category_exposure": self._min_category_exposure,
             "kept_category_levels": self._kept_category_levels,
+            "category_groups": self._category_groups,
+            "numeric_bins": self._numeric_bins,
             "exposure_treatment": self.exposure_treatment,
         }
 
@@ -250,6 +274,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             include_quadratic_age=self._include_quadratic_age,
             requested_interaction_pairs=self._requested_interaction_pairs(),
             exposures=self._exposure(prepared_dataset),
+            category_groups=self._category_groups,
+            numeric_bins=self._numeric_bins,
         )
 
     def _build_design_matrix_predict(self, dataset: PolicyDataset) -> np.ndarray:
@@ -391,6 +417,8 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             and isinstance(getattr(self, "_include_quadratic_age", False), bool)
             and _is_real(getattr(self, "_min_category_exposure", 100.0), 0.0)
             and _is_valid_kept_category_levels(getattr(self, "_kept_category_levels", None))
+            and _is_valid_category_groups(getattr(self, "_category_groups", None))
+            and _is_valid_numeric_bins(getattr(self, "_numeric_bins", None))
         ):
             return False
         if not self._is_fitted:

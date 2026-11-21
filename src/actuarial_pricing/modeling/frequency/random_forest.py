@@ -180,23 +180,6 @@ def _fit_tree_sums(
     return full_sum, np.sum([p[1] for p in parts], axis=0), np.sum([p[2] for p in parts], axis=0)
 
 
-def _oob_sums(trees: Sequence[DecisionTreeRegressor], tables: Sequence[tuple[np.ndarray, ...]], cat_idx: Sequence[int], seeds: np.ndarray, x: np.ndarray, n_jobs: int) -> tuple[np.ndarray, np.ndarray]:
-    """Somme les prédictions hors sac et compte les arbres hors sac de chaque police."""
-    cat_levels = _extract_cat_levels(x, cat_idx)
-
-    def part(idx: range) -> tuple[np.ndarray, np.ndarray]:
-        """Sommes partielles sur un bloc d'arbres."""
-        total, seen = np.zeros(x.shape[0]), np.zeros(x.shape[0])
-        for b in idx:
-            oob = _bootstrap_counts(int(seeds[b]), x.shape[0]) == 0
-            oob_levels = tuple(lvl[oob] for lvl in cat_levels) if cat_idx else ()
-            total[oob] += trees[b].predict(_tree_input(x[oob], cat_idx, tables[b], cat_levels=oob_levels), check_input=False)
-            seen[oob] += 1.0
-        return total, seen
-    parts = Parallel(n_jobs=n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), n_jobs))
-    return np.sum([p[0] for p in parts], axis=0), np.sum([p[1] for p in parts], axis=0)
-
-
 class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
     """Forêt aléatoire de Poisson pour la fréquence, avec l'exposition en offset.
 
@@ -281,7 +264,7 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     def _unit_frequency(self, x: np.ndarray) -> np.ndarray:
         """Renvoie la fréquence annuelle prédite, équilibre global compris."""
-        return self._require_fitted()["balance_factor"] * self._forest_mean(x)
+        return np.maximum(self._require_fitted()["balance_factor"] * self._forest_mean(x), 1e-12)
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Ajuste la forêt sur toutes les polices d'entraînement."""
@@ -319,7 +302,7 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
             ok = seen > 0.0
             oob_share = float(seen.mean() / len(trees))
             if ok.any():
-                oob_dev = mean_poisson_deviance(y[ok], balance * volumes[ok] * total[ok] / seen[ok])
+                oob_dev = mean_poisson_deviance(y[ok], volumes[ok] * total[ok] / seen[ok])
             else:
                 warnings.warn("aucune police hors sac : l'erreur hors sac n'est pas calculée", RuntimeWarning, stacklevel=2)
         backend = {
@@ -341,16 +324,17 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le nombre attendu de sinistres pour chaque police."""
         be = self._require_fitted()
-        return be["balance_factor"] * self._volume(dataset) * self._forest_mean(self._encode(dataset, be, fitting=False))
+        raw_preds = be["balance_factor"] * self._volume(dataset) * self._forest_mean(self._encode(dataset, be, fitting=False))
+        return np.maximum(raw_preds, 1e-12)
 
     def _oob_inputs(self, dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Renvoie la matrice, les sinistres et les moyennes unitaires de l'échantillon d'ajustement."""
+        """Renvoie la matrice, les sinistres et les volumes hors sac de l'échantillon d'ajustement."""
         be = self._require_fitted()
         if dataset.size() != be["n_obs"] or ids_digest(dataset) != be["ids_digest"]:
             raise ValueError("dataset must be the training sample passed to fit()")
         x = self._encode(dataset, be, fitting=True)
         y = np.asarray(self._claim_counts(dataset), dtype=np.float64)
-        return x, y, be["balance_factor"] * self._volume(dataset)
+        return x, y, self._volume(dataset)
 
     def oob_deviance_path(self, dataset: PolicyDataset) -> pd.DataFrame:
         """Calcule l'erreur hors sac en fonction du nombre d'arbres.
@@ -424,14 +408,16 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     def _rep_ok(self) -> bool:
         """Vérifie les hyperparamètres de la forêt puis ceux de la classe parente."""
+        n_jobs = getattr(self, "_n_jobs", -1)
         if not (
             _is_int(getattr(self, "_n_estimators", 1), 1)
             and (getattr(self, "_max_features", None) is None or _is_int(self._max_features, 1))
             and _is_int(getattr(self, "_min_samples_leaf", 1), 1)
             and isinstance(getattr(self, "_compute_oob", True), bool)
             and (getattr(self, "_random_state", None) is None or _is_int(self._random_state, 0))
-            and isinstance(getattr(self, "_n_jobs", -1), int)
-            and getattr(self, "_n_jobs", -1) != 0
+            and isinstance(n_jobs, int)
+            and not isinstance(n_jobs, bool)
+            and n_jobs != 0
         ):
             return False
         if not super()._rep_ok():

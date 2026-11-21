@@ -37,6 +37,9 @@ from .validation import (
     build_cv_report,
     cross_validate_frequency_with_oof,
     cross_validate_model,
+    oof_calibration_table,
+    oof_deviance_by_year,
+    out_of_fold_predictions,
     prepare_cv_folds,
 )
 
@@ -81,5 +84,8 @@ __all__ = [
     "build_cv_report",
     "cross_validate_frequency_with_oof",
     "cross_validate_model",
+    "oof_calibration_table",
+    "oof_deviance_by_year",
+    "out_of_fold_predictions",
     "prepare_cv_folds",
 ]

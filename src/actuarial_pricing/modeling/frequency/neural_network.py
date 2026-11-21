@@ -88,7 +88,9 @@ def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator
     """Renvoie un masque des polices tenues à l'écart, avec la même part de polices sinistrées."""
     held = np.zeros(y.size, dtype=bool)
     for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
-        held[rng.choice(group, size=int(round(fraction * group.size)), replace=False)] = True
+        if group.size >= 2:
+            k = min(max(1, int(round(fraction * group.size))), group.size - 1)
+            held[rng.choice(group, size=k, replace=False)] = True
     return held
 
 
@@ -297,7 +299,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
 
     @staticmethod
     def _design(raw: Mapping[str, np.ndarray], schema: Mapping[str, Any]) -> np.ndarray:
-        """Construit la matrice d'entrée : variables numériques sur [0, 1] et indicatrices."""
+        """Construit la matrice d'entrée : variables numériques sur [0, 1] (bornées) et indicatrices."""
         blocks: list[np.ndarray] = []
         for col in schema["columns"]:
             values = raw[col]
@@ -310,7 +312,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             else:
                 med, lo, hi = schema["scaling"][col]
                 filled = np.where(np.isfinite(values), values, med)
-                blocks.append(((filled - lo) / (hi - lo))[:, None])
+                blocks.append(np.clip((filled - lo) / (hi - lo), -0.5, 1.5)[:, None])
         return np.hstack(blocks)
 
     def _prepare_fit_arrays(self, prepared_dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
@@ -395,7 +397,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
                         MappingProxyType({"best_epoch": epoch, "validation_mean_deviance": math.nan, "validation_path": _freeze_array(path), "uses_holdout": False}),
                     )
             elif not yv.size:
-                best, best_dev, best_epoch = weights, dev, epoch
+                best, best_dev, best_epoch = [(w.copy(), b.copy()) for w, b in weights], dev, epoch
             elif dev < best_dev:
                 best, best_dev, best_epoch = [(w.copy(), b.copy()) for w, b in weights], dev, epoch
             elif epoch - best_epoch >= self._patience:
@@ -472,6 +474,26 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         be = self._require_fitted()
         x = self._design(self._raw_values(dataset, be["columns"], fitting=False), be)
         return be["balance_factor"] * self._volume(dataset) * self._network_mean(x)
+
+    def diagnostics_summary(self) -> dict[str, Any]:
+        """Renvoie un dictionnaire récapitulatif des diagnostics du réseau de neurones.
+
+        Returns:
+            Dictionnaire exposant ``n_weights``, ``train_mean_deviance``, ``balance_factor``,
+            ``best_epochs`` et ``validation_mean_deviances``.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas encore ajusté.
+        """
+        be = self._require_fitted()
+        traces = be["traces"]
+        return {
+            "n_weights": int(be["n_weights"]),
+            "train_mean_deviance": float(be["train_mean_deviance"]),
+            "balance_factor": float(be["balance_factor"]),
+            "best_epochs": tuple(int(t["best_epoch"]) for t in traces),
+            "validation_mean_deviances": tuple(float(t["validation_mean_deviance"]) for t in traces),
+        }
 
     def partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, *, max_rows: int = 20000, random_state: int = 0) -> pd.DataFrame:
         """Calcule la dépendance partielle de la fréquence annuelle à une variable.

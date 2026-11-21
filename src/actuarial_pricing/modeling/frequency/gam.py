@@ -24,6 +24,7 @@ if __name__ == "__main__" and __package__ is None:
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
+from actuarial_pricing.modeling.frequency._glm_fitting import compute_aicc
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel
 
 __all__ = ["DEFAULT_SMOOTH_TERMS", "GAMFrequencyModel", "PoissonGAMFrequencyModel", "SmoothTerm"]
@@ -262,24 +263,49 @@ class PoissonGAMFrequencyModel(PoissonGLMFrequencyModel):
         phase: ModelingPhase,
         features: Optional[Sequence[str]] = None,
         *,
-        smooth_terms: Sequence[SmoothTerm] = DEFAULT_SMOOTH_TERMS,
+        smooth_terms: Optional[Sequence[SmoothTerm]] = None,
         log10_lambdas: Optional[Sequence[float]] = None,
         log10_lambda_grid: Sequence[float] = _DEFAULT_LOG10_LAMBDA_GRID,
         max_pirls_iter: int = 50,
         pirls_tol: float = 1e-8,
         **glm_kwargs: Any,
     ) -> None:
-        self._smooth_terms = tuple(smooth_terms)
-        self._log10_lambdas = None if log10_lambdas is None else tuple(float(v) for v in log10_lambdas)
+        self._smooth_terms = ()
+        self._log10_lambdas = None
         self._log10_lambda_grid = tuple(float(v) for v in log10_lambda_grid)
         self._max_pirls_iter = max_pirls_iter
         self._pirls_tol = pirls_tol
         super().__init__(phase, features, **glm_kwargs)
+        if smooth_terms is None and features is None:
+            feat_set = set(self._features)
+            self._smooth_terms = tuple(t for t in DEFAULT_SMOOTH_TERMS if t.feature in feat_set)
+        elif smooth_terms is None:
+            self._smooth_terms = DEFAULT_SMOOTH_TERMS
+        else:
+            self._smooth_terms = tuple(smooth_terms)
+        self._log10_lambdas = None if log10_lambdas is None else tuple(float(v) for v in log10_lambdas)
+        if not self._rep_ok():
+            raise ValueError(f"Invalid hyperparameters for {type(self).__name__}")
+        assert self._rep_ok()
 
     @property
     def smooth_terms(self) -> tuple[SmoothTerm, ...]:
         """Termes lisses du modèle."""
         return self._smooth_terms
+
+    def _with_active_features(self, active_features: tuple[str, ...]) -> Self:
+        """Renvoie une copie non entraînée restreinte aux variables ``active_features`` en filtrant les termes lisses."""
+        clone = super()._with_active_features(active_features)
+        active_set = set(active_features)
+        kept_indices = [
+            i
+            for i, t in enumerate(self._smooth_terms)
+            if isinstance(t, SmoothTerm) and t.feature in active_set and (t.by is None or t.by in active_set)
+        ]
+        object.__setattr__(clone, "_smooth_terms", tuple(self._smooth_terms[i] for i in kept_indices))
+        if self._log10_lambdas is not None:
+            object.__setattr__(clone, "_log10_lambdas", tuple(self._log10_lambdas[i] for i in kept_indices))
+        return clone
 
     def _hyperparameters(self) -> Mapping[str, Any]:
         """Hyperparamètres du GLM complétés par ceux des splines."""
@@ -423,6 +449,7 @@ class PoissonGAMFrequencyModel(PoissonGLMFrequencyModel):
             "phi_pearson": phi,
             "edf_total": edf_total,
             "aic": -2.0 * loglik + 2.0 * edf_total,
+            "aicc": compute_aicc(-2.0 * loglik + 2.0 * edf_total, float(edf_total), float(n)),
             "bic": -2.0 * loglik + edf_total * math.log(n),
             "gcv": n * deviance / df_resid**2,
             "df_model": edf_total,
@@ -570,14 +597,14 @@ class PoissonGAMFrequencyModel(PoissonGLMFrequencyModel):
         """Renvoie les principaux diagnostics du GAM.
 
         Returns:
-            Dictionnaire des diagnostics (déviance, edf, AIC, BIC, GCV, dispersion, équilibre, termes lisses).
+            Dictionnaire des diagnostics (déviance, edf, AIC, AICC, BIC, GCV, dispersion, équilibre, termes lisses).
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         be = self._require_fitted()
-        keys = ("n_obs", "n_params", "edf_total", "df_resid", "log_likelihood", "null_deviance", "deviance", "mean_deviance", "pseudo_r2_mcfadden", "phi_pearson", "aic", "bic", "gcv", "balance_factor", "pirls_iterations", "converged")
-        out = {k: be[k] for k in keys}
+        keys = ("n_obs", "n_params", "edf_total", "df_resid", "log_likelihood", "null_deviance", "deviance", "mean_deviance", "pseudo_r2_mcfadden", "phi_pearson", "aic", "aicc", "bic", "gcv", "balance_factor", "pirls_iterations", "converged")
+        out = {k: be[k] if k in be else compute_aicc(float(be["aic"]), float(be["edf_total"]), float(be["n_obs"])) for k in keys}
         out["smooth_terms"] = self.smooth_summary().to_dict("records")
         return out
 
@@ -603,6 +630,7 @@ class PoissonGAMFrequencyModel(PoissonGLMFrequencyModel):
             and getattr(self, "_max_pirls_iter", 1) >= 1
             and getattr(self, "_pirls_tol", 1.0) > 0.0
             and len(getattr(self, "_log10_lambda_grid", (0.0,))) >= 1
+            and getattr(self, "_alpha", 0.0) == 0.0
         ):
             return False
         fixed = getattr(self, "_log10_lambdas", None)

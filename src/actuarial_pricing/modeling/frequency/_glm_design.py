@@ -10,8 +10,10 @@ from typing import Any, Final, Optional
 import numpy as np
 
 from actuarial_pricing.domain.dataset import PolicyDataset
+from actuarial_pricing.modeling.base import NUMERIC_FEATURES
 from actuarial_pricing.preprocessing.transformers import (
     extract_flg_driv_m_age,
+    extract_flg_driv_y_age,
     extract_flg_missing_ycf,
     extract_flg_veh_age,
 )
@@ -115,6 +117,164 @@ def _normalize_kept_category_levels(
     return MappingProxyType(normalized)
 
 
+def _is_valid_category_groups(groups: object) -> bool:
+    """Vérifie que category_groups est None ou un mapping {colonne catégorielle: {modalité: groupe}}."""
+    if groups is None:
+        return True
+    if not isinstance(groups, Mapping):
+        return False
+    for col, mapping in groups.items():
+        if not (isinstance(col, str) and col in _GLM_CATEGORICAL_COLUMNS):
+            return False
+        if not isinstance(mapping, Mapping) or len(mapping) == 0:
+            return False
+        for k, v in mapping.items():
+            if not (isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()):
+                return False
+    return True
+
+
+def _normalize_category_groups(
+    groups: Optional[Mapping[str, Mapping[str, str]]],
+) -> Optional[Mapping[str, Mapping[str, str]]]:
+    """Fige category_groups en mapping imbriqué en lecture seule."""
+    if groups is None or not isinstance(groups, Mapping):
+        return groups  # type: ignore[return-value]
+    normalized: dict[Any, Any] = {}
+    for col, mapping in groups.items():
+        if not isinstance(mapping, Mapping):
+            normalized[col] = mapping
+        else:
+            normalized[col] = MappingProxyType({str(k): str(v) for k, v in mapping.items()})
+    return MappingProxyType(normalized)
+
+
+def _format_interval_label(lo: float, hi: float) -> str:
+    """Construit un libellé lisible pour un intervalle [lo, hi)."""
+    def _fmt(v: float) -> str:
+        return str(int(v)) if v == int(v) else f"{v:g}"
+
+    if math.isinf(lo) and lo < 0.0 and math.isinf(hi) and hi > 0.0:
+        return "all"
+    if math.isinf(lo) and lo < 0.0:
+        return f"<{_fmt(hi)}"
+    if math.isinf(hi) and hi > 0.0:
+        return f"{_fmt(lo)}+"
+    return f"{_fmt(lo)}-{_fmt(hi)}"
+
+
+def _is_valid_numeric_bins(bins: object) -> bool:
+    """Vérifie que numeric_bins est None ou un mapping valide de tranches numériques."""
+    if bins is None:
+        return True
+    if not isinstance(bins, Mapping):
+        return False
+    for col, spec in bins.items():
+        if not (isinstance(col, str) and col in NUMERIC_FEATURES):
+            return False
+        if not isinstance(spec, tuple) or len(spec) < 2:
+            return False
+        labels: list[str] = []
+        for idx, item in enumerate(spec):
+            if not (isinstance(item, tuple) and len(item) == 3):
+                return False
+            lo, hi, lbl = item
+            if not (
+                isinstance(lo, (int, float))
+                and not isinstance(lo, bool)
+                and not math.isnan(lo)
+                and isinstance(hi, (int, float))
+                and not isinstance(hi, bool)
+                and not math.isnan(hi)
+                and float(lo) < float(hi)
+                and isinstance(lbl, str)
+                and lbl.strip()
+            ):
+                return False
+            if idx > 0 and float(lo) < float(spec[idx - 1][1]):
+                return False
+            labels.append(lbl)
+        if len(set(labels)) != len(labels):
+            return False
+    return True
+
+
+def _normalize_numeric_bins(
+    bins: Optional[Mapping[str, Any]],
+) -> Optional[Mapping[str, tuple[tuple[float, float, str], ...]]]:
+    """Normalise numeric_bins en mapping en lecture seule de tuples ``(lo, hi, label)``."""
+    if bins is None or not isinstance(bins, Mapping):
+        return bins  # type: ignore[return-value]
+    normalized: dict[Any, Any] = {}
+    for col, raw_spec in bins.items():
+        if isinstance(raw_spec, (str, bytes)) or not isinstance(raw_spec, Sequence) or len(raw_spec) == 0:
+            normalized[col] = raw_spec
+            continue
+        first = raw_spec[0]
+        if isinstance(first, (int, float)) and not isinstance(first, bool):
+            try:
+                edges = [float(x) for x in raw_spec]
+            except (TypeError, ValueError):
+                normalized[col] = raw_spec
+                continue
+            if any(math.isnan(x) for x in edges) or any(edges[i] >= edges[i + 1] for i in range(len(edges) - 1)):
+                normalized[col] = raw_spec
+                continue
+            full_edges = list(edges)
+            if not math.isinf(full_edges[0]):
+                full_edges.insert(0, -math.inf)
+            if not math.isinf(full_edges[-1]):
+                full_edges.append(math.inf)
+            if len(full_edges) < 3:
+                normalized[col] = raw_spec
+                continue
+            normalized[col] = tuple(
+                (float(lo), float(hi), _format_interval_label(float(lo), float(hi)))
+                for lo, hi in zip(full_edges[:-1], full_edges[1:])
+            )
+        else:
+            parsed_intervals: list[Any] = []
+            valid = True
+            for item in raw_spec:
+                if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) not in (2, 3):
+                    valid = False
+                    break
+                try:
+                    lo_f = float(item[0])
+                    hi_f = float(item[1])
+                except (TypeError, ValueError):
+                    valid = False
+                    break
+                lbl = _format_interval_label(lo_f, hi_f) if len(item) == 2 else item[2]
+                parsed_intervals.append((lo_f, hi_f, lbl))
+            normalized[col] = tuple(parsed_intervals) if valid else raw_spec
+    return MappingProxyType(normalized)
+
+
+def _bin_numeric_values(
+    values: np.ndarray,
+    intervals: Sequence[tuple[float, float, str]],
+) -> list[str]:
+    """Discrétise un vecteur numérique fini selon les intervalles ``(lo, hi, label)``."""
+    out: list[str] = []
+    n_int = len(intervals)
+    for v in values.tolist():
+        fv = float(v)
+        matched: Optional[str] = None
+        for idx, (lo, hi, lbl) in enumerate(intervals):
+            if idx == n_int - 1:
+                if lo <= fv <= hi:
+                    matched = lbl
+                    break
+            elif lo <= fv < hi:
+                matched = lbl
+                break
+        if matched is None:
+            matched = intervals[0][2] if fv < intervals[0][0] else intervals[-1][2]
+        out.append(matched)
+    return out
+
+
 def _is_non_degenerate_binary(vec: np.ndarray) -> bool:
     """Renvoie True si le vecteur binaire contient à la fois des 0 et des 1."""
     return bool(vec.size > 0 and np.any(vec == 1.0) and np.any(vec == 0.0))
@@ -179,6 +339,9 @@ def _encode_non_categorical_column(
     if col == "flg_driv_m_age":
         vec = np.asarray(extract_flg_driv_m_age(dataset), dtype=np.float64)
         return [("flg_driv_m_age", vec)]
+    if col == "flg_driv_y_age":
+        vec = np.asarray(extract_flg_driv_y_age(dataset), dtype=np.float64)
+        return [("flg_driv_y_age", vec)]
     if col == "flg_veh_age":
         vec = np.asarray(extract_flg_veh_age(dataset), dtype=np.float64)
         return [("flg_veh_age", vec)]
@@ -255,6 +418,8 @@ def build_glm_design_matrix_fit(
     include_quadratic_age: bool,
     requested_interaction_pairs: tuple[tuple[str, str], ...],
     exposures: np.ndarray,
+    category_groups: Optional[Mapping[str, Mapping[str, str]]] = None,
+    numeric_bins: Optional[Mapping[str, tuple[tuple[float, float, str], ...]]] = None,
 ) -> tuple[np.ndarray, tuple[str, ...], dict[str, Any]]:
     """Construit la matrice de design X et fige le schéma d'encodage sur l'entraînement."""
     n = prepared_dataset.size()
@@ -286,6 +451,14 @@ def build_glm_design_matrix_fit(
         active_feats.insert(active_feats.index("veh_years_claim_free") + 1, "flg_missing_ycf")
         active_set.add("flg_missing_ycf")
 
+    # Si flg_driv_y_age est explicitement demandé mais dégénéré (tout à 0 ou tout à 1),
+    # il est retiré pour éviter une colonne nulle ou colinéaire à l'intercept.
+    if "flg_driv_y_age" in active_set:
+        flg_ya_vec = np.asarray(extract_flg_driv_y_age(prepared_dataset), dtype=np.float64)
+        if not _is_non_degenerate_binary(flg_ya_vec):
+            active_feats.remove("flg_driv_y_age")
+            active_set.discard("flg_driv_y_age")
+
     # Calcul des médianes d'imputation sur l'échantillon d'entraînement uniquement
     ycf_arr = prepared_dataset.column_array("veh_years_claim_free")
     valid_ycf = ycf_arr[~np.isnan(ycf_arr)]
@@ -302,6 +475,7 @@ def build_glm_design_matrix_fit(
     }
     _special_non_cat = {
         "flg_driv_m_age",
+        "flg_driv_y_age",
         "flg_veh_age",
         "flg_missing_ycf",
         "veh_years_claim_free",
@@ -322,16 +496,31 @@ def build_glm_design_matrix_fit(
     merged_category_levels: dict[str, tuple[str, frozenset[str]]] = {}
     encoded_columns_by_name: dict[str, np.ndarray] = {}
     kept_spec: Mapping[str, tuple[str, ...]] = kept_category_levels or {}
+    groups_spec: Mapping[str, Mapping[str, str]] = category_groups or {}
+    bins_spec: Mapping[str, tuple[tuple[float, float, str], ...]] = numeric_bins or {}
 
     for col in active_feats:
-        if col in _GLM_CATEGORICAL_COLUMNS:
-            str_vals = _format_categorical_values(col, prepared_dataset, raw_years)
+        if col in _GLM_CATEGORICAL_COLUMNS or col in bins_spec:
+            is_binned_num = col in bins_spec
+            if is_binned_num:
+                raw_num = prepared_dataset.column_array(col)
+                med_val = float(numeric_medians.get(col, 0.0))
+                filled_num = np.where(np.isnan(raw_num), med_val, raw_num).astype(np.float64)
+                str_vals = _bin_numeric_values(filled_num, bins_spec[col])
+            else:
+                str_vals = _format_categorical_values(col, prepared_dataset, raw_years)
+                col_group_map = groups_spec.get(col)
+                if col_group_map is not None:
+                    str_vals = [col_group_map.get(v, v) for v in str_vals]
+
             exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
-            kept_levels = kept_spec.get(col)
+            kept_levels = None if is_binned_num else kept_spec.get(col)
 
             rare_set: set[str] = set()
             if (
-                kept_levels is None
+                not is_binned_num
+                and kept_levels is None
+                and col not in groups_spec
                 and apply_rare_grouping
                 and col not in ("admi_risk_year", "driv_y_add_flg")
             ):
@@ -365,7 +554,13 @@ def build_glm_design_matrix_fit(
                     exp_by_lvl.keys(),
                     key=lambda k: (exp_by_lvl[k], cnt_by_lvl[k], k),
                 )
-            other_lvls = tuple(sorted(k for k in exp_by_lvl if k != base_lvl))
+            if is_binned_num:
+                ordered_bin_labels = [lbl for _, _, lbl in bins_spec[col]]
+                other_lvls = tuple(
+                    lbl for lbl in ordered_bin_labels if lbl in exp_by_lvl and lbl != base_lvl
+                )
+            else:
+                other_lvls = tuple(sorted(k for k in exp_by_lvl if k != base_lvl))
             base_levels[col] = base_lvl
             non_base_levels[col] = other_lvls
             rare_grouped_levels[col] = frozenset(rare_set)
@@ -457,6 +652,8 @@ def build_glm_design_matrix_fit(
         "non_base_levels": MappingProxyType(non_base_levels),
         "rare_grouped_levels": MappingProxyType(rare_grouped_levels),
         "merged_category_levels": MappingProxyType(merged_category_levels),
+        "category_groups": MappingProxyType(dict(groups_spec)),
+        "numeric_bins": MappingProxyType(dict(bins_spec)),
         "numeric_medians": MappingProxyType(numeric_medians),
         "interaction_specs": tuple(MappingProxyType(s) for s in candidate_specs),
     }
@@ -479,6 +676,12 @@ def build_glm_design_matrix_predict(
     merged_category_levels: Mapping[str, tuple[str, frozenset[str]]] = backend.get(
         "merged_category_levels", MappingProxyType({})
     )
+    groups_spec: Mapping[str, Mapping[str, str]] = backend.get(
+        "category_groups", MappingProxyType({})
+    )
+    bins_spec: Mapping[str, tuple[tuple[float, float, str], ...]] = backend.get(
+        "numeric_bins", MappingProxyType({})
+    )
     numeric_medians: Mapping[str, float] = backend["numeric_medians"]
     interaction_specs: tuple[Mapping[str, Any], ...] = backend["interaction_specs"]
 
@@ -492,19 +695,28 @@ def build_glm_design_matrix_predict(
     encoded_columns_by_name: dict[str, np.ndarray] = {}
 
     for col in active_feats:
-        if col in _GLM_CATEGORICAL_COLUMNS:
-            str_vals = _format_categorical_values(col, dataset, effective_years)
-            rare_set = rare_grouped_levels.get(col, frozenset())
-            known_lvls = frozenset(non_base_levels.get(col, ())) | {base_levels[col]}
-            has_rare_bucket = _RARE_LEVEL_TOKEN in known_lvls
-            if rare_set or has_rare_bucket:
-                str_vals = [
-                    _RARE_LEVEL_TOKEN if (v in rare_set or (has_rare_bucket and v not in known_lvls)) else v
-                    for v in str_vals
-                ]
-            if col in merged_category_levels:
-                merged_base, present_kept = merged_category_levels[col]
-                str_vals = [v if v in present_kept else merged_base for v in str_vals]
+        if col in _GLM_CATEGORICAL_COLUMNS or col in bins_spec:
+            if col in bins_spec:
+                raw_num = dataset.column_array(col)
+                med_val = float(numeric_medians.get(col, 0.0))
+                filled_num = np.where(np.isnan(raw_num), med_val, raw_num).astype(np.float64)
+                str_vals = _bin_numeric_values(filled_num, bins_spec[col])
+            else:
+                str_vals = _format_categorical_values(col, dataset, effective_years)
+                col_group_map = groups_spec.get(col)
+                if col_group_map is not None:
+                    str_vals = [col_group_map.get(v, v) for v in str_vals]
+                rare_set = rare_grouped_levels.get(col, frozenset())
+                known_lvls = frozenset(non_base_levels.get(col, ())) | {base_levels[col]}
+                has_rare_bucket = _RARE_LEVEL_TOKEN in known_lvls
+                if rare_set or has_rare_bucket:
+                    str_vals = [
+                        _RARE_LEVEL_TOKEN if (v in rare_set or (has_rare_bucket and v not in known_lvls)) else v
+                        for v in str_vals
+                    ]
+                if col in merged_category_levels:
+                    merged_base, present_kept = merged_category_levels[col]
+                    str_vals = [v if v in present_kept else merged_base for v in str_vals]
             vals_arr = np.asarray(str_vals, dtype=object)
             for lvl in non_base_levels.get(col, ()):
                 ind = np.where(vals_arr == lvl, 1.0, 0.0).astype(np.float64)

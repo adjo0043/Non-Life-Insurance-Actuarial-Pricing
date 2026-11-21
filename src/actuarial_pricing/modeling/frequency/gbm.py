@@ -45,7 +45,9 @@ def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator
     """Renvoie un masque des polices tenues à l'écart, avec la même part de polices sinistrées."""
     held = np.zeros(y.size, dtype=bool)
     for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
-        held[rng.choice(group, size=int(round(fraction * group.size)), replace=False)] = True
+        if group.size >= 2:
+            k = min(max(1, int(round(fraction * group.size))), group.size - 1)
+            held[rng.choice(group, size=k, replace=False)] = True
     return held
 
 
@@ -142,7 +144,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
     def _unit_frequency(self, x: np.ndarray) -> np.ndarray:
         """Renvoie la fréquence annuelle prédite, équilibre global compris."""
         be = self._require_fitted()
-        return be["balance_factor"] * np.exp(_boosted_score(be["initial_score"], be["trees"], be["steps"], x))
+        return be["balance_factor"] * np.exp(np.clip(_boosted_score(be["initial_score"], be["trees"], be["steps"], x), -30.0, 30.0))
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Ajuste le boosting et choisit le nombre d'arbres sur la part tenue à l'écart."""
@@ -164,8 +166,12 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         trees: list[DecisionTreeRegressor] = []
         steps: list[np.ndarray] = []
         dev_fit, dev_valid = [], []
-        mu_f = vf * np.exp(score_f)
-        best, best_dev = 0, mean_poisson_deviance(yv, vv * np.exp(score_v))
+        mu_f = vf * np.exp(np.clip(score_f, -30.0, 30.0))
+        best, best_dev = 0, (
+            mean_poisson_deviance(yv, vv * np.exp(np.clip(score_v, -30.0, 30.0)))
+            if yv.size > 0
+            else mean_poisson_deviance(yf, mu_f)
+        )
         best_score_f = score_f.copy()
         best_score_v = score_v.copy()
         for m in range(self._n_estimators):
@@ -176,12 +182,17 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             step = self._learning_rate * _leaf_corrections(leaf_f[bag], yf[bag], mu_f[bag], tree.tree_.node_count)
             step.flags.writeable = False
             score_f += step[leaf_f]
-            score_v += step[tree.apply(xv, check_input=False)]
-            mu_f = vf * np.exp(score_f)
+            if yv.size > 0:
+                score_v += step[tree.apply(xv, check_input=False)]
+            mu_f = vf * np.exp(np.clip(score_f, -30.0, 30.0))
             trees.append(tree)
             steps.append(step)
             dev_fit.append(mean_poisson_deviance(yf, mu_f))
-            dev_valid.append(mean_poisson_deviance(yv, vv * np.exp(score_v)))
+            dev_valid.append(
+                mean_poisson_deviance(yv, vv * np.exp(np.clip(score_v, -30.0, 30.0)))
+                if yv.size > 0
+                else dev_fit[-1]
+            )
             if dev_valid[-1] < best_dev:
                 best, best_dev = m + 1, dev_valid[-1]
                 best_score_f = score_f.copy()
@@ -195,7 +206,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         best_score = np.empty(x.shape[0], dtype=np.float64)
         best_score[~held] = best_score_f
         best_score[held] = best_score_v
-        mu_raw = volumes * np.exp(best_score)
+        mu_raw = volumes * np.exp(np.clip(best_score, -30.0, 30.0))
         balance = float(y.sum() / mu_raw.sum())
         path = {"fit": np.array(dev_fit), "validation": np.array(dev_valid)}
         for arr in path.values():
@@ -219,7 +230,9 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le nombre attendu de sinistres pour chaque police."""
         be = self._require_fitted()
-        return self._volume(dataset) * self._unit_frequency(self._encode(dataset, be, fitting=False))
+        x = self._encode(dataset, be, fitting=False)
+        eta = _boosted_score(be["initial_score"], be["trees"], be["steps"], x) + self._total_log_offset(dataset)
+        return be["balance_factor"] * np.exp(np.clip(eta, -30.0, 30.0))
 
     def deviance_path(self) -> pd.DataFrame:
         """Renvoie la déviance moyenne après chaque arbre, sur la part ajustée et sur la part tenue à l'écart.

@@ -23,12 +23,13 @@ _CATEGORY_PRIOR_GAMMA: Final[float] = 1.0
 
 def mean_poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     """Calcule la déviance de Poisson moyenne."""
-    term = np.zeros_like(mu, dtype=np.float64)
+    mu_safe = np.maximum(np.asarray(mu, dtype=np.float64), 1e-12)
+    term = np.zeros_like(mu_safe, dtype=np.float64)
     pos = y > 0.0
     if bool(np.any(pos)):
         yp = y[pos]
-        term[pos] = yp * np.log(yp / mu[pos])
-    return float(2.0 * np.mean(term - (y - mu)))
+        term[pos] = yp * np.log(yp / mu_safe[pos])
+    return float(2.0 * np.mean(term - (y - mu_safe)))
 
 
 def category_labels(dataset: PolicyDataset, col: str) -> np.ndarray:
@@ -39,7 +40,10 @@ def category_labels(dataset: PolicyDataset, col: str) -> np.ndarray:
     if arr.dtype.kind == "U":
         return arr.astype(object)
     uniq, inv = np.unique(arr, return_inverse=True)
-    labels_uniq = np.array([str(int(v)) for v in uniq.tolist()], dtype=object)
+    labels_uniq = np.array(
+        [_MISSING_LEVEL if math.isnan(float(v)) else str(int(v)) for v in uniq.tolist()],
+        dtype=object,
+    )
     return labels_uniq[inv]
 
 
