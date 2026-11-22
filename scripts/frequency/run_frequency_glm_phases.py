@@ -9,6 +9,7 @@ Sorties : phases_glm.csv, tests_emboites_phases_glm.csv, surdispersion_glm.csv, 
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import sys
 from pathlib import Path
@@ -42,14 +43,14 @@ CANDIDATE_INTERACTIONS = (
     ("driv_m_age", "admi_risk_year"),
 )
 SHORT_EXPOSURE = 0.02
-VIF_FEATURES = ("driv_m_age", "driv_y_age", "veh_age", "cont_seniority", "veh_years_claim_free")
+VIF_FEATURES = ("driv_m_age", "veh_age", "veh_power", "veh_value", "veh_weight", "cont_seniority")
 DRIVER_AGE_EDGES = (18, 25, 35, 50, 65, 81)
 VEHICLE_AGE_BANDS = ((0, 4, "Véhicule de 0 à 3 ans"), (4, 10, "Véhicule de 4 à 9 ans"), (10, 26, "Véhicule de 10 ans et plus"))
 BLUE, ORANGE, GREEN, MUTED = "#0072B2", "#D55E00", "#009E73", "#7F7F7F"
 
 
 def _models() -> dict[str, PoissonGLMFrequencyModel]:
-    """Les six spécifications du tableau des phases, dans l'ordre."""
+    """Les sept spécifications du tableau des phases, dans l'ordre."""
     p1, p2, p3 = ModelingPhase.PHASE_1_DRIVER_VEHICLE, ModelingPhase.PHASE_2_CONTRACT_HISTORY, ModelingPhase.PHASE_3_GEOGRAPHIC
     return {
         "M1": PoissonGLMFrequencyModel(p1, include_risk_year=False),
@@ -57,6 +58,8 @@ def _models() -> dict[str, PoissonGLMFrequencyModel]:
         "M2": PoissonGLMFrequencyModel(p2, include_risk_year=True, include_quadratic_age=True),
         "M3": PoissonGLMFrequencyModel(p3, include_risk_year=True, include_quadratic_age=True),
         "M3_inter": PoissonGLMFrequencyModel(p3, include_risk_year=True, include_quadratic_age=True, interaction_terms=CANDIDATE_INTERACTIONS),
+        "M_vars": PoissonGLMFrequencyModel(p3, features=M_FINAL_FEATURES, include_risk_year=True, interaction_terms=INTERACTIONS,
+                                           include_quadratic_age=True),
         "M_final": PoissonGLMFrequencyModel(p3, features=M_FINAL_FEATURES, include_risk_year=True, interaction_terms=INTERACTIONS,
                                             kept_category_levels=M_FINAL_KEPT_LEVELS, include_quadratic_age=True),
     }
@@ -132,7 +135,7 @@ def exposure_offset_vs_free(
 
 
 def vif_table(prepared: PolicyDataset) -> pd.DataFrame:
-    """Facteurs d'inflation de la variance des variables numériques du modèle final, valeurs manquantes mises à la médiane."""
+    """Facteurs d'inflation de la variance des variables numériques complètes des phases 1 et 2."""
     cols = np.column_stack([prepared.column_array(c).astype(float) for c in VIF_FEATURES])
     cols = np.where(np.isfinite(cols), cols, np.nanmedian(cols, axis=0))
     vif = np.diag(np.linalg.inv(np.corrcoef(cols, rowvar=False)))
@@ -192,13 +195,15 @@ def plot_interaction(final: PoissonGLMFrequencyModel, prepared: PolicyDataset, p
 
 def main() -> None:
     """Ajuste les modèles, calcule leur validation croisée, les tests emboîtés et les contrôles du modèle final."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_glm")
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
-    prepared = train
+    prepared = train.copy()
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
     prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
@@ -211,7 +216,7 @@ def main() -> None:
         model_key = "M_final" if name == "M_final" else f"GLM_{name}"
         cv = cached_cross_validate(
             model,
-            train,
+            train.copy(),
             cache_dir=cache_dir,
             model_key=model_key,
             n_splits=5,
@@ -219,17 +224,28 @@ def main() -> None:
             random_state=42,
             prepared_folds=prepared_folds,
         )
+        gc.collect()
         rows.append({"modele": name, "p": s["n_params"], "deviance": s["deviance"], "aic": s["aic"], "bic": s["bic"],
                      "phi_pearson": s["phi_pearson"], "dev_cv": cv.mean_score, **{f"pli_{k + 1}": v for k, v in enumerate(cv.fold_scores)}})
         print(f"{name:9s} p={s['n_params']:3d} déviance={s['deviance']:.2f} AIC={s['aic']:.2f} BIC={s['bic']:.2f} phi={s['phi_pearson']:.4f} 5-CV={cv.mean_score:.6f}", flush=True)
     pd.DataFrame(rows).to_csv(os.path.join(args.outdir, "phases_glm.csv"), sep=";", index=False, encoding="utf-8")
 
-    pairs = [("M1", "M1_quad"), ("M1_quad", "M2"), ("M2", "M3"), ("M3", "M3_inter"), ("M_final", "M3_inter")]
+    pairs = [
+        ("M1", "M1_quad"),
+        ("M1_quad", "M2"),
+        ("M2", "M3"),
+        ("M3", "M3_inter"),
+        ("M_vars", "M3_inter"),
+        ("M_final", "M_vars"),
+        ("M_final", "M3_inter"),
+    ]
     tests = [{"comparaison": f"{a} -> {b}", **fitted[a].compare_nested(fitted[b])} for a, b in pairs]
     m3 = _models()["M3"]
     for pair in CANDIDATE_INTERACTIONS:
         bigger = PoissonGLMFrequencyModel(m3.phase, include_risk_year=True, include_quadratic_age=True, interaction_terms=(pair,)).fit(prepared)
         tests.append({"comparaison": f"M3 + {pair[0]} x {pair[1]}", **fitted["M3"].compare_nested(bigger)})
+        del bigger
+        gc.collect()
     table = pd.DataFrame(tests)
     table.to_csv(os.path.join(args.outdir, "tests_emboites_phases_glm.csv"), sep=";", index=False, encoding="utf-8")
     print(table.to_string(index=False))
@@ -239,7 +255,8 @@ def main() -> None:
     dispersion.to_csv(os.path.join(args.outdir, "surdispersion_glm.csv"), sep=";", index=False, encoding="utf-8")
     print("\nSurdispersion :")
     print(dispersion.round(4).to_string(index=False))
-    exposure = exposure_offset_vs_free(train, prepared, rows[-1]["dev_cv"], prepared_folds=prepared_folds)
+    cv_m_final = next(r["dev_cv"] for r in rows if r["modele"] == "M_final")
+    exposure = exposure_offset_vs_free(train, prepared, cv_m_final, prepared_folds=prepared_folds)
     exposure.to_csv(os.path.join(args.outdir, "exposition_offset_vs_libre.csv"), sep=";", index=False, encoding="utf-8")
     print("\nExposition en offset contre coefficient libre :")
     print(exposure.round(6).to_string(index=False))

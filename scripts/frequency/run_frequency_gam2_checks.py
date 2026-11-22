@@ -150,8 +150,13 @@ def _evaluate(
     )
     fit = _fit_summary(cand, train, prepared=prepared_full)
     gain = current_folds - np.array(cv.fold_scores)
-    small, big = (fit["glm"], current_fit["glm"]) if len(cand.spec.features) < len(current.spec.features) else (current_fit["glm"], fit["glm"])
-    test = small.compare_nested(big) if small is not big and cand.caps == current.caps else None
+    df_cand = fit["glm"].diagnostics_summary()["df_model"]
+    df_curr = current_fit["glm"].diagnostics_summary()["df_model"]
+    if cand.caps == current.caps and df_cand != df_curr:
+        small, big = (fit["glm"], current_fit["glm"]) if df_cand < df_curr else (current_fit["glm"], fit["glm"])
+        test = small.compare_nested(big)
+    else:
+        test = None
     d_aic, d_bic = fit["aic"] - current_fit["aic"], fit["bic"] - current_fit["bic"]
     keep = bool(not (d_aic > 0 and d_bic > 0)) if simplifies else bool(d_aic < 0 and d_bic < 0)
     row = {"changement": label, "simplification": simplifies, "dev_cv": cv.mean_score, "gain_cv": float(gain.mean()), "plis_gagnes": int((gain > 0).sum()),

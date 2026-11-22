@@ -28,6 +28,8 @@ PIPELINE: tuple[tuple[str, str, bool, bool], ...] = (
     ("run_frequency_nn.py", "frequence_nn", True, False),
     ("run_frequency_ycf_check.py", "frequence_ycf", False, True),
     ("run_frequency_gam2_checks.py", "frequence_gam2", True, False),
+    ("run_frequency_bi.py", "frequence_bi", False, False),
+    ("run_frequency_summary.py", "frequence_synthese", False, True),
     ("run_frequency_interpretation.py", "frequence_interpretation", False, True),
     ("run_game_audit.py", "game_audit", False, True),
 )
@@ -35,18 +37,33 @@ PIPELINE: tuple[tuple[str, str, bool, bool], ...] = (
 
 def main() -> None:
     """Lance séquentiellement chaque script de fréquence avec l'interpréteur Python actif."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv", help="chemin du fichier CSV d'entrée")
     parser.add_argument("--outputs", "-o", default="outputs", help="dossier racine des sorties")
     parser.add_argument("--jobs", type=int, default=2, help="nombre de processus parallèles pour les grilles CV")
     parser.add_argument("--continue-on-error", action="store_true", help="continue même si un script échoue")
+    parser.add_argument(
+        "--skip-interpretation",
+        action="store_true",
+        help="ignore run_frequency_interpretation.py tout en exécutant la modélisation et l'audit game",
+    )
     args = parser.parse_args()
 
     os.makedirs(args.outputs, exist_ok=True)
     total_start = time.time()
     failed: list[str] = []
 
-    for idx, (script_name, subdir, takes_jobs, takes_outputs) in enumerate(PIPELINE, start=1):
+    active_pipeline = tuple(
+        item
+        for item in PIPELINE
+        if not (args.skip_interpretation and item[0] == "run_frequency_interpretation.py")
+    )
+    if args.skip_interpretation:
+        print("[INFO] Option --skip-interpretation active : run_frequency_interpretation.py ignoré.", flush=True)
+
+    for idx, (script_name, subdir, takes_jobs, takes_outputs) in enumerate(active_pipeline, start=1):
         script_path = FREQ_DIR / script_name
         outdir = os.path.join(args.outputs, subdir)
         cmd = [sys.executable, str(script_path), "-i", args.input, "-o", outdir]
@@ -55,7 +72,7 @@ def main() -> None:
         if takes_outputs:
             cmd.extend(["--outputs", args.outputs])
 
-        print(f"\n[{idx}/{len(PIPELINE)}] Exécution de {script_name} -> {outdir}", flush=True)
+        print(f"\n[{idx}/{len(active_pipeline)}] Exécution de {script_name} -> {outdir}", flush=True)
         step_start = time.time()
         result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=False)
         elapsed = time.time() - step_start

@@ -9,6 +9,7 @@ Sorties : grille en validation croisée, tableau comparatif, trajectoires d'appr
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -20,6 +21,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import scipy.special  # noqa: E402
 from joblib import Parallel, delayed  # noqa: E402
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
@@ -44,7 +46,7 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
 )
 from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _plot_pdp, _transformers  # noqa: E402
 
-ARCHITECTURES: tuple[tuple[int, ...], ...] = ((20,), (20, 10))
+ARCHITECTURES: tuple[tuple[int, ...], ...] = ((5,), (10,), (20,), (10, 5), (20, 10))
 L2_GRID: tuple[float, ...] = (0.0, 1e-4)
 # Durée d'apprentissage : 0 signifie arrêt sur une part de 15 % tenue à l'écart ; sinon nombre fixe d'époques sur toutes les polices.
 EPOCH_GRID: tuple[int, ...] = (0, 10, 20, 40)
@@ -112,20 +114,65 @@ def _cv_checkpoints(
 
 
 def _plot_paths(model: PoissonNeuralNetworkFrequencyModel, path: str) -> None:
-    """Trace, pour chaque réseau, la déviance suivie selon l'époque (part tenue à l'écart, ou part ajustée s'il n'y en a pas)."""
-    fig, ax = plt.subplots(figsize=(6.5, 3.6))
-    for trace in model._backend["traces"]:
-        p = trace["validation_path"]
-        ax.plot(range(1, p.size + 1), p - p.min(), color="#0072B2", lw=0.9, alpha=0.6)
-        ax.plot(trace["best_epoch"], 0.0, "o", color="#D55E00", ms=3)
+    """Trace, pour chaque réseau, la déviance suivie sur sa vraie échelle et marque best_epoch."""
+    traces = model._backend["traces"]
+    uses_holdout = any(bool(t.get("uses_holdout", False)) for t in traces)
+    fig, ax = plt.subplots(figsize=(6.8, 3.8))
+    labeled_line = False
+    labeled_best = False
+    for trace in traces:
+        p = np.asarray(trace["validation_path"], dtype=np.float64)
+        if p.size > 0:
+            ax.plot(
+                range(1, p.size + 1),
+                p,
+                color="#0072B2",
+                lw=1.0,
+                alpha=0.65,
+                label=None if labeled_line else "Trajectoire par réseau",
+            )
+            labeled_line = True
+        best_ep = int(trace["best_epoch"])
+        if best_ep == 0:
+            y0 = float(trace.get("validation_mean_deviance", np.nan))
+            if math.isfinite(y0):
+                ax.plot(
+                    0,
+                    y0,
+                    "o",
+                    color="#D55E00",
+                    ms=4.5,
+                    label=None if labeled_best else "Meilleure époque (best_epoch)",
+                )
+                labeled_best = True
+        elif 1 <= best_ep <= p.size:
+            ax.plot(
+                best_ep,
+                float(p[best_ep - 1]),
+                "o",
+                color="#D55E00",
+                ms=4.5,
+                label=None if labeled_best else "Meilleure époque (best_epoch)",
+            )
+            labeled_best = True
     ax.set_xlabel("Époque")
-    ax.set_ylabel("Déviance suivie - son minimum")
+    ax.set_ylabel(
+        "Déviance moyenne de Poisson (validation interne)"
+        if uses_holdout
+        else "Déviance moyenne de Poisson (apprentissage)"
+    )
+    ax.set_title("Trajectoires d'apprentissage du réseau de neurones", fontsize=10.5, fontweight="bold")
+    ax.grid(True, linestyle=":", alpha=0.5)
+    if labeled_line or labeled_best:
+        ax.legend(fontsize=8.5, frameon=True, loc="upper right")
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
 
 
 def main() -> None:
     """Choisit l'architecture et la pénalité en validation croisée, puis ajuste et interprète le modèle retenu."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_nn")
@@ -170,9 +217,11 @@ def main() -> None:
     start = time.time()
     nn = _nn(hidden, l2, epochs, args.seed).fit(prepared)
     fit_time = time.time() - start
-    glm_start = time.time()
+    glm_fit_start = time.time()
     glm = PoissonGLMFrequencyModel(PHASE, features=M_FINAL_FEATURES, include_risk_year=True, interaction_terms=INTERACTIONS, kept_category_levels=M_FINAL_KEPT_LEVELS, include_quadratic_age=True)
     glm_fit = glm.fit(prepared)
+    glm_fit_time = time.time() - glm_fit_start
+    glm_cv_start = time.time()
     glm_cv = cached_cross_validate(
         glm,
         train,
@@ -183,13 +232,52 @@ def main() -> None:
         random_state=42,
         prepared_folds=prepared_folds,
     )
+    glm_cv_time = time.time() - glm_cv_start
+    glm_diag = glm_fit.diagnostics_summary()
+
     be = nn._backend
-    stops = [t["best_epoch"] for t in be["traces"]]
+    nn_diag = nn.diagnostics_summary()
+    stops = list(nn_diag["best_epochs"])
+    m_nn = int(nn_diag["n_weights"])
+    y_train = np.asarray(prepared.column_array("claim_number"), dtype=np.float64)
+    mu_nn = np.maximum(nn.predict(prepared), 1e-12)
+    ll_nn = float(np.sum(y_train * np.log(mu_nn) - mu_nn - scipy.special.gammaln(y_train + 1.0)))
+    aic_nn = float(2.0 * m_nn - 2.0 * ll_nn)
+    bic_nn = float(math.log(max(prepared.size(), 1)) * m_nn - 2.0 * ll_nn)
+
     table = pd.DataFrame([
-        {"modele": "M_final (GLM)", "dev_cv": glm_cv.mean_score, "dev_cv_sd": glm_cv.std_score, "temps_s": time.time() - glm_start, **{f"pli_{k + 1}": s for k, s in enumerate(glm_cv.fold_scores)}},
-        {"modele": f"NN (couches={best['architecture']}, l2={l2:g}, époques={epochs or 'arrêt'}, {N_NETWORKS} réseaux)", "dev_cv": best["dev_cv"], "dev_cv_sd": best["dev_cv_sd"], "temps_s": best["temps_cv_s"] + fit_time, **{f"pli_{k}": best[f"pli_{k}"] for k in range(1, 6)},
-         "n_entrees": len(be["input_names"]), "n_poids_par_reseau": be["n_weights"], "epoque_min": min(stops), "epoque_mediane": float(pd.Series(stops).median()), "epoque_max": max(stops),
-         "balance_avant_correction": be["balance_factor"], "dev_train": be["train_mean_deviance"]},
+        {
+            "modele": "M_final (GLM)",
+            "dev_cv": glm_cv.mean_score,
+            "dev_cv_sd": glm_cv.std_score,
+            "temps_fit_s": glm_fit_time,
+            "temps_s": glm_fit_time + glm_cv_time,
+            **{f"pli_{k + 1}": s for k, s in enumerate(glm_cv.fold_scores)},
+            "n_entrees": int(glm_diag["n_params"]),
+            "n_poids_par_reseau": int(glm_diag["n_params"]),
+            "dev_train": float(glm_diag["mean_deviance"]),
+            "log_likelihood": float(glm_diag["log_likelihood"]),
+            "aic": float(glm_diag["aic"]),
+            "bic": float(glm_diag["bic"]),
+        },
+        {
+            "modele": f"NN (couches={best['architecture']}, l2={l2:g}, époques={epochs or 'arrêt'}, {N_NETWORKS} réseaux)",
+            "dev_cv": best["dev_cv"],
+            "dev_cv_sd": best["dev_cv_sd"],
+            "temps_fit_s": fit_time,
+            "temps_s": best["temps_cv_s"] + fit_time,
+            **{f"pli_{k}": best[f"pli_{k}"] for k in range(1, 6)},
+            "n_entrees": len(be["input_names"]),
+            "n_poids_par_reseau": m_nn,
+            "epoque_min": min(stops),
+            "epoque_mediane": float(pd.Series(stops).median()),
+            "epoque_max": max(stops),
+            "balance_avant_correction": float(nn_diag["balance_factor"]),
+            "dev_train": float(nn_diag["train_mean_deviance"]),
+            "log_likelihood": ll_nn,
+            "aic": aic_nn,
+            "bic": bic_nn,
+        },
     ])
     print(table.round(6).to_string(index=False))
     table.to_csv(os.path.join(args.outdir, "comparaison_nn.csv"), sep=";", index=False, encoding="utf-8")

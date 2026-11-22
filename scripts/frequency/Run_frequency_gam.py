@@ -3,7 +3,7 @@
 Usage :
     python scripts/frequency/Run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
 
-Sorties : comparaison_gam.csv et fig_gam_frequence_effets.png.
+Sorties : comparaison_glm_gam.csv et fig_gam_frequence_effets.png.
 """
 
 from __future__ import annotations
@@ -24,6 +24,9 @@ import pandas as pd  # noqa: E402
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+_FREQ_DIR = Path(__file__).resolve().parent
+if str(_FREQ_DIR) not in sys.path:
+    sys.path.insert(0, str(_FREQ_DIR))
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
@@ -31,25 +34,8 @@ from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  #
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import prepare_cv_folds  # noqa: E402
-from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
-    CategoryHarmonizer,
-    DriverAgeCapper,
-    MissingValueImputer,
-    QuantileClipper,
-    UpperBoundCapper,
-)
+from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, _transformers  # noqa: E402
 
-# Spécification de M_final (identique à run_frequency_glm_diagnostics.py).
-M_FINAL_FEATURES: tuple[str, ...] = (
-    "driv_m_age", "driv_y_add_flg", "driv_y_age", "veh_age", "veh_fuel", "veh_use",
-    "cont_seniority", "veh_years_claim_free", "flg_missing_ycf", "geo_postcode_2digits",
-)
-M_FINAL_KEPT_LEVELS: dict[str, tuple[str, ...]] = {
-    "geo_postcode_2digits": ("10", "11", "12", "20", "21", "41", "44", "60", "62"),
-    "veh_fuel": ("petrol",),
-    "veh_use": ("professional",),
-}
-INTERACTIONS = (("driv_m_age", "veh_age"),)
 REFERENCES = {"s(driv_m_age)": 49.0, "s(veh_age)": 6.0, "s(cont_seniority)": 3.0}
 N_CLASSES = 12
 LABELS = {
@@ -57,11 +43,6 @@ LABELS = {
     "s(veh_age)": "Âge du véhicule (ans)",
     "s(cont_seniority)": "Ancienneté du contrat (ans)",
 }
-
-
-def _transformers() -> list:
-    """Renvoie la chaîne de prétraitement réajustée dans chaque pli."""
-    return [DriverAgeCapper(18, 80), QuantileClipper(), UpperBoundCapper({"veh_age": 25}), CategoryHarmonizer(min_exposure=100.0), MissingValueImputer()]
 
 
 def _models() -> dict[str, PoissonGLMFrequencyModel]:
@@ -134,13 +115,15 @@ def _plot(gam: PoissonGAMFrequencyModel, glm: PoissonGLMFrequencyModel, data: Po
 
 def main() -> None:
     """Ajuste les deux modèles, les compare en validation croisée et trace la figure."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_gam")
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
-    prepared = train
+    prepared = train.copy()
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
     prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)

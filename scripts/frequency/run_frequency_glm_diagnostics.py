@@ -36,8 +36,16 @@ from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
 from actuarial_pricing.modeling.frequency._glm_fitting import compute_aicc  # noqa: E402
 from actuarial_pricing.modeling.frequency.baseline import BaselineExposureFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
-from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
-from actuarial_pricing.modeling.validation import prepare_cv_folds  # noqa: E402
+from actuarial_pricing.modeling.oof_cache import (  # noqa: E402
+    cached_cross_validate,
+    cached_cross_validate_with_oof,
+    resolve_oof_cache_dir,
+)
+from actuarial_pricing.modeling.validation import (  # noqa: E402
+    oof_calibration_table,
+    oof_deviance_by_year,
+    prepare_cv_folds,
+)
 from actuarial_pricing.preprocessing.transformers import MissingValueImputer  # noqa: E402
 from run_frequency_glm_phases import (  # noqa: E402
     CANDIDATE_INTERACTIONS,
@@ -260,6 +268,8 @@ def _plot_residuals_and_calibration(
     dataset: PolicyDataset,
     resid_extra: dict[str, Any],
     path: Path,
+    *,
+    oof_predictions: np.ndarray | None = None,
 ) -> None:
     """Trace le panneau 2x2 de diagnostics d'adéquation, de résidus regroupés et de surdispersion."""
     y = np.asarray(resid_extra["y"], dtype=np.float64)
@@ -275,25 +285,20 @@ def _plot_residuals_and_calibration(
     fig, axes = plt.subplots(2, 2, figsize=(13.8, 10.2))
     plt.subplots_adjust(wspace=0.26, hspace=0.32)
 
-    # (a) Calibration / Lift par déciles de fréquence annualisée prédite
+    # (a) Calibration / Lift hors pli (OOF) par déciles de fréquence annualisée prédite
     ax_a = axes[0, 0]
-    pred_freq = mu / np.maximum(expo, 1e-12)
-    deciles = pd.qcut(pred_freq, q=10, labels=False, duplicates="drop")
-    dec_df = (
-        pd.DataFrame({"dec": deciles, "y": y, "mu": mu, "expo": expo})
-        .groupby("dec", observed=True)
-        .agg(y_sum=("y", "sum"), mu_sum=("mu", "sum"), expo_sum=("expo", "sum"))
-        .reset_index()
-    )
-    obs_rate = dec_df["y_sum"].to_numpy() / np.maximum(dec_df["expo_sum"].to_numpy(), 1e-12)
-    pred_rate = dec_df["mu_sum"].to_numpy() / np.maximum(dec_df["expo_sum"].to_numpy(), 1e-12)
-    obs_se = np.sqrt(np.maximum(phi_p * dec_df["y_sum"].to_numpy(), 1.0)) / np.maximum(
-        dec_df["expo_sum"].to_numpy(), 1e-12
+    mu_cal = np.asarray(oof_predictions, dtype=np.float64) if oof_predictions is not None else mu
+    cal_df = oof_calibration_table(dataset, mu_cal, n_bins=10)
+    dec_df = cal_df[cal_df["bin"] != "Total"].reset_index(drop=True)
+    obs_rate = dec_df["observed_frequency"].to_numpy(dtype=np.float64)
+    pred_rate = dec_df["expected_frequency"].to_numpy(dtype=np.float64)
+    obs_se = np.sqrt(np.maximum(phi_p * dec_df["observed_claims"].to_numpy(dtype=np.float64), 1.0)) / np.maximum(
+        dec_df["exposure"].to_numpy(dtype=np.float64), 1e-12
     )
     dec_x = np.arange(1, len(dec_df) + 1)
 
     ax_a_bg = ax_a.twinx()
-    ax_a_bg.bar(dec_x, dec_df["expo_sum"].to_numpy(), color="#56B4E9", alpha=0.22, width=0.65)
+    ax_a_bg.bar(dec_x, dec_df["exposure"].to_numpy(dtype=np.float64), color="#56B4E9", alpha=0.22, width=0.65)
     ax_a_bg.set_yticks([])
     ax_a.set_zorder(ax_a_bg.get_zorder() + 1)
     ax_a.patch.set_visible(False)
@@ -309,11 +314,17 @@ def _plot_residuals_and_calibration(
         capsize=3,
         label="Fréquence observée (+/- IC 95 %)",
     )
-    ax_a.plot(dec_x, pred_rate, "s-", color="#D55E00", lw=2.0, ms=5.5, label="Fréquence prédite (M_final)")
+    pred_label = "Fréquence prédite hors pli (M_final, OOF)" if oof_predictions is not None else "Fréquence prédite (M_final)"
+    ax_a.plot(dec_x, pred_rate, "s-", color="#D55E00", lw=2.0, ms=5.5, label=pred_label)
     ax_a.set_xticks(dec_x)
     ax_a.set_xlabel("Décile de fréquence annuelle prédite (1 = risque faible, 10 = risque élevé)")
     ax_a.set_ylabel("Fréquence annuelle des sinistres (sinistres / AP)")
-    ax_a.set_title("(a) Courbe de calibration et de lift par décile de risque", fontsize=10.5, fontweight="bold")
+    title_a = (
+        "(a) Calibration hors pli (OOF) et lift par décile de risque"
+        if oof_predictions is not None
+        else "(a) Courbe de calibration et de lift par décile de risque"
+    )
+    ax_a.set_title(title_a, fontsize=10.5, fontweight="bold")
     ax_a.grid(True, linestyle=":", alpha=0.5)
     ax_a.legend(loc="upper left", fontsize=8.5, frameon=True)
 
@@ -480,7 +491,7 @@ def _plot_continuous_frequency_profiles(
             "(b) Âge du véhicule (veh_age)",
             "Âge du véhicule (ans)",
             np.ones(len(y_all), dtype=bool),
-            [(0, 1), (2, 3), (4, 5), (6, 8), (9, 12), (13, 16), (17, 22), (23, 30)],
+            [(0, 1), (2, 3), (4, 5), (6, 8), (9, 12), (13, 16), (17, 22), (23, 25)],
             lambda g: b_vage * (g - 6.0),
         ),
         (
@@ -745,7 +756,7 @@ def main() -> None:
 
     # Prétraitement sans fuite de données calibré uniquement sur train_ds (chaîne standard unifiée à 5 étapes)
     fitted_transformers = []
-    train_ds = raw_train_ds
+    train_ds = raw_train_ds.copy()
     for tr in _transformers():
         ftr = tr.fit(train_ds)
         fitted_transformers.append(ftr)
@@ -769,7 +780,7 @@ def main() -> None:
         "sur raw_train_ds (zéro fuite, cache OOF partagé)."
     )
 
-    # Définition des 7 spécifications (M0 + 6 spécifications GLM partagées avec run_frequency_glm_phases.py)
+    # Définition des 8 spécifications (M0 + 7 spécifications GLM partagées avec run_frequency_glm_phases.py)
     phase_models = _glm_phase_models()
     descriptions = {
         "M1": "Phase 1 : Conducteur + Véhicule linéaire",
@@ -777,6 +788,7 @@ def main() -> None:
         "M2": "Phase 2 : Ajout Contrat + Historique (+ flg_missing_ycf) + Année",
         "M3": "Phase 3 : Ajout Géographie (code postal 2 chiffres)",
         "M3_inter": "Phase 3 + Interactions métier et structurelles",
+        "M_vars": "Sélection de variables (sans regroupement des modalités)",
         "M_final": "Modèle final épuré : sélection & regroupement des modalités",
     }
     specifications: list[tuple[str, str, Any]] = [
@@ -791,6 +803,7 @@ def main() -> None:
     fitted_models: dict[str, Any] = {}
     summary_rows: list[dict[str, Any]] = []
     m0_diag_store: dict[str, float] = {}
+    m_final_oof: np.ndarray | None = None
 
     print(f"\n1. AJUSTEMENT DES {len(specifications)} MODÈLES ET VALIDATION CROISÉE À 5 PLIS...")
     prepared_folds = prepare_cv_folds(
@@ -803,18 +816,30 @@ def main() -> None:
     cache_dir = resolve_oof_cache_dir(out_dir)
     for code, label, spec in specifications:
         fitted = spec.fit(train_ds)
-        model_key = "M_final" if code == "M_final" else f"GLM_{code}"
-        cv_report = cached_cross_validate(
-            spec,
-            raw_train_ds,
-            cache_dir=cache_dir,
-            model_key=model_key,
-            n_splits=5,
-            transformers=_transformers(),
-            strategy="stratified_kfold",
-            random_state=42,
-            prepared_folds=prepared_folds,
-        )
+        model_key = {"M0": "M0", "M_final": "M_final"}.get(code, f"GLM_{code}")
+        if code == "M_final":
+            cv_report, m_final_oof, _ = cached_cross_validate_with_oof(
+                spec,
+                raw_train_ds.copy(),
+                cache_dir=cache_dir,
+                model_key=model_key,
+                n_splits=5,
+                transformers=_transformers(),
+                random_state=42,
+                prepared_folds=prepared_folds,
+            )
+        else:
+            cv_report = cached_cross_validate(
+                spec,
+                raw_train_ds.copy(),
+                cache_dir=cache_dir,
+                model_key=model_key,
+                n_splits=5,
+                transformers=_transformers(),
+                strategy="stratified_kfold",
+                random_state=42,
+                prepared_folds=prepared_folds,
+            )
         fitted_models[code] = fitted
         print(f"   - {code:<9} ajusté (CV 5 plis : déviance moyenne = {cv_report.mean_score:.6f})")
 
@@ -846,13 +871,15 @@ def main() -> None:
     print("-" * 100)
     print(summary_df.to_string(index=False, float_format=lambda v: f"{v:,.5f}"))
 
-    # 2. Tests d'hypothèses emboîtés séquentiels (+ test de simplification M_final dans M3_inter)
+    # 2. Tests d'hypothèses emboîtés séquentiels (+ simplification en deux étapes M_final -> M_vars -> M3_inter)
     nested_pairs = [
         ("M0", "M1"),
         ("M1", "M1_quad"),
         ("M1_quad", "M2"),
         ("M2", "M3"),
         ("M3", "M3_inter"),
+        ("M_vars", "M3_inter"),
+        ("M_final", "M_vars"),
         ("M_final", "M3_inter"),
     ]
     nested_rows: list[dict[str, Any]] = []
@@ -884,19 +911,25 @@ def main() -> None:
     print("-" * 100)
     print(nested_df.to_string(index=False, float_format=lambda v: f"{v:,.5g}"))
 
-    # Lecture du test de simplification M_final vs M3_inter
-    final_vs_full = nested_rows[-1]
-    print(
-        f"\n=> Test de simplification M_final vs M3_inter : suppression de "
-        f"{final_vs_full['Delta df']} paramètres, F(QP) = {final_vs_full['Stat F (Quasi-Poisson)']:.4f}, "
-        f"p-value = {final_vs_full['p-value F (QP)']:.4f} "
-        f"({'H0 non rejetée au seuil 5 % : simplification acceptée' if final_vs_full['p-value F (QP)'] > 0.05 else 'H0 rejetée au seuil 5 %'})."
-    )
-    print(
-        f"   Gains de M_final par rapport à M3_inter : AIC {-final_vs_full['Delta AIC']:+,.2f} | "
-        f"AICC {-final_vs_full['Delta AICC']:+,.2f} | BIC {-final_vs_full['Delta BIC']:+,.2f} | "
-        f"Déviance CV {-final_vs_full['Delta CV']:+.6f} (valeurs négatives = M_final meilleur)."
-    )
+    # Lecture des tests de simplification en deux étapes : M_vars -> M3_inter puis M_final -> M_vars
+    nested_by_label = nested_df.set_index("Comparaison")
+    for comp_label, step_desc in (
+        ("M_vars -> M3_inter", "retrait des variables mécaniques/marque/places/type et 4 interactions"),
+        ("M_final -> M_vars", "regroupement des zones postales, carburant et usage dans la référence"),
+        ("M_final -> M3_inter", "simplification globale M_final vs M3_inter"),
+    ):
+        row_c = nested_by_label.loc[comp_label]
+        verdict = "H0 non rejetée au seuil 5 % : simplification acceptée" if row_c["p-value F (QP)"] > 0.05 else "H0 rejetée au seuil 5 %"
+        print(
+            f"\n=> Test {comp_label} ({step_desc}) : "
+            f"Delta df = {int(row_c['Delta df'])}, F(QP) = {row_c['Stat F (Quasi-Poisson)']:.4f}, "
+            f"p-value = {row_c['p-value F (QP)']:.4f} ({verdict})."
+        )
+        print(
+            f"   Gains du modèle restreint : AIC {-row_c['Delta AIC']:+,.2f} | "
+            f"AICC {-row_c['Delta AICC']:+,.2f} | BIC {-row_c['Delta BIC']:+,.2f} | "
+            f"Déviance CV {-row_c['Delta CV']:+.6f} (négatif = restreint meilleur)."
+        )
 
     # 3. Test individuel de chaque interaction candidate au-dessus de M3
     # Note : veh_years_claim_free x flg_missing_ycf n'est plus testée, car strictement colinéaire
@@ -969,15 +1002,16 @@ def main() -> None:
         )
     print(
         f"Nombre de paramètres : M3_inter = {fitted_models['M3_inter'].diagnostics_summary()['n_params']} "
+        f"-> M_vars = {fitted_models['M_vars'].diagnostics_summary()['n_params']} "
         f"-> M_final = {final_diag['n_params']}"
     )
 
-    # 5. Diagnostics de surdispersion de Cameron-Trivedi et modalités de référence sur M_final
+    # 5. Diagnostics de surdispersion de Cameron-Trivedi, équilibre OOF et stabilité annuelle
     ct_nb1 = final_diag["cameron_trivedi_nb1"]
     ct_nb2 = final_diag["cameron_trivedi_nb2"]
 
     print("\n" + "-" * 100)
-    print("DIAGNOSTICS DE SURDISPERSION (CAMERON-TRIVEDI) ET MODALITÉS DE RÉFÉRENCE - M_final")
+    print("DIAGNOSTICS DE SURDISPERSION (CAMERON-TRIVEDI), ÉQUILIBRE OOF ET RÉFÉRENCES - M_final")
     print("-" * 100)
     print(f"Paramètre de dispersion de Pearson phi_P : {final_diag['phi_pearson']:.4f}")
     print(f"Pseudo-R2 de McFadden                    : {final_diag['pseudo_r2_mcfadden']:.5f}")
@@ -990,6 +1024,12 @@ def main() -> None:
         f"SE = {ct_nb2[1]:.5f}, t = {ct_nb2[2]:.3f}, p-value (unilatérale) = {ct_nb2[3]:.4e}"
     )
     print(f"Modalités de référence (base_levels)     : {final_diag['base_levels']}")
+    if m_final_oof is not None:
+        oof_balance = float(np.sum(raw_train_ds.column_array("claim_number")) / np.sum(m_final_oof))
+        oof_by_yr = oof_deviance_by_year(raw_train_ds, m_final_oof)
+        yr_str = " | ".join(f"{yr}: {dev:.6f}" for yr, dev in oof_by_yr.items())
+        print(f"Ratio d'équilibre OOF global (sum N / sum mu_oof) : {oof_balance:.6f}")
+        print(f"Déviance OOF par exercice (2021-2024)             : {yr_str}")
 
     # 6. Résidus de Pearson et de déviance du modèle final
     resid_table, resid_extra = final_model.residuals_summary(train_ds)
@@ -1035,7 +1075,13 @@ def main() -> None:
 
     _plot_sequential_selection(summary_df, fig1_path)
     _plot_relativities_and_effects(final_model, rel_df, train_ds, fig2_path)
-    _plot_residuals_and_calibration(final_model, train_ds, resid_extra, fig3_path)
+    _plot_residuals_and_calibration(
+        final_model,
+        train_ds,
+        resid_extra,
+        fig3_path,
+        oof_predictions=m_final_oof,
+    )
     _plot_continuous_frequency_profiles(final_model, train_ds, resid_extra, fig4_path)
     _plot_categorical_frequency_profiles(train_ds, resid_extra, fig5_path)
 
