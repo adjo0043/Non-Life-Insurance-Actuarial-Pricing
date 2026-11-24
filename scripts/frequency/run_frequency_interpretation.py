@@ -9,11 +9,13 @@ Sorties : dependances_partielles.csv, importance_permutation.csv, reel_attendu.c
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import dataclasses
 import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import matplotlib
 
@@ -21,16 +23,17 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from joblib import Parallel, delayed  # noqa: E402
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import _transformers  # noqa: E402
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.validation import _poisson_deviance, prepare_cv_folds  # noqa: E402
 from run_frequency_gam2_checks import GAM_2_FINAL  # noqa: E402
-from run_frequency_rf import _transformers  # noqa: E402
 from run_game_audit import _models as _kept_models, _out_of_fold  # noqa: E402
 
 # Couleurs et marqueurs fixes pour les modèles conservés (5 familles + variante GAM_2).
@@ -172,13 +175,54 @@ def _transform(fitted_chain: list, data: PolicyDataset) -> PolicyDataset:
     return data
 
 
-def permutation_importance_cv(train: PolicyDataset, seed: int, outputs: str) -> pd.DataFrame:
+def _eval_perm_fold(
+    k: int,
+    fit_commune: PolicyDataset,
+    val_commune: PolicyDataset,
+    fit_gam2: PolicyDataset,
+    val_gam2: PolicyDataset,
+    models: Mapping[str, Any],
+    chain_of: Mapping[str, str],
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Calcule la hausse de déviance par permutation des variables sur un pli."""
+    start = time.time()
+    y = val_commune.column_array("claim_number")
+    fit_parts = {"commune": fit_commune, "gam2": fit_gam2}
+    base_data = {"commune": val_commune, "gam2": val_gam2}
+    fitted = {name: model.fit(fit_parts[chain_of[name]]) for name, model in models.items()}
+    base = {name: _poisson_deviance(y, m.predict(base_data[chain_of[name]])) for name, m in fitted.items()}
+    fold_rows: list[dict[str, Any]] = []
+    for j, variable in enumerate(PERMUTED):
+        order = np.random.default_rng([seed, k, j]).permutation(val_commune.size())
+        data = {key: _permuted_prepared(ds, variable, order) for key, ds in base_data.items()}
+        for name, m in fitted.items():
+            fold_rows.append(
+                {
+                    "modele": name,
+                    "variable": variable,
+                    "pli": k,
+                    "importance": _poisson_deviance(y, m.predict(data[chain_of[name]])) - base[name],
+                }
+            )
+    print(f"pli {k + 1} : importance calculée en {time.time() - start:.0f} s", flush=True)
+    return fold_rows
+
+
+def permutation_importance_cv(
+    train: PolicyDataset,
+    seed: int,
+    outputs: str,
+    *,
+    n_jobs: int = 1,
+) -> pd.DataFrame:
     """Mesure, pour les modèles conservés, la hausse de déviance hors pli quand une variable est permutée.
 
     Args:
         train: Polices de train brutes.
         seed: Graine des modèles et des permutations.
         outputs: Dossier des sorties des autres scripts, où sont lus les réglages retenus.
+        n_jobs: Nombre de plis traités en parallèle (``1`` pour séquentiel).
 
     Returns:
         Tableau modele, variable, pli, importance (hausse de la déviance moyenne du pli).
@@ -187,23 +231,35 @@ def permutation_importance_cv(train: PolicyDataset, seed: int, outputs: str) -> 
     chain_of = {name: "gam2" if name == "GAM_2" else "commune" for name in models}
     prepared_folds_commune = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
     prepared_folds_gam2 = prepare_cv_folds(train, n_splits=5, transformers=GAM_2_FINAL.transformers(), random_state=42)
-    rows = []
-    for k in range(5):
-        start = time.time()
-        fit_commune, val_commune, _ = prepared_folds_commune[k]
-        fit_gam2, val_gam2, _ = prepared_folds_gam2[k]
-        y = val_commune.column_array("claim_number")
-        fit_parts = {"commune": fit_commune, "gam2": fit_gam2}
-        base_data = {"commune": val_commune, "gam2": val_gam2}
-        fitted = {name: model.fit(fit_parts[chain_of[name]]) for name, model in models.items()}
-        base = {name: _poisson_deviance(y, m.predict(base_data[chain_of[name]])) for name, m in fitted.items()}
-        for j, variable in enumerate(PERMUTED):
-            order = np.random.default_rng([seed, k, j]).permutation(val_commune.size())
-            data = {key: _permuted_prepared(ds, variable, order) for key, ds in base_data.items()}
-            for name in models:
-                m = fitted[name]
-                rows.append({"modele": name, "variable": variable, "pli": k, "importance": _poisson_deviance(y, m.predict(data[chain_of[name]])) - base[name]})
-        print(f"pli {k + 1} : importance calculée en {time.time() - start:.0f} s", flush=True)
+    if n_jobs == 1:
+        fold_lists = [
+            _eval_perm_fold(
+                k,
+                prepared_folds_commune[k][0],
+                prepared_folds_commune[k][1],
+                prepared_folds_gam2[k][0],
+                prepared_folds_gam2[k][1],
+                models,
+                chain_of,
+                seed,
+            )
+            for k in range(5)
+        ]
+    else:
+        fold_lists = Parallel(n_jobs=n_jobs)(
+            delayed(_eval_perm_fold)(
+                k,
+                prepared_folds_commune[k][0],
+                prepared_folds_commune[k][1],
+                prepared_folds_gam2[k][0],
+                prepared_folds_gam2[k][1],
+                models,
+                chain_of,
+                seed,
+            )
+            for k in range(5)
+        )
+    rows = [row for fold_rows in fold_lists for row in fold_rows]
     return pd.DataFrame(rows)
 
 
@@ -320,12 +376,15 @@ def _style(ax: plt.Axes) -> None:
 
 def main() -> None:
     """Ajuste les cinq modèles, calcule leurs dépendances partielles et trace la figure."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_interpretation")
     parser.add_argument("--rf-dir", default="outputs/frequence_rf")
     parser.add_argument("--gbm-dir", default="outputs/frequence_gbm")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--jobs", type=int, default=1, help="nombre de plis évalués en parallèle pour l'importance par permutation")
     parser.add_argument("--reuse", action="store_true", help="relit dependances_partielles.csv et importance_permutation.csv s'ils existent")
     parser.add_argument("--outputs", default="outputs", help="dossier des sorties des autres scripts")
     args = parser.parse_args()
@@ -399,7 +458,7 @@ def main() -> None:
     if args.reuse and os.path.exists(importance_path):
         importance = pd.read_csv(importance_path, sep=";", encoding="utf-8")
     else:
-        importance = permutation_importance_cv(train, args.seed, args.outputs)
+        importance = permutation_importance_cv(train, args.seed, args.outputs, n_jobs=args.jobs)
         importance.to_csv(importance_path, sep=";", index=False, encoding="utf-8")
     _plot_importance(importance, os.path.join(args.outdir, "fig_importance_permutation.png"))
     print("\nHausse de déviance hors pli par permutation (x 10^-4, moyenne des plis) :")

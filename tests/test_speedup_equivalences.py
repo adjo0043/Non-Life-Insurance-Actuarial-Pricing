@@ -364,6 +364,39 @@ def test_rf_and_gbm_optimizations_consistency() -> None:
     assert len(dev_df) >= gbm._backend["best_iteration"] >= 1
 
 
+def test_gbm_lightgbm_backend_fit_predict_and_signature() -> None:
+    """Verifie le moteur optionnel lightgbm de GBMFrequencyModel : equilibre, API et signature OOF."""
+    raw = _synthetic_dataset(120, seed=9)
+    prep = raw
+    for tr in _std_transformers():
+        prep = tr.fit(prep).transform_dataset(prep)
+
+    feats = ("driv_m_age", "veh_age", "veh_power", "veh_fuel", "flg_missing_ycf")
+    with pytest.raises(ValueError):
+        GBMFrequencyModel(ModelingPhase.PHASE_3_GEOGRAPHIC, feats, backend="xgboost")  # type: ignore[arg-type]
+
+    gbm_sk = GBMFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC, feats, n_estimators=10, learning_rate=0.05,
+        interaction_depth=2, min_child_samples=5, subsample=0.8, random_state=0, backend="sklearn",
+    )
+    gbm_lgb = GBMFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC, feats, n_estimators=10, learning_rate=0.05,
+        interaction_depth=2, min_child_samples=5, subsample=0.8, random_state=0, backend="lightgbm",
+    )
+    assert gbm_lgb.backend == "lightgbm"
+    assert build_cv_signature(raw, gbm_sk, ()) != build_cv_signature(raw, gbm_lgb, ())
+
+    fitted = gbm_lgb.fit(prep)
+    assert fitted.is_fitted and fitted._rep_ok()
+    preds = fitted.predict(prep)
+    assert preds.shape == (prep.size(),) and np.all(np.isfinite(preds)) and np.all(preds > 0.0)
+    assert math.isclose(float(preds.sum()), float(prep.column_array("claim_number").sum()), rel_tol=1e-10)
+    assert len(fitted.deviance_path()) >= fitted._backend["best_iteration"] >= 1
+    assert set(fitted.relative_influence()["feature"]) == set(fitted.feature_names)
+    pdp = fitted.partial_dependence(prep, "driv_m_age")
+    assert not pdp.empty and np.all(pdp["annual_frequency"] > 0.0)
+
+
 def test_n1_n4_nn_checkpoints_bit_identical() -> None:
     """Verifie N1 (checkpoints) et N4 (ensemble parallele) pour le reseau de neurones."""
     raw = _synthetic_dataset(120, seed=17)

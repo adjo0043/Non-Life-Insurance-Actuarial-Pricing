@@ -13,7 +13,12 @@ import pandas as pd
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import CATEGORICAL_FEATURES, PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
-from actuarial_pricing.modeling.frequency._tree_features import YEAR_COLUMN, category_labels, mean_poisson_deviance
+from actuarial_pricing.modeling.frequency._tree_features import (
+    YEAR_COLUMN,
+    _PoissonDevianceScorer,
+    category_labels,
+    mean_poisson_deviance,
+)
 
 _T = TypeVar("_T")
 
@@ -261,7 +266,8 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         raw: dict[str, np.ndarray] = {}
         for col in columns:
             if col == YEAR_COLUMN:
-                raw[col] = np.array([str(int(v)) for v in self._effective_risk_years(dataset, fitting=fitting).tolist()], dtype=object)
+                uniq_y, inv = np.unique(self._effective_risk_years(dataset, fitting=fitting), return_inverse=True)
+                raw[col] = np.array([str(int(v)) for v in uniq_y.tolist()], dtype=object)[inv]
             elif col in CATEGORICAL_FEATURES:
                 raw[col] = category_labels(dataset, col)
             else:
@@ -279,13 +285,15 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             if values.dtype == object:
                 lv, inverse = np.unique(values, return_inverse=True)
                 expo = np.bincount(inverse, weights=exposures, minlength=lv.size)
-                kept = [str(l) for l, e in zip(lv.tolist(), expo.tolist()) if e >= self._min_category_exposure or col == YEAR_COLUMN]
+                lv_list = [str(l) for l in lv.tolist()]
+                expo_map = dict(zip(lv_list, expo.tolist()))
+                kept = [l for l, e in zip(lv_list, expo.tolist()) if e >= self._min_category_exposure or col == YEAR_COLUMN]
                 if not kept:
                     # Aucune modalité assez exposée : toutes sont gardées, sans regroupement.
-                    kept = [str(l) for l in lv.tolist()]
+                    kept = list(lv_list)
                 if len(kept) < lv.size:
                     kept.append(_RARE_LEVEL)
-                expo_kept = {l: float(expo[lv.tolist().index(l)]) for l in kept if l != _RARE_LEVEL}
+                expo_kept = {l: float(expo_map[l]) for l in kept if l != _RARE_LEVEL}
                 reference = max(expo_kept, key=lambda l: (expo_kept[l], l))
                 references[col] = reference
                 levels[col] = tuple(l for l in kept if l != reference)
@@ -305,10 +313,25 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             values = raw[col]
             if col in schema["levels"]:
                 kept = schema["levels"][col]
+                if not kept:
+                    blocks.append(np.empty((values.size, 0), dtype=np.float64))
+                    continue
                 # La modalité de référence reste connue : elle garde le vecteur nul.
                 known = set(kept) | {schema.get("references", {}).get(col)}
-                labels = np.array([v if v in known or _RARE_LEVEL not in kept else _RARE_LEVEL for v in values.tolist()], dtype=object)
-                blocks.append(np.column_stack([(labels == l).astype(np.float64) for l in kept]) if kept else np.empty((values.size, 0)))
+                has_rare = _RARE_LEVEL in kept
+                col_of = {lvl: idx for idx, lvl in enumerate(kept)}
+                uniq_v, inv = np.unique(values, return_inverse=True)
+                col_pos = np.full(uniq_v.size, -1, dtype=np.int64)
+                for u_idx, raw_lvl in enumerate(uniq_v.tolist()):
+                    lvl = raw_lvl if (raw_lvl in known or not has_rare) else _RARE_LEVEL
+                    if lvl in col_of:
+                        col_pos[u_idx] = col_of[lvl]
+                block = np.zeros((values.size, len(kept)), dtype=np.float64)
+                row_col = col_pos[inv]
+                valid = np.flatnonzero(row_col >= 0)
+                if valid.size:
+                    block[valid, row_col[valid]] = 1.0
+                blocks.append(block)
             else:
                 med, lo, hi = schema["scaling"][col]
                 filled = np.where(np.isfinite(values), values, med)
@@ -366,10 +389,13 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             weights[-1] = (np.zeros_like(weights[-1][0]), weights[-1][1])
         moments = [(np.zeros_like(w), np.zeros_like(b), np.zeros_like(w), np.zeros_like(b)) for w, b in weights]
 
+        xe, ye, le = (xv, yv, lv) if yv.size else (xf, yf, lf)
+        scorer_eval = _PoissonDevianceScorer(ye)
+        eval_buf = np.empty_like(ye, dtype=np.float64)
+
         def valid_dev(ws: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
             """Déviance moyenne sur la part tenue à l'écart (sur la part ajustée s'il n'y en a pas)."""
-            xe, ye, le = (xv, yv, lv) if yv.size else (xf, yf, lf)
-            return mean_poisson_deviance(ye, np.exp(np.clip(_forward(ws, xe, self._activation)[0] + le, -30.0, 30.0)))
+            return scorer_eval.from_eta(_forward(ws, xe, self._activation)[0] + le, buf=eval_buf)
 
         snapshots: dict[int, tuple[tuple[tuple[np.ndarray, np.ndarray], ...], Mapping[str, Any]]] = {}
         if checkpoints is not None and 0 in checkpoints:
@@ -381,11 +407,12 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
 
         for epoch in range(1, max_epochs + 1):
             order = rng.permutation(yf.size)
+            xf_ep, yf_ep, lf_ep = xf[order], yf[order], lf[order]
             for start in range(0, yf.size, self._batch_size):
-                idx = order[start:start + self._batch_size]
+                end = start + self._batch_size
                 step += 1
                 _sgd_step(
-                    weights, moments, xf[idx], yf[idx], lf[idx], step,
+                    weights, moments, xf_ep[start:end], yf_ep[start:end], lf_ep[start:end], step,
                     self._activation, self._l2_penalty, self._optimizer, self._learning_rate, self._momentum,
                 )
             dev = valid_dev(weights)
@@ -521,11 +548,24 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         categorical = raw[feature].dtype == object
         if grid is None:
             grid = sorted(set(raw[feature].tolist())) if categorical else np.unique(raw[feature][np.isfinite(raw[feature])]).tolist()
+        x_base = self._design(raw, be)
+        offset = 0
+        feat_width = 0
+        for col in be["columns"]:
+            width = len(be["levels"][col]) if col in be["levels"] else 1
+            if col == feature:
+                feat_width = width
+                break
+            offset += width
+        feat_schema = {**be, "columns": (feature,)}
+        xg = x_base.copy()
+        single_val = np.empty(1, dtype=object if categorical else np.float64)
         rows = []
         for value in grid:
-            changed = dict(raw)
-            changed[feature] = np.full(dataset.size(), str(value) if categorical else float(value), dtype=object if categorical else np.float64)
-            rows.append({"value": value, "annual_frequency": be["balance_factor"] * float(self._network_mean(self._design(changed, be)).mean())})
+            single_val[0] = str(value) if categorical else float(value)
+            encoded_col = self._design({feature: single_val}, feat_schema)[0]
+            xg[:, offset:offset + feat_width] = encoded_col
+            rows.append({"value": value, "annual_frequency": be["balance_factor"] * float(self._network_mean(xg).mean())})
         return pd.DataFrame(rows)
 
     def _rep_ok(self) -> bool:

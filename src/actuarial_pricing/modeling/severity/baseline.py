@@ -16,10 +16,12 @@ __all__ = ["BaselineMeanSeverityModel"]
 
 
 class BaselineMeanSeverityModel(SeverityModel):
-    """Modèle de sévérité constante égal au coût moyen observé par sinistre.
+    """Modèle de sévérité constante ou relative à la valeur et au modèle de base.
 
-    Calcule ``severity_bar = sum(claim_amount) / sum(claim_number)`` sur le sous-ensemble
-    des polices sinistrées (``claim_number >= 1``) et prédit ``severity_bar`` pour chaque police.
+    Estime le facteur multiplicatif ``severity_bar = sum(claim_amount) / sum(claim_number * echelle)``
+    sur le sous-ensemble des polices sinistrées (``claim_number >= 1``), où ``echelle`` vaut ``1``,
+    ``veh_value``, ``exp(offset)`` ou ``veh_value * exp(offset)`` selon ``base_model`` et
+    ``model_value_ratio``, et prédit ``severity_bar * echelle`` pour chaque police.
     """
 
     _severity_bar: Optional[float]
@@ -59,13 +61,26 @@ class BaselineMeanSeverityModel(SeverityModel):
 
     @property
     def severity_bar(self) -> float:
-        """Renvoie le coût moyen par sinistre estimé sur le portefeuille (en euros)."""
+        """Renvoie le niveau moyen de sévérité (ou du ratio) estimé sur le portefeuille."""
         if self._severity_bar is None:
             raise UnfittedModelError("BaselineMeanSeverityModel is not fitted")
         return self._severity_bar
 
+    def _unit_scale(self, dataset: PolicyDataset) -> np.ndarray | float:
+        """Renvoie l'échelle unitaire par police associée à ``base_model`` et ``model_value_ratio``."""
+        has_base = getattr(self, "_base_model", None) is not None
+        use_ratio = bool(getattr(self, "_model_value_ratio", False))
+        if not has_base and not use_ratio:
+            return 1.0
+        if not has_base:
+            return np.asarray(dataset.column_array("veh_value"), dtype=np.float64)
+        exp_off = np.exp(np.clip(self._total_log_offset(dataset), -30.0, 30.0))
+        if not use_ratio:
+            return exp_off
+        return np.asarray(dataset.column_array("veh_value"), dtype=np.float64) * exp_off
+
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Calcule ``severity_bar = sum(claim_amount) / sum(claim_number)`` sur les polices avec ``claim_number >= 1``.
+        """Calcule ``severity_bar`` sur les polices ayant ``claim_number >= 1``.
 
         Args:
             prepared_dataset: Sous-ensemble des polices ayant au moins un sinistre.
@@ -77,16 +92,18 @@ class BaselineMeanSeverityModel(SeverityModel):
             ValueError: Si le coût total observé des sinistres est nul ou négatif.
         """
         total_cost = math.fsum(self._claim_amounts(prepared_dataset))
-        total_claims = math.fsum(self._severity_weights(prepared_dataset))
         if total_cost <= 0.0:
             raise ValueError(
                 "total claim cost is zero: "
                 "the severity estimate would not be strictly positive"
             )
-        return self._fitted_copy(prepared_dataset, _severity_bar=total_cost / total_claims)
+        weights = self._severity_weights(prepared_dataset)
+        scale = self._unit_scale(prepared_dataset)
+        total_weighted = math.fsum(weights) if isinstance(scale, float) else math.fsum((weights * scale).tolist())
+        return self._fitted_copy(prepared_dataset, _severity_bar=total_cost / total_weighted)
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Renvoie un tableau constant égal à ``severity_bar`` pour chaque police.
+        """Renvoie ``severity_bar`` modulé le cas échéant par ``veh_value`` et ``base_model``.
 
         Args:
             dataset: Jeu de données à prédire.
@@ -95,7 +112,10 @@ class BaselineMeanSeverityModel(SeverityModel):
             Tableau NumPy 1D des coûts moyens prédits.
         """
         assert self._severity_bar is not None
-        return np.full(dataset.size(), self._severity_bar, dtype=np.float64)
+        scale = self._unit_scale(dataset)
+        if isinstance(scale, float):
+            return np.full(dataset.size(), self._severity_bar, dtype=np.float64)
+        return np.asarray(self._severity_bar * scale, dtype=np.float64)
 
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence de ``_severity_bar`` avec l'état d'entraînement."""

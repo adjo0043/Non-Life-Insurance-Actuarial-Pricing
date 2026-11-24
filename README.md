@@ -33,10 +33,11 @@ Le pipeline prend en charge :
 │   │   ├── _eda_plots_claims.py     # Figures 5 à 8b et 10 (sévérité, spatial, exposition, one-way, BI)
 │   │   └── inspect_target_claims.py # Audit comparatif des 4 variables cibles (MD vs BI)
 │   ├── frequency/
-│   │   ├── run_all_frequency.py             # Exécute séquentiellement les 12 scripts de fréquence
+│   │   ├── _common.py                       # Constantes, transformateurs et lecture de grilles partagés
+│   │   ├── run_all_frequency.py             # Exécute séquentiellement tous les scripts de fréquence (MD & BI)
 │   │   ├── run_frequency_glm_phases.py      # Spécifications GLM par phases, tests emboîtés, offset/libre et VIF
 │   │   ├── run_frequency_glm_diagnostics.py # Sélection séquentielle, relativités, résidus et calibration OOF
-│   │   ├── Run_frequency_gam.py             # Comparaison GLM M_final vs GAM_final et effets lissés
+│   │   ├── run_frequency_gam.py             # Comparaison GLM M_final vs GAM_final et effets lissés
 │   │   ├── run_frequency_rf.py              # Grille hors sac, CV top-5 et effets de la forêt aléatoire
 │   │   ├── run_frequency_gbm.py             # Grille CV, trajectoire et effets du gradient boosting
 │   │   ├── run_frequency_nn.py              # Grille CV (checkpoints d'époques) et effets du réseau de neurones
@@ -64,6 +65,7 @@ Le pipeline prend en charge :
 │       └── pricing/
 │           └── tariff.py            # Assemblage final (TechnicalTariffEngine)
 ├── tests/                           # Suite complète de tests unitaires pytest (8 modules, 116 tests)
+├── pyproject.toml                   # Définition du package Python et configuration pytest
 └── requirements.txt                 # Dépendances Python du projet
 ```
 
@@ -89,6 +91,7 @@ source .venv/bin/activate
 
 ```bash
 pip install -r requirements.txt
+pip install -e .
 ```
 
 ### Étape 3 : Placer les données
@@ -155,7 +158,7 @@ Commandes individuelles de modélisation, de synthèse, d'interprétation et d'a
 ```bash
 python scripts/frequency/run_frequency_glm_phases.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
 python scripts/frequency/run_frequency_glm_diagnostics.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
-python scripts/frequency/Run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
+python scripts/frequency/run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
 python scripts/frequency/run_frequency_rf.py -i Data/sample_auto_ulb.csv -o outputs/frequence_rf
 python scripts/frequency/run_frequency_gbm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gbm --jobs 2
 python scripts/frequency/run_frequency_nn.py -i Data/sample_auto_ulb.csv -o outputs/frequence_nn --jobs 2

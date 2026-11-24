@@ -58,6 +58,7 @@ from actuarial_pricing.modeling.oof_cache import (
     build_cv_signature,
     cached_cross_validate,
     cached_cross_validate_with_oof,
+    resolve_oof_cache_dir,
 )
 from actuarial_pricing.preprocessing import (
     CategoryHarmonizer,
@@ -702,7 +703,7 @@ def test_glm_category_groups_numeric_bins_and_penalized_intercept(train_ds: Poli
 
 
 @pytest.mark.skipif(not DATA.exists(), reason="Data/sample_auto_ulb.csv non disponible")
-def test_bi_peril_reduced_glm_oof_isolation_and_region_mapping(tmp_path: Path):
+def test_bi_peril_reduced_glm_oof_isolation_and_region_mapping(tmp_path: Path, full_dataset: PolicyDataset):
     """Vérifie sur la base complète : concordance 100 % code postal -> région, PolicyDataset.for_peril('bi')
     (229 sinistrés BI sur train, NaN sur game), GLM BI réduit (4 tranches d'âge + 3 régions + veh_power),
     non-collision du cache OOF entre MD et BI, et CV 5 plis stratifiée sur claim_nb_tpl_bi.
@@ -713,12 +714,16 @@ def test_bi_peril_reduced_glm_oof_isolation_and_region_mapping(tmp_path: Path):
         "Région flamande": "Flandre",
     }
     with DATA.open("r", encoding="utf-8", newline="") as fh:
-        for row in csv.DictReader(fh, delimiter=","):
-            pc_raw = int(row["geo_postcode_2digits"])
+        raw_reader = csv.reader(fh, delimiter=",")
+        cols = next(raw_reader)
+        idx_pc = cols.index("geo_postcode_2digits")
+        idx_reg = cols.index("geo_region_fr")
+        for row in raw_reader:
+            pc_raw = int(row[idx_pc])
             pc2 = str(pc_raw // 100 if pc_raw >= 1000 else pc_raw)
-            assert _BELGIAN_REGION_GROUPS[pc2] == region_fr_to_short[row["geo_region_fr"]]
+            assert _BELGIAN_REGION_GROUPS[pc2] == region_fr_to_short[row[idx_reg]]
 
-    full_ds = PolicyDataset.from_csv_file(DATA)
+    full_ds = full_dataset
     train_md, game_md = full_ds.split_by_purpose()
     train_bi, game_bi = full_ds.for_peril("bi").split_by_purpose()
 
@@ -771,3 +776,153 @@ def test_bi_peril_reduced_glm_oof_isolation_and_region_mapping(tmp_path: Path):
     pos_per_fold = [int(np.sum(bi_pos & (fids_bi == k))) for k in range(5)]
     assert sum(pos_per_fold) == 229
     assert max(pos_per_fold) - min(pos_per_fold) <= 2
+
+
+def test_baseline_severity_offset_and_value_ratio(train_ds: PolicyDataset):
+    """Vérifie BaselineMeanSeverityModel avec model_value_ratio=True et base_model."""
+    recs = list(train_ds)
+    recs[0] = dataclasses.replace(recs[0], outcome=ClaimOutcome(claim_number=2, claim_amount=3000.0))
+    sev_ds = PolicyDataset(recs)
+    pos = sev_ds.filter_positive_claims()
+    total_cost = float(pos.column_array("claim_amount").sum())
+
+    base_abs = BaselineMeanSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE).fit(sev_ds)
+    ratio_only = BaselineMeanSeverityModel(ModelingPhase.PHASE_2_CONTRACT_HISTORY, model_value_ratio=True).fit(sev_ds)
+    assert ratio_only._rep_ok()
+    pred_ratio = ratio_only.predict(pos)
+    expected_r = total_cost / float((pos.column_array("claim_number") * pos.column_array("veh_value")).sum())
+    assert math.isclose(ratio_only.severity_bar, expected_r, rel_tol=1e-12)
+    np.testing.assert_allclose(pred_ratio, expected_r * pos.column_array("veh_value"), rtol=1e-12)
+    assert math.isclose(float((pos.column_array("claim_number") * pred_ratio).sum()), total_cost, rel_tol=1e-12)
+
+    seq_abs = BaselineMeanSeverityModel(ModelingPhase.PHASE_2_CONTRACT_HISTORY, base_model=base_abs).fit(sev_ds)
+    assert seq_abs._rep_ok()
+    assert math.isclose(float((pos.column_array("claim_number") * seq_abs.predict(pos)).sum()), total_cost, rel_tol=1e-12)
+
+    seq_ratio = BaselineMeanSeverityModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        base_model=base_abs,
+        model_value_ratio=True,
+    ).fit(sev_ds)
+    assert seq_ratio._rep_ok()
+    assert math.isclose(float((pos.column_array("claim_number") * seq_ratio.predict(pos)).sum()), total_cost, rel_tol=1e-12)
+
+
+def test_oof_cache_base_model_invalidation_and_cache_dir_resolution(train_ds: PolicyDataset, tmp_path: Path):
+    """Vérifie l'invalidation du cache quand base_model change et la résolution robuste de .cache_oof."""
+    phase1 = ModelingPhase.PHASE_1_DRIVER_VEHICLE
+    phase2 = ModelingPhase.PHASE_2_CONTRACT_HISTORY
+
+    recs_b = list(train_ds)
+    recs_b[0] = dataclasses.replace(recs_b[0], outcome=ClaimOutcome(claim_number=3, claim_amount=1500.0))
+    train_b = PolicyDataset(recs_b)
+
+    base_a = BaselineExposureFrequencyModel(phase1).fit(train_ds)
+    base_b = BaselineExposureFrequencyModel(phase1).fit(train_b)
+    assert base_a.training_years == base_b.training_years
+    assert repr(base_a) == repr(base_b)
+
+    m_a = PoissonGLMFrequencyModel(phase2, features=("cont_seniority",), base_model=base_a)
+    m_b = PoissonGLMFrequencyModel(phase2, features=("cont_seniority",), base_model=base_b)
+    assert build_cv_signature(train_ds, m_a, ()) != build_cv_signature(train_ds, m_b, ())
+
+    out_root = tmp_path / "outputs"
+    sub_rf = out_root / "frequence_rf"
+    nested = out_root / "sub" / "frequence_rf"
+    sub_rf.mkdir(parents=True)
+    nested.mkdir(parents=True)
+    expected_cache = out_root / ".cache_oof"
+    assert resolve_oof_cache_dir(out_root) == expected_cache
+    assert resolve_oof_cache_dir(sub_rf) == expected_cache
+    assert resolve_oof_cache_dir(nested) == expected_cache
+    assert resolve_oof_cache_dir(tmp_path / "frequence_rf") == tmp_path / ".cache_oof"
+
+
+def test_gam_by_validation_bins_conflict_and_glm_rank_alpha_warning(train_ds: PolicyDataset):
+    """Vérifie le contrôle by=/numeric_bins sur GAM ainsi que alpha<1e-5 et le rang déficient du GLM."""
+    phase3 = ModelingPhase.PHASE_3_GEOGRAPHIC
+    with pytest.raises(ValueError):
+        PoissonGAMFrequencyModel(phase3, smooth_terms=(SmoothTerm("driv_m_age", by="unknown_col"),))
+    with pytest.raises(ValueError):
+        PoissonGAMFrequencyModel(
+            phase3,
+            features=("driv_m_age", "veh_fuel"),
+            smooth_terms=(SmoothTerm("driv_m_age", by="veh_age"),),
+        )
+    with pytest.raises(ValueError):
+        PoissonGAMFrequencyModel(
+            phase3,
+            features=("driv_m_age", "veh_age"),
+            smooth_terms=(SmoothTerm("driv_m_age"),),
+            numeric_bins={"driv_m_age": _BI_AGE_BINS},
+        )
+
+    # Le terme s(driv_m_age, by=flg_driv_m_age) reste conservé même sans flg_driv_m_age dans features
+    recs_gam = [
+        dataclasses.replace(
+            train_ds[i % train_ds.size()],
+            policy_id=90_000 + i,
+            driver=DriverProfile(driv_m_age=17 if i % 4 == 0 else 25 + (i % 45), driv_y_age=None, driv_y_add_flg=False),
+            vehicle=dataclasses.replace(train_ds[i % train_ds.size()].vehicle, veh_age=1 + (i % 15), veh_years_claim_free=None),
+            outcome=ClaimOutcome(claim_number=1 if i % 6 == 0 else 0, claim_amount=500.0 if i % 6 == 0 else 0.0),
+        )
+        for i in range(48)
+    ]
+    ds_gam = DriverAgeCapper(18, 80).fit(PolicyDataset(recs_gam)).transform_dataset(PolicyDataset(recs_gam))
+    gam_by = PoissonGAMFrequencyModel(
+        phase3,
+        features=("driv_m_age", "veh_age", "veh_years_claim_free"),
+        smooth_terms=(SmoothTerm("driv_m_age", by="flg_driv_m_age"), SmoothTerm("veh_age")),
+        include_risk_year=False,
+    ).fit(ds_gam)
+    assert "s(driv_m_age, by=flg_driv_m_age)" in set(gam_by.smooth_summary()["term"])
+
+    # alpha < 1e-5 conservé sans relèvement silencieux
+    glm_tiny = PoissonGLMFrequencyModel(
+        phase3, features=("driv_m_age", "veh_age"), alpha=1e-7, include_risk_year=False,
+    ).fit(ds_gam)
+    glm_1e5 = PoissonGLMFrequencyModel(
+        phase3, features=("driv_m_age", "veh_age"), alpha=1e-5, include_risk_year=False,
+    ).fit(ds_gam)
+    assert glm_tiny._rep_ok() and glm_1e5._rep_ok()
+    assert not math.isclose(
+        glm_tiny.coefficients["driv_m_age"],
+        glm_1e5.coefficients["driv_m_age"],
+        rel_tol=1e-11,
+        abs_tol=0.0,
+    )
+
+    # Colinéarité exacte (veh_type == 'van' <=> veh_use == 'professional') -> avertissement + df ajusté
+    recs_collinear = [
+        dataclasses.replace(
+            ds_gam[i],
+            vehicle=dataclasses.replace(
+                ds_gam[i].vehicle,
+                veh_type="van" if i % 2 == 0 else "car",
+                veh_use="professional" if i % 2 == 0 else "personal",
+            ),
+        )
+        for i in range(ds_gam.size())
+    ]
+    ds_col = PolicyDataset(recs_collinear)
+    glm_col = PoissonGLMFrequencyModel(
+        phase3,
+        features=("driv_m_age", "veh_type", "veh_use"),
+        include_risk_year=False,
+        min_category_exposure=0.0,
+    )
+    with pytest.warns(RuntimeWarning, match="rang déficient"):
+        fitted_col = glm_col.fit(ds_col)
+    diag_col = fitted_col.diagnostics_summary()
+    assert diag_col["solver_used"] == "penalized_irls_fallback"
+    assert diag_col["df_model"] < diag_col["n_params"] - 1
+
+
+def test_verify_architecture_ensure_splits_with_bi_outcomes(train_ds: PolicyDataset):
+    """Vérifie que ensure_train_and_game_splits annule aussi outcome_bi sur les polices game synthétiques."""
+    import scripts.verify_architecture as va
+
+    tr, ga = va.ensure_train_and_game_splits(train_ds)
+    assert tr._rep_ok() and ga._rep_ok()
+    assert ga.size() >= 1
+    assert all(r.purpose == "game" and r.outcome is None and r.outcome_bi is None for r in ga)

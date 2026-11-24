@@ -24,6 +24,7 @@ if __name__ == "__main__" and __package__ is None:
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
+from actuarial_pricing.modeling.base import CONTROL_AND_INDICATOR_FEATURES
 from actuarial_pricing.modeling.frequency._glm_fitting import compute_aicc
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel
 
@@ -297,10 +298,11 @@ class PoissonGAMFrequencyModel(PoissonGLMFrequencyModel):
         """Renvoie une copie non entraînée restreinte aux variables ``active_features`` en filtrant les termes lisses."""
         clone = super()._with_active_features(active_features)
         active_set = set(active_features)
+        allowed_by = active_set | CONTROL_AND_INDICATOR_FEATURES
         kept_indices = [
             i
             for i, t in enumerate(self._smooth_terms)
-            if isinstance(t, SmoothTerm) and t.feature in active_set and (t.by is None or t.by in active_set)
+            if isinstance(t, SmoothTerm) and t.feature in active_set and (t.by is None or t.by in allowed_by)
         ]
         object.__setattr__(clone, "_smooth_terms", tuple(self._smooth_terms[i] for i in kept_indices))
         if self._log10_lambdas is not None:
@@ -638,6 +640,13 @@ class PoissonGAMFrequencyModel(PoissonGLMFrequencyModel):
             return False
         features = set(getattr(self, "_features", ()))
         if features and any(t.feature not in features for t in terms):
+            return False
+        avail = set(PolicyDataset.available_columns())
+        allowed_by = features | set(CONTROL_AND_INDICATOR_FEATURES)
+        if any(t.by is not None and (t.by not in avail or (features and t.by not in allowed_by)) for t in terms):
+            return False
+        bins = getattr(self, "_numeric_bins", None)
+        if isinstance(bins, Mapping) and any(t.feature in bins for t in terms):
             return False
         if any(t.feature == "driv_m_age" and t.by is None for t in terms) and getattr(self, "_include_quadratic_age", False):
             return False

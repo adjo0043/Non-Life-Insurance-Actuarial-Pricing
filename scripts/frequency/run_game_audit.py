@@ -22,13 +22,14 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _common import _transformers, best_from_grid_csv  # noqa: E402
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached_oof_cv  # noqa: E402
 from run_frequency_bi import build_bi_models  # noqa: E402
 from run_frequency_gam2_checks import GAM_2_FINAL, GAM_FINAL  # noqa: E402
 from run_frequency_gbm import _gbm  # noqa: E402
 from run_frequency_nn import _nn  # noqa: E402
-from run_frequency_rf import _rf, _transformers  # noqa: E402
+from run_frequency_rf import _rf  # noqa: E402
 
 EXPECTED_GAME_SIZE = 42573
 LEVEL_TOLERANCE = 0.05
@@ -48,12 +49,7 @@ OOF_CACHE_KEYS: dict[str, tuple[str, frozenset[str]]] = {
 
 def _best(path: str, keys: tuple[str, ...], score: str, defaults: dict[str, object]) -> dict[str, object]:
     """Ligne de plus faible déviance dans une grille écrite par un autre script, ou réglages par défaut."""
-    if not os.path.exists(path):
-        return dict(defaults)
-    grid = pd.read_csv(path, sep=";", encoding="utf-8")
-    best = grid.loc[grid[score].idxmin()]
-    print(f"{os.path.basename(path)} : {', '.join(f'{k}={best[k]}' for k in keys)}", flush=True)
-    return {k: best[k] for k in keys}
+    return best_from_grid_csv(path, keys, score, defaults, announce=True)
 
 
 def _models(seed: int, outputs: str) -> dict:
@@ -113,7 +109,7 @@ def _load_oof_for_model(
     if not cache_dir.exists():
         return None
     sig = build_cv_signature(
-        train.copy(),
+        train,
         model,
         transformers,
         n_splits=5,
@@ -206,11 +202,14 @@ def group_table(train: PolicyDataset, game: PolicyDataset, mu: np.ndarray, oof: 
         g_game, g_train = game.column_array(column), train.column_array(column)
         for level in sorted(set(g_train.tolist()) | set(g_game.tolist())):
             a, b = g_game == level, g_train == level
+            e_g = float(e_game[a].sum())
+            e_t = float(e_train[b].sum())
             rows.append({
                 "variable": column, "groupe": int(level) if column == "admi_risk_year" else level,
-                "part_exposition_game": e_game[a].sum() / e_game.sum(), "part_exposition_train": e_train[b].sum() / e_train.sum(),
-                "frequence_predite_game": mu[a].sum() / e_game[a].sum(), "frequence_hors_pli_train": np.nan if oof is None else oof[b].sum() / e_train[b].sum(),
-                "frequence_observee_train": y[b].sum() / e_train[b].sum(),
+                "part_exposition_game": e_g / e_game.sum(), "part_exposition_train": e_t / e_train.sum(),
+                "frequence_predite_game": float(mu[a].sum() / e_g) if e_g > 0.0 else np.nan,
+                "frequence_hors_pli_train": np.nan if (oof is None or e_t <= 0.0) else float(oof[b].sum() / e_t),
+                "frequence_observee_train": float(y[b].sum() / e_t) if e_t > 0.0 else np.nan,
             })
     return pd.DataFrame(rows)
 

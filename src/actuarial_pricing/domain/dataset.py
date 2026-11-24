@@ -6,20 +6,52 @@ import csv
 import io
 import math
 import operator
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, Literal, Optional, Union
 
 import numpy as np
 
+from ._parsing import NA_TOKENS
 from .exceptions import DataQualityError, EmptyDatasetError
 from .policy import EXPOSURE_UPPER_BOUND, REQUIRED_COLUMNS, PolicyRecord
-from .primitives import DRIVER_AGE_CAPPING_BOUNDS, VEHICLE_AGE_CAP
+from .primitives import (
+    DRIVER_AGE_CAPPING_BOUNDS,
+    DRIVER_AGE_RANGE,
+    POSTCODE_2DIGITS_RANGE,
+    VEHICLE_AGE_CAP,
+    ClaimOutcome,
+    DriverProfile,
+    VehicleSpec,
+)
 
 __all__ = ["PolicyDataset"]
 
 _NAN: Final = math.nan
 _MIN_CAP_AGE, _MAX_CAP_AGE = DRIVER_AGE_CAPPING_BOUNDS
+_ZERO_OUTCOME: Final = ClaimOutcome(0, 0.0)
+_DEGENERATE_STR_TOKENS: Final[tuple[str, ...]] = ("", "NA", "0", "False")
+_DEGENERATE_STR_TOKEN_SET: Final[frozenset[str]] = frozenset(_DEGENERATE_STR_TOKENS)
+_EXPLANATORY_FEATURE_SET: Final[frozenset[str]] = frozenset(
+    {
+        "driv_m_age",
+        "driv_y_age",
+        "driv_y_add_flg",
+        "veh_age",
+        "veh_power",
+        "veh_value",
+        "veh_weight",
+        "veh_seats",
+        "veh_fuel",
+        "veh_make",
+        "veh_type",
+        "veh_use",
+        "cont_seniority",
+        "veh_years_claim_free",
+        "geo_postcode_2digits",
+    }
+)
 _Kind = Literal["int", "float", "str"]
 
 
@@ -144,13 +176,13 @@ _RISK_YEAR_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_year"})
 def _slice_cached_columns(
     source: "PolicyDataset",
     target: "PolicyDataset",
-    idx_list: Sequence[int],
+    idx: Union[np.ndarray, Sequence[int]],
 ) -> None:
-    """Recopie dans ``target`` toutes les colonnes déjà mises en cache de ``source`` selon ``idx_list``."""
+    """Recopie dans ``target`` toutes les colonnes déjà mises en cache de ``source`` selon ``idx``."""
     target._overridden_cols = source._overridden_cols
     if not source._col_cache:
         return
-    idx_arr = np.asarray(idx_list, dtype=np.int64)
+    idx_arr = idx if (isinstance(idx, np.ndarray) and idx.dtype == np.int64) else np.asarray(idx, dtype=np.int64)
     for col, cached in source._col_cache.items():
         sliced = cached[idx_arr]
         if sliced.base is not None or sliced is cached:
@@ -168,13 +200,22 @@ def _readonly_view(a: np.ndarray) -> np.ndarray:
 class PolicyDataset:
     """Collection ordonnée de polices d'assurance (``PolicyRecord``) avec identifiants uniques."""
 
-    __slots__ = ("_records", "_id_set", "_positive_claim_indices", "_col_cache", "_overridden_cols", "_mod_count")
+    __slots__ = (
+        "_records",
+        "_id_set",
+        "_positive_claim_indices",
+        "_col_cache",
+        "_overridden_cols",
+        "_degenerate_cols",
+        "_mod_count",
+    )
 
     _records: list[PolicyRecord]
     _id_set: set[int]
     _positive_claim_indices: Optional[np.ndarray]
     _col_cache: dict[str, np.ndarray]
     _overridden_cols: frozenset[str]
+    _degenerate_cols: Optional[frozenset[str]]
     _mod_count: int
 
     def __init__(self, records: Iterable[PolicyRecord] = ()) -> None:
@@ -224,6 +265,8 @@ class PolicyDataset:
                 self._col_cache[col] = cached
         if "claim_number" not in modified and source._positive_claim_indices is not None:
             self._positive_claim_indices = source._positive_claim_indices
+        if not (modified & _EXPLANATORY_FEATURE_SET) and source._degenerate_cols is not None:
+            self._degenerate_cols = source._degenerate_cols
 
     @classmethod
     def from_csv_file(
@@ -288,33 +331,217 @@ class PolicyDataset:
         *,
         source: str,
     ) -> "PolicyDataset":
-        reader = csv.DictReader(lines, delimiter=delimiter)
-        if reader.fieldnames is not None:
-            reader.fieldnames = [c.lstrip("\ufeff") for c in reader.fieldnames]
-        header = reader.fieldnames
-        if header is None:
+        raw_reader = csv.reader(lines, delimiter=delimiter)
+        raw_header = next(raw_reader, None)
+        if raw_header is None:
             raise EmptyDatasetError(f"{source}: no header row")
+        header = [c.lstrip("\ufeff") for c in raw_header]
         absent = [c for c in REQUIRED_COLUMNS if c not in header]
         if absent:
             raise DataQualityError(f"{source}: missing required columns {absent}")
 
+        n_cols = len(header)
+        col_pos = {name: i for i, name in enumerate(header)}
+        idx_id = col_pos["id"]
+        idx_purpose = col_pos["purpose"]
+        idx_year = col_pos["admi_risk_year"]
+        idx_expo = col_pos["admi_risk_exposure"]
+        idx_sen = col_pos["cont_seniority"]
+        idx_vage = col_pos["veh_age"]
+        idx_vpow = col_pos["veh_power"]
+        idx_vval = col_pos["veh_value"]
+        idx_vwgt = col_pos["veh_weight"]
+        idx_vseats = col_pos["veh_seats"]
+        idx_vfuel = col_pos["veh_fuel"]
+        idx_vmake = col_pos["veh_make"]
+        idx_vtype = col_pos["veh_type"]
+        idx_vuse = col_pos["veh_use"]
+        idx_vycf = col_pos["veh_years_claim_free"]
+        idx_mage = col_pos["driv_m_age"]
+        idx_yage = col_pos["driv_y_age"]
+        idx_yflg = col_pos["driv_y_add_flg"]
+        idx_pc = col_pos["geo_postcode_2digits"]
+        idx_nb_md = col_pos["claim_nb_tpl_md"]
+        idx_amt_md = col_pos["claim_amt_cut_tpl_md"]
+        idx_nb_bi = col_pos["claim_nb_tpl_bi"]
+        idx_amt_bi = col_pos["claim_amt_cut_tpl_bi"]
+
+        _int = int
+        _float = float
+        _isfinite = math.isfinite
+        _new = object.__new__
+        _set = object.__setattr__
+        _intern = sys.intern
+        _na = NA_TOKENS
+        _exp_hi = EXPOSURE_UPPER_BOUND
+        _age_lo, _age_hi = DRIVER_AGE_RANGE
+        _pc_lo, _pc_hi = POSTCODE_2DIGITS_RANGE
+        _zero = _ZERO_OUTCOME
+
         records: list[PolicyRecord] = []
         seen: dict[int, int] = {}
-        for row in reader:
-            line = reader.line_num
-            if None in row or any(v is None for v in row.values()):
-                raise DataQualityError(f"{source}:{line}: expected {len(header)} fields")
+        driver_cache: dict[tuple[int, Optional[bool]], DriverProfile] = {}
+
+        for parts in raw_reader:
+            line = raw_reader.line_num
+            if len(parts) != n_cols:
+                raise DataQualityError(f"{source}:{line}: expected {n_cols} fields")
             try:
-                rec = PolicyRecord.from_csv_row(row)
-            except DataQualityError as exc:
-                raise type(exc)(f"{source}:{line}: {exc}") from exc
+                purpose = _intern(parts[idx_purpose].strip())
+                if purpose != "train" and purpose != "game":
+                    raise ValueError
+                pid = _int(parts[idx_id])
+                if pid <= 0:
+                    raise ValueError
+                yr = _int(parts[idx_year])
+                if yr < 1900 or yr > 2100:
+                    raise ValueError
+                expo = _float(parts[idx_expo])
+                if not (_isfinite(expo) and 0.0 < expo <= _exp_hi):
+                    raise ValueError
+                sen = _int(parts[idx_sen])
+                if sen < 0:
+                    raise ValueError
+
+                vage = _int(parts[idx_vage])
+                vpow = _float(parts[idx_vpow])
+                vval = _float(parts[idx_vval])
+                vwgt = _float(parts[idx_vwgt])
+                vseats = _int(parts[idx_vseats])
+                if (
+                    vage < 0
+                    or vseats < 1
+                    or not (_isfinite(vpow) and vpow >= 0.0)
+                    or not (_isfinite(vval) and vval > 0.0)
+                    or not (_isfinite(vwgt) and vwgt >= 0.0)
+                ):
+                    raise ValueError
+                vfuel = _intern(parts[idx_vfuel].strip())
+                vmake = _intern(parts[idx_vmake].strip())
+                vtype = _intern(parts[idx_vtype].strip())
+                vuse = _intern(parts[idx_vuse].strip())
+                if not (vfuel and vmake and vtype and vuse):
+                    raise ValueError
+                s_ycf = parts[idx_vycf].strip()
+                if s_ycf in _na:
+                    vycf: Optional[int] = None
+                else:
+                    vycf = _int(s_ycf)
+                    if vycf < 0:
+                        raise ValueError
+
+                mage = _int(parts[idx_mage])
+                if mage < _age_lo or mage > _age_hi:
+                    raise ValueError
+                s_yage = parts[idx_yage].strip()
+                s_yflg = parts[idx_yflg].strip()
+                if s_yage in _na and s_yflg == "0":
+                    drv = driver_cache.get((mage, False))
+                    if drv is None:
+                        drv = _new(DriverProfile)
+                        _set(drv, "driv_m_age", mage)
+                        _set(drv, "driv_y_age", None)
+                        _set(drv, "driv_y_add_flg", False)
+                        driver_cache[(mage, False)] = drv
+                elif s_yage in _na and s_yflg in _na:
+                    drv = driver_cache.get((mage, None))
+                    if drv is None:
+                        drv = _new(DriverProfile)
+                        _set(drv, "driv_m_age", mage)
+                        _set(drv, "driv_y_age", None)
+                        _set(drv, "driv_y_add_flg", None)
+                        driver_cache[(mage, None)] = drv
+                elif s_yflg == "1" and s_yage not in _na:
+                    yage = _int(s_yage)
+                    if yage < _age_lo or yage > _age_hi:
+                        raise ValueError
+                    drv = _new(DriverProfile)
+                    _set(drv, "driv_m_age", mage)
+                    _set(drv, "driv_y_age", yage)
+                    _set(drv, "driv_y_add_flg", True)
+                else:
+                    raise ValueError
+
+                pc_raw = _int(parts[idx_pc])
+                pc = pc_raw // 100 if pc_raw >= 1000 else pc_raw
+                if pc < _pc_lo or pc > _pc_hi:
+                    raise ValueError
+
+                if purpose != "train":
+                    out_md: Optional[ClaimOutcome] = None
+                    out_bi: Optional[ClaimOutcome] = None
+                else:
+                    s_nb_md = parts[idx_nb_md].strip()
+                    s_amt_md = parts[idx_amt_md].strip()
+                    if s_nb_md == "0" and (s_amt_md == "0" or s_amt_md == "0.0"):
+                        out_md = _zero
+                    elif s_nb_md in _na and s_amt_md in _na:
+                        out_md = None
+                    elif s_nb_md in _na or s_amt_md in _na:
+                        raise ValueError
+                    else:
+                        nb_md = _int(s_nb_md)
+                        amt_md = _float(s_amt_md)
+                        if nb_md < 0 or not _isfinite(amt_md) or amt_md < 0.0 or (nb_md == 0 and amt_md != 0.0):
+                            raise ValueError
+                        out_md = _new(ClaimOutcome)
+                        _set(out_md, "claim_number", nb_md)
+                        _set(out_md, "claim_amount", amt_md)
+
+                    s_nb_bi = parts[idx_nb_bi].strip()
+                    s_amt_bi = parts[idx_amt_bi].strip()
+                    if s_nb_bi == "0" and (s_amt_bi == "0" or s_amt_bi == "0.0"):
+                        out_bi = _zero
+                    elif s_nb_bi in _na and s_amt_bi in _na:
+                        out_bi = None
+                    elif s_nb_bi in _na or s_amt_bi in _na:
+                        raise ValueError
+                    else:
+                        nb_bi = _int(s_nb_bi)
+                        amt_bi = _float(s_amt_bi)
+                        if nb_bi < 0 or not _isfinite(amt_bi) or amt_bi < 0.0 or (nb_bi == 0 and amt_bi != 0.0):
+                            raise ValueError
+                        out_bi = _new(ClaimOutcome)
+                        _set(out_bi, "claim_number", nb_bi)
+                        _set(out_bi, "claim_amount", amt_bi)
+
+                veh = _new(VehicleSpec)
+                _set(veh, "veh_age", vage)
+                _set(veh, "veh_power", vpow)
+                _set(veh, "veh_value", vval)
+                _set(veh, "veh_weight", vwgt)
+                _set(veh, "veh_seats", vseats)
+                _set(veh, "veh_fuel", vfuel)
+                _set(veh, "veh_make", vmake)
+                _set(veh, "veh_type", vtype)
+                _set(veh, "veh_use", vuse)
+                _set(veh, "veh_years_claim_free", vycf)
+
+                rec = _new(PolicyRecord)
+                _set(rec, "policy_id", pid)
+                _set(rec, "purpose", purpose)
+                _set(rec, "admi_risk_year", yr)
+                _set(rec, "admi_risk_exposure", expo)
+                _set(rec, "cont_seniority", sen)
+                _set(rec, "vehicle", veh)
+                _set(rec, "driver", drv)
+                _set(rec, "geo_postcode_2digits", pc)
+                _set(rec, "outcome", out_md)
+                _set(rec, "outcome_bi", out_bi)
+            except ValueError:
+                try:
+                    rec = PolicyRecord.from_csv_row(dict(zip(header, parts)))
+                except DataQualityError as exc:
+                    raise type(exc)(f"{source}:{line}: {exc}") from exc
+
             first = seen.setdefault(rec.policy_id, line)
             if first != line:
                 raise DataQualityError(f"{source}:{line}: duplicate policy id {rec.policy_id} (first at line {first})")
             records.append(rec)
+
         if not records:
             raise EmptyDatasetError(f"{source}: no data rows")
-        return cls._from_trusted(records)
+        return cls._from_trusted(records, id_set=set(seen), check_rep=False)
 
     def add(self, record: PolicyRecord) -> None:
         """Ajoute une police à la fin du jeu de données.
@@ -359,6 +586,7 @@ class PolicyDataset:
         ds._positive_claim_indices = self._positive_claim_indices
         ds._col_cache = dict(self._col_cache)
         ds._overridden_cols = self._overridden_cols
+        ds._degenerate_cols = self._degenerate_cols
         return ds
 
     def _with_col_overrides(self, overrides: Mapping[str, np.ndarray]) -> "PolicyDataset":
@@ -481,7 +709,7 @@ class PolicyDataset:
         idx = self._get_positive_claim_indices()
         idx_list = idx.tolist()
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list], check_rep=False)
-        _slice_cached_columns(self, ds, idx_list)
+        _slice_cached_columns(self, ds, idx)
         return ds
 
     def subset_by_indices(self, indices: Sequence[int]) -> "PolicyDataset":
@@ -498,24 +726,28 @@ class PolicyDataset:
             IndexError: Si un indice est hors bornes.
             ValueError: Si des indices sont dupliqués.
         """
+        n = len(self._records)
         if isinstance(indices, np.ndarray):
             if indices.dtype.kind not in "iu":
                 raise TypeError(f"indices must be integers, got dtype {indices.dtype}")
-            idx_list = indices.ravel().tolist()
+            idx_arr = np.asarray(indices, dtype=np.int64).ravel()
+        elif isinstance(indices, range):
+            idx_arr = np.arange(indices.start, indices.stop, indices.step, dtype=np.int64)
         else:
             idx_list = []
             for i in indices:
                 if isinstance(i, (bool, np.bool_)):
                     raise TypeError("boolean indices are not supported")
                 idx_list.append(operator.index(i))
-        n = len(self._records)
-        bad = [i for i in idx_list if not 0 <= i < n]
-        if bad:
-            raise IndexError(f"indices out of range [0, {n}): {bad[:5]}")
-        if len(set(idx_list)) != len(idx_list):
+            idx_arr = np.asarray(idx_list, dtype=np.int64)
+        if idx_arr.size > 0 and (int(idx_arr.min()) < 0 or int(idx_arr.max()) >= n):
+            bad = idx_arr[(idx_arr < 0) | (idx_arr >= n)][:5].tolist()
+            raise IndexError(f"indices out of range [0, {n}): {bad}")
+        if idx_arr.size > 1 and np.unique(idx_arr).size != idx_arr.size:
             raise ValueError("indices must be unique")
+        idx_list = idx_arr.tolist()
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list], check_rep=False)
-        _slice_cached_columns(self, ds, idx_list)
+        _slice_cached_columns(self, ds, idx_arr)
         return ds
 
     def size(self) -> int:
@@ -579,24 +811,35 @@ class PolicyDataset:
 
     def degenerate_columns(self) -> frozenset[str]:
         """Identifie les variables explicatives dégénérées (toutes à 0, NA ou constantes)."""
+        if self._degenerate_cols is not None:
+            return self._degenerate_cols
         if len(self._records) == 0:
-            return frozenset(_EXPLANATORY_FEATURES)
+            result = frozenset(_EXPLANATORY_FEATURES)
+            self._degenerate_cols = result
+            return result
         deg: set[str] = set()
+        overridden = self._overridden_cols
         for col in _EXPLANATORY_FEATURES:
             arr = self.column_array(col)
             if arr.dtype.kind == "U":
-                tokens = {str(v).strip() for v in arr.tolist()}
-                if tokens <= {"", "NA", "0", "False"}:
+                if col in overridden:
+                    uniq = np.unique(arr)
+                    tokens = {str(v).strip() for v in uniq.tolist()}
+                    if tokens <= _DEGENERATE_STR_TOKEN_SET:
+                        deg.add(col)
+                elif bool(np.all(np.isin(arr, _DEGENERATE_STR_TOKENS))):
                     deg.add(col)
             else:
-                f_arr = arr.astype(np.float64)
+                f_arr = arr if arr.dtype == np.float64 else arr.astype(np.float64)
                 nan_mask = np.isnan(f_arr)
                 valid = f_arr[~nan_mask]
                 if valid.size == 0 or bool(np.all(valid == 0.0)):
                     deg.add(col)
                 elif (valid.size >= 2 or not nan_mask.any()) and float(np.ptp(valid)) == 0.0:
                     deg.add(col)
-        return frozenset(deg)
+        result = frozenset(deg)
+        self._degenerate_cols = result
+        return result
 
     def _build_column(self, extractor: Callable[[PolicyRecord], Any], kind: _Kind) -> np.ndarray:
         n = len(self._records)
@@ -616,6 +859,7 @@ class PolicyDataset:
         self._positive_claim_indices = None
         self._col_cache = {}
         self._overridden_cols = frozenset()
+        self._degenerate_cols = None
 
     def __getstate__(self) -> tuple[list[PolicyRecord], dict[str, np.ndarray], frozenset[str], int]:
         """Sérialise uniquement les enregistrements et les colonnes non reconstructibles en cache."""
@@ -631,6 +875,7 @@ class PolicyDataset:
         self._positive_claim_indices = None
         self._col_cache = {col: _freeze(np.array(arr, copy=False)) for col, arr in kept_cache.items()}
         self._overridden_cols = overridden_cols
+        self._degenerate_cols = None
         self._mod_count = mod_count
 
     def _rep_ok(self) -> bool:

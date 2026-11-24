@@ -33,7 +33,7 @@ from actuarial_pricing.modeling.base import LOG_EXPOSURE_TERM  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import cross_validate_model, prepare_cv_folds  # noqa: E402
-from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, _transformers  # noqa: E402
+from _common import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, _transformers  # noqa: E402
 
 CANDIDATE_INTERACTIONS = (
     ("driv_m_age", "flg_driv_m_age"),
@@ -203,7 +203,7 @@ def main() -> None:
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
-    prepared = train.copy()
+    prepared = train
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
     prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)
@@ -216,7 +216,7 @@ def main() -> None:
         model_key = "M_final" if name == "M_final" else f"GLM_{name}"
         cv = cached_cross_validate(
             model,
-            train.copy(),
+            train,
             cache_dir=cache_dir,
             model_key=model_key,
             n_splits=5,

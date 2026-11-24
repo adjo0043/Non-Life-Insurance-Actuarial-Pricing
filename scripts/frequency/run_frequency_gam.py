@@ -1,7 +1,7 @@
 """Compare le GLM de fréquence M_final à sa version GAM et trace les effets lissés.
 
 Usage :
-    python scripts/frequency/Run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
+    python scripts/frequency/run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
 
 Sorties : comparaison_glm_gam.csv et fig_gam_frequence_effets.png.
 """
@@ -34,7 +34,7 @@ from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  #
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import prepare_cv_folds  # noqa: E402
-from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, _transformers  # noqa: E402
+from _common import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, _transformers  # noqa: E402
 
 REFERENCES = {"s(driv_m_age)": 49.0, "s(veh_age)": 6.0, "s(cont_seniority)": 3.0}
 N_CLASSES = 12
@@ -123,7 +123,7 @@ def main() -> None:
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
-    prepared = train.copy()
+    prepared = train
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
     prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)

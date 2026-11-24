@@ -56,7 +56,7 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
     prepare_cv_folds,
 )
 from actuarial_pricing.preprocessing.transformers import UNSEEN_CATEGORY_TOKEN  # noqa: E402
-from run_frequency_rf import RF_FEATURES, _transformers  # noqa: E402
+from _common import RF_FEATURES, _transformers  # noqa: E402
 
 BI_AGE_BINS: tuple[tuple[float, float, str], ...] = (
     (18.0, 30.0, "[18, 30)"),
@@ -345,7 +345,7 @@ def _run_gam_bi_forward_screening(
             cand_diag = _model_diagnostics(cand_fitted, prepared_bi, y_bi)
             cand_cv, cand_oof, cand_fids = cached_cross_validate_with_oof(
                 cand_model,
-                train_bi.copy(),
+                train_bi,
                 cache_dir=cache_dir,
                 model_key=f"GAM_bi_fwd_{'_'.join(cand_vars)}",
                 n_splits=5,
@@ -686,7 +686,7 @@ def main() -> None:
     train_md, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
     train_bi = train_md.for_peril("bi")
 
-    prepared_bi = train_bi.copy()
+    prepared_bi = train_bi
     for tr in _transformers():
         prepared_bi = tr.fit(prepared_bi).transform_dataset(prepared_bi)
     prepared_folds = prepare_cv_folds(
@@ -719,7 +719,7 @@ def main() -> None:
         fitted[name] = model.fit(prepared_bi)
         cv, oof, fids = cached_cross_validate_with_oof(
             model,
-            train_bi.copy(),
+            train_bi,
             cache_dir=cache_dir,
             model_key=name,
             n_splits=5,
@@ -864,7 +864,7 @@ def main() -> None:
     print("Déviance OOF BI par exercice : " + " | ".join(f"{yr}: {dev:.6f}" for yr, dev in by_year.items()))
 
     champ_sig = build_cv_signature(
-        train_bi.copy(),
+        train_bi,
         specs[champion_name],
         _transformers(),
         n_splits=5,

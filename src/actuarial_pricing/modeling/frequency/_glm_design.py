@@ -251,28 +251,35 @@ def _normalize_numeric_bins(
     return MappingProxyType(normalized)
 
 
+def _bin_numeric_codes(
+    values: np.ndarray,
+    intervals: Sequence[tuple[float, float, str]],
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Associe chaque valeur numérique finie à l'indice de son intervalle ``(lo, hi, label)``."""
+    vals = np.asarray(values, dtype=np.float64)
+    n_int = len(intervals)
+    codes = np.full(vals.size, -1, dtype=np.int64)
+    for idx in range(n_int - 1, -1, -1):
+        lo, hi, _ = intervals[idx]
+        if idx == n_int - 1:
+            mask = (vals >= lo) & (vals <= hi)
+        else:
+            mask = (vals >= lo) & (vals < hi)
+        codes[mask] = idx
+    unmatched = codes < 0
+    if bool(np.any(unmatched)):
+        first_lo = intervals[0][0]
+        codes[unmatched] = np.where(vals[unmatched] < first_lo, 0, n_int - 1)
+    return tuple(lbl for _, _, lbl in intervals), codes
+
+
 def _bin_numeric_values(
     values: np.ndarray,
     intervals: Sequence[tuple[float, float, str]],
-) -> list[str]:
+) -> np.ndarray:
     """Discrétise un vecteur numérique fini selon les intervalles ``(lo, hi, label)``."""
-    out: list[str] = []
-    n_int = len(intervals)
-    for v in values.tolist():
-        fv = float(v)
-        matched: Optional[str] = None
-        for idx, (lo, hi, lbl) in enumerate(intervals):
-            if idx == n_int - 1:
-                if lo <= fv <= hi:
-                    matched = lbl
-                    break
-            elif lo <= fv < hi:
-                matched = lbl
-                break
-        if matched is None:
-            matched = intervals[0][2] if fv < intervals[0][0] else intervals[-1][2]
-        out.append(matched)
-    return out
+    labels, codes = _bin_numeric_codes(values, intervals)
+    return np.asarray(labels, dtype=object)[codes]
 
 
 def _is_non_degenerate_binary(vec: np.ndarray) -> bool:
@@ -280,34 +287,88 @@ def _is_non_degenerate_binary(vec: np.ndarray) -> bool:
     return bool(vec.size > 0 and np.any(vec == 1.0) and np.any(vec == 0.0))
 
 
-def _level_totals(str_vals: Sequence[str], exposures: np.ndarray) -> tuple[dict[str, float], dict[str, int]]:
+def _level_totals(str_vals: Sequence[str] | np.ndarray, exposures: np.ndarray) -> tuple[dict[str, float], dict[str, int]]:
     """Calcule l'exposition cumulée et l'effectif de chaque modalité."""
-    exp_by_lvl: dict[str, float] = {}
-    cnt_by_lvl: dict[str, int] = {}
-    for val, exp in zip(str_vals, exposures.tolist()):
-        exp_by_lvl[val] = exp_by_lvl.get(val, 0.0) + float(exp)
-        cnt_by_lvl[val] = cnt_by_lvl.get(val, 0) + 1
+    vals = np.asarray(str_vals, dtype=object)
+    if vals.size == 0:
+        return {}, {}
+    uniq, inv = np.unique(vals, return_inverse=True)
+    exp_sums = np.bincount(inv, weights=exposures, minlength=uniq.size)
+    cnt_sums = np.bincount(inv, minlength=uniq.size)
+    exp_by_lvl = {str(lvl): float(e) for lvl, e in zip(uniq.tolist(), exp_sums.tolist())}
+    cnt_by_lvl = {str(lvl): int(c) for lvl, c in zip(uniq.tolist(), cnt_sums.tolist())}
     return exp_by_lvl, cnt_by_lvl
 
 
-def _format_categorical_values(col: str, dataset: PolicyDataset, effective_years: np.ndarray) -> list[str]:
-    """Convertit les valeurs d'une colonne catégorielle en liste de modalités textuelles."""
+def _totals_from_code_labels(
+    code_labels: Sequence[str],
+    raw_exp: np.ndarray,
+    raw_cnt: np.ndarray,
+) -> tuple[dict[str, float], dict[str, int]]:
+    """Agrège expositions et effectifs déjà bincountés après regroupement des modalités."""
+    exp_by_lvl: dict[str, float] = {}
+    cnt_by_lvl: dict[str, int] = {}
+    for lbl, e, c in zip(code_labels, raw_exp.tolist(), raw_cnt.tolist()):
+        if c > 0:
+            exp_by_lvl[lbl] = exp_by_lvl.get(lbl, 0.0) + float(e)
+            cnt_by_lvl[lbl] = cnt_by_lvl.get(lbl, 0) + int(c)
+    return exp_by_lvl, cnt_by_lvl
+
+
+def _categorical_codes_and_levels(
+    col: str,
+    dataset: PolicyDataset,
+    effective_years: np.ndarray,
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Renvoie ``(modalités_uniques, codes_lignes)`` pour une colonne catégorielle."""
     if col == "admi_risk_year":
-        return [str(int(yr)) for yr in effective_years.tolist()]
+        uniq_y, inv = np.unique(effective_years, return_inverse=True)
+        return tuple(str(int(yr)) for yr in uniq_y.tolist()), inv
     arr = dataset.column_array(col)
+    if arr.size == 0:
+        return (), np.empty(0, dtype=np.int64)
     if col == "driv_y_add_flg":
-        out: list[str] = []
-        for val in arr.tolist():
-            if math.isnan(float(val)):
-                out.append("Missing")
-            elif float(val) == 1.0:
-                out.append("1")
-            else:
-                out.append("0")
-        return out
+        is_nan = np.isnan(arr)
+        codes = np.where(is_nan, 2, np.where(arr == 1.0, 1, 0))
+        all_labels = ("0", "1", "Missing")
+        present = np.flatnonzero(np.bincount(codes, minlength=3) > 0)
+        if present.size == 3:
+            return all_labels, codes
+        remap = np.empty(3, dtype=np.int64)
+        remap[present] = np.arange(present.size, dtype=np.int64)
+        return tuple(all_labels[i] for i in present.tolist()), remap[codes]
     if col in ("veh_seats", "geo_postcode_2digits"):
-        return ["Missing" if math.isnan(float(v)) else str(int(round(float(v)))) for v in arr.tolist()]
-    return [str(v) for v in arr.tolist()]
+        uniq_v, inv = np.unique(arr, return_inverse=True)
+        labels = tuple(
+            "Missing" if math.isnan(float(v)) else str(int(round(float(v))))
+            for v in uniq_v.tolist()
+        )
+        if len(set(labels)) == len(labels):
+            return labels, inv
+        u_arr, u_inv = np.unique(np.asarray(labels, dtype=object), return_inverse=True)
+        return tuple(str(x) for x in u_arr.tolist()), u_inv[inv]
+    if arr.dtype.kind == "U":
+        uniq_s, inv = np.unique(arr, return_inverse=True)
+        return tuple(uniq_s.tolist()), inv
+    uniq_o, inv = np.unique(np.asarray(arr, dtype=object), return_inverse=True)
+    return tuple(str(v) for v in uniq_o.tolist()), inv
+
+
+def _format_categorical_values(col: str, dataset: PolicyDataset, effective_years: np.ndarray) -> np.ndarray:
+    """Convertit les valeurs d'une colonne catégorielle en tableau de modalités textuelles."""
+    labels, codes = _categorical_codes_and_levels(col, dataset, effective_years)
+    return np.asarray(labels, dtype=object)[codes]
+
+
+def _indicator_for_level(code_arr: np.ndarray, row_codes: np.ndarray, level: str, n_rows: int) -> np.ndarray:
+    """Construit la colonne indicatrice 0/1 d'une modalité à partir de la table des codes."""
+    matching = np.flatnonzero(code_arr == level)
+    if matching.size == 1:
+        return (row_codes == int(matching[0])).astype(np.float64)
+    if matching.size > 1:
+        lut = code_arr == level
+        return lut[row_codes].astype(np.float64)
+    return np.zeros(n_rows, dtype=np.float64)
 
 
 def _encode_non_categorical_column(
@@ -506,14 +567,20 @@ def build_glm_design_matrix_fit(
                 raw_num = prepared_dataset.column_array(col)
                 med_val = float(numeric_medians.get(col, 0.0))
                 filled_num = np.where(np.isnan(raw_num), med_val, raw_num).astype(np.float64)
-                str_vals = _bin_numeric_values(filled_num, bins_spec[col])
+                orig_labels, row_codes = _bin_numeric_codes(filled_num, bins_spec[col])
+                code_labels = list(orig_labels)
             else:
-                str_vals = _format_categorical_values(col, prepared_dataset, raw_years)
+                orig_labels, row_codes = _categorical_codes_and_levels(col, prepared_dataset, raw_years)
                 col_group_map = groups_spec.get(col)
-                if col_group_map is not None:
-                    str_vals = [col_group_map.get(v, v) for v in str_vals]
+                code_labels = (
+                    [col_group_map.get(v, v) for v in orig_labels]
+                    if col_group_map is not None
+                    else list(orig_labels)
+                )
 
-            exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
+            raw_exp = np.bincount(row_codes, weights=exposures, minlength=len(code_labels))
+            raw_cnt = np.bincount(row_codes, minlength=len(code_labels))
+            exp_by_lvl, cnt_by_lvl = _totals_from_code_labels(code_labels, raw_exp, raw_cnt)
             kept_levels = None if is_binned_num else kept_spec.get(col)
 
             rare_set: set[str] = set()
@@ -528,8 +595,8 @@ def build_glm_design_matrix_fit(
                     if exp_sum < min_category_exposure:
                         rare_set.add(lvl)
             if rare_set:
-                str_vals = [_RARE_LEVEL_TOKEN if v in rare_set else v for v in str_vals]
-                exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
+                code_labels = [_RARE_LEVEL_TOKEN if v in rare_set else v for v in code_labels]
+                exp_by_lvl, cnt_by_lvl = _totals_from_code_labels(code_labels, raw_exp, raw_cnt)
 
             # Regroupement des modalités non significatives dans la modalité de référence :
             # seules les modalités conservées restent distinctes, les autres sont fusionnées
@@ -541,8 +608,8 @@ def build_glm_design_matrix_fit(
                 if non_kept:
                     merged_base = max(non_kept, key=lambda k: (exp_by_lvl[k], cnt_by_lvl[k], k))
                     present_kept = frozenset(lvl for lvl in exp_by_lvl if lvl in kept_set)
-                    str_vals = [v if v in present_kept else merged_base for v in str_vals]
-                    exp_by_lvl, cnt_by_lvl = _level_totals(str_vals, exposures)
+                    code_labels = [v if v in present_kept else merged_base for v in code_labels]
+                    exp_by_lvl, cnt_by_lvl = _totals_from_code_labels(code_labels, raw_exp, raw_cnt)
                     merged_category_levels[col] = (merged_base, present_kept)
 
             if merged_base is not None:
@@ -565,9 +632,9 @@ def build_glm_design_matrix_fit(
             non_base_levels[col] = other_lvls
             rare_grouped_levels[col] = frozenset(rare_set)
 
-            vals_arr = np.asarray(str_vals, dtype=object)
+            code_arr = np.asarray(code_labels, dtype=object)
             for lvl in other_lvls:
-                ind = np.where(vals_arr == lvl, 1.0, 0.0).astype(np.float64)
+                ind = _indicator_for_level(code_arr, row_codes, lvl, n)
                 t_name = f"{col}[T.{lvl}]"
                 columns.append(ind)
                 term_names.append(t_name)
@@ -700,26 +767,30 @@ def build_glm_design_matrix_predict(
                 raw_num = dataset.column_array(col)
                 med_val = float(numeric_medians.get(col, 0.0))
                 filled_num = np.where(np.isnan(raw_num), med_val, raw_num).astype(np.float64)
-                str_vals = _bin_numeric_values(filled_num, bins_spec[col])
+                orig_labels, row_codes = _bin_numeric_codes(filled_num, bins_spec[col])
+                code_labels = list(orig_labels)
             else:
-                str_vals = _format_categorical_values(col, dataset, effective_years)
+                orig_labels, row_codes = _categorical_codes_and_levels(col, dataset, effective_years)
                 col_group_map = groups_spec.get(col)
-                if col_group_map is not None:
-                    str_vals = [col_group_map.get(v, v) for v in str_vals]
+                code_labels = (
+                    [col_group_map.get(v, v) for v in orig_labels]
+                    if col_group_map is not None
+                    else list(orig_labels)
+                )
                 rare_set = rare_grouped_levels.get(col, frozenset())
                 known_lvls = frozenset(non_base_levels.get(col, ())) | {base_levels[col]}
                 has_rare_bucket = _RARE_LEVEL_TOKEN in known_lvls
                 if rare_set or has_rare_bucket:
-                    str_vals = [
+                    code_labels = [
                         _RARE_LEVEL_TOKEN if (v in rare_set or (has_rare_bucket and v not in known_lvls)) else v
-                        for v in str_vals
+                        for v in code_labels
                     ]
                 if col in merged_category_levels:
                     merged_base, present_kept = merged_category_levels[col]
-                    str_vals = [v if v in present_kept else merged_base for v in str_vals]
-            vals_arr = np.asarray(str_vals, dtype=object)
+                    code_labels = [v if v in present_kept else merged_base for v in code_labels]
+            code_arr = np.asarray(code_labels, dtype=object)
             for lvl in non_base_levels.get(col, ()):
-                ind = np.where(vals_arr == lvl, 1.0, 0.0).astype(np.float64)
+                ind = _indicator_for_level(code_arr, row_codes, lvl, n)
                 t_name = f"{col}[T.{lvl}]"
                 columns.append(ind)
                 encoded_columns_by_name[t_name] = ind

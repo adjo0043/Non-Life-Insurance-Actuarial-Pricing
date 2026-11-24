@@ -44,7 +44,8 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
     cross_validate_frequency_with_oof,
     prepare_cv_folds,
 )
-from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _plot_pdp, _transformers  # noqa: E402
+from _common import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _transformers  # noqa: E402
+from run_frequency_rf import _plot_pdp  # noqa: E402
 
 ARCHITECTURES: tuple[tuple[int, ...], ...] = ((5,), (10,), (20,), (10, 5), (20, 10))
 L2_GRID: tuple[float, ...] = (0.0, 1e-4)

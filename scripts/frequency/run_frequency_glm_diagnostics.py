@@ -737,7 +737,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default=str(PROJECT_ROOT / "Data" / "sample_auto_ulb.csv"))
     parser.add_argument("--outdir", "-o", default=str(PROJECT_ROOT / "outputs" / "frequence_glm"))
-    args, _ = parser.parse_known_args()
+    args = parser.parse_args()
 
     csv_path = Path(args.input)
     out_dir = Path(args.outdir)
@@ -756,7 +756,7 @@ def main() -> None:
 
     # Prétraitement sans fuite de données calibré uniquement sur train_ds (chaîne standard unifiée à 5 étapes)
     fitted_transformers = []
-    train_ds = raw_train_ds.copy()
+    train_ds = raw_train_ds
     for tr in _transformers():
         ftr = tr.fit(train_ds)
         fitted_transformers.append(ftr)
@@ -820,7 +820,7 @@ def main() -> None:
         if code == "M_final":
             cv_report, m_final_oof, _ = cached_cross_validate_with_oof(
                 spec,
-                raw_train_ds.copy(),
+                raw_train_ds,
                 cache_dir=cache_dir,
                 model_key=model_key,
                 n_splits=5,
@@ -831,7 +831,7 @@ def main() -> None:
         else:
             cv_report = cached_cross_validate(
                 spec,
-                raw_train_ds.copy(),
+                raw_train_ds,
                 cache_dir=cache_dir,
                 model_key=model_key,
                 n_splits=5,

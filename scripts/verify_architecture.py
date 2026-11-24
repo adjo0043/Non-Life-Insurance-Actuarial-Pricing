@@ -118,7 +118,13 @@ def ensure_train_and_game_splits(
     if game_ds.size() == 0:
         n_game = max(1, train_ds.size() // 10)
         synthetic_game_records = [
-            dataclasses.replace(train_ds[i], policy_id=train_ds[i].policy_id + 90_000_000, purpose="game", outcome=None)
+            dataclasses.replace(
+                train_ds[i],
+                policy_id=train_ds[i].policy_id + 90_000_000,
+                purpose="game",
+                outcome=None,
+                outcome_bi=None,
+            )
             for i in range(n_game)
         ]
         game_ds = PolicyDataset(synthetic_game_records)

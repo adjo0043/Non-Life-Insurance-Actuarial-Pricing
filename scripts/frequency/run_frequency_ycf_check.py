@@ -29,18 +29,19 @@ from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  #
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import cached_cross_validate, resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import cross_validate_model, prepare_cv_folds  # noqa: E402
-from run_frequency_gbm import BAG_FRACTION, LEARNING_RATE, MAX_TREES, PATIENCE  # noqa: E402
-from run_frequency_nn import COMMON, N_NETWORKS  # noqa: E402
-from run_frequency_rf import (  # noqa: E402
+from _common import (  # noqa: E402
     INTERACTIONS,
     M_FINAL_FEATURES,
     M_FINAL_KEPT_LEVELS,
     PHASE,
     RF_FEATURES,
     RF_FEATURES_WITH_YCF,
-    _rf,
     _transformers,
+    best_from_grid_csv,
 )
+from run_frequency_gbm import BAG_FRACTION, LEARNING_RATE, MAX_TREES, PATIENCE  # noqa: E402
+from run_frequency_nn import COMMON, N_NETWORKS  # noqa: E402
+from run_frequency_rf import _rf  # noqa: E402
 
 M_FINAL_FEATURES_WITH_YCF: tuple[str, ...] = M_FINAL_FEATURES
 M_FINAL_FEATURES_NO_YCF: tuple[str, ...] = tuple(f for f in M_FINAL_FEATURES if f != "veh_years_claim_free")
@@ -48,11 +49,7 @@ M_FINAL_FEATURES_NO_YCF: tuple[str, ...] = tuple(f for f in M_FINAL_FEATURES if 
 
 def _best_row(path: str, score: str, defaults: dict[str, object]) -> dict[str, object]:
     """Renvoie la ligne optimale d'une grille CSV si elle existe, sinon les réglages par défaut."""
-    if not os.path.exists(path):
-        return dict(defaults)
-    grid = pd.read_csv(path, sep=";", encoding="utf-8")
-    best = grid.loc[grid[score].idxmin()]
-    return {k: best[k] for k in defaults}
+    return best_from_grid_csv(path, tuple(defaults), score, defaults, announce=False)
 
 
 def _models(glm_features: tuple[str, ...], tree_features: tuple[str, ...], outputs: str, seed: int) -> dict:

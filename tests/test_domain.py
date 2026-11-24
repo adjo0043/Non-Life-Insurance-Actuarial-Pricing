@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import dataclasses
+import io
 import math
 from pathlib import Path
 
@@ -406,8 +408,8 @@ def test_mutation_invalidates_caches_and_iterators(ds):
 
 # ------------------------------------------------------------ base complète --
 @pytest.mark.skipif(not DATA.exists(), reason="Data/sample_auto_ulb.csv non disponible")
-def test_full_database_loads():
-    ds = PolicyDataset.from_csv_file(DATA)
+def test_full_database_loads(full_dataset: PolicyDataset):
+    ds = full_dataset
     assert len(ds) == 170_318
     train, game = ds.split_by_purpose()
     assert (len(train), len(game)) == (127_745, 42_573)
@@ -418,3 +420,27 @@ def test_full_database_loads():
     assert ds.column_array("admi_risk_exposure").max() <= 1.01
     postcodes = ds.column_array("geo_postcode_2digits")
     assert postcodes.min() >= 10 and postcodes.max() <= 99
+
+
+def test_fast_csv_loader_matches_record_parser():
+    """Vérifie l'équivalence exacte entre le lecteur rapide de PolicyDataset et PolicyRecord.from_csv_row."""
+    extra_row = (
+        " 2022 ; 1.0 ; 0 ; 0 ; 0 ; 0.0 ; 0 ; 2 ; 75.0 ; 22000.0 ; 1350 ; 4 ; 42 ; NA ; 0 ;"
+        " petrol ; renault ; 5 ; car ; personal ; 6000 ; 999999 ; train ;"
+        " 444.860.264 ; 5.041.627.584 ; Région wallonne ; Hainaut ; Charleroi"
+    )
+    csv_text = "\n".join([HEADER, *ROWS, extra_row])
+    ds_loaded = PolicyDataset.from_csv_text(csv_text)
+
+    reader = csv.DictReader(io.StringIO(csv_text), delimiter=";")
+    expected = [PolicyRecord.from_csv_row(row) for row in reader]
+    assert list(ds_loaded) == expected
+    assert ds_loaded._rep_ok()
+
+    # Vérifie le maintien exact des diagnostics de ligne sur données invalides et doublons
+    with pytest.raises(DataQualityError, match=r"<text>:3: duplicate policy id 3093186 \(first at line 2\)"):
+        PolicyDataset.from_csv_text("\n".join([HEADER, ROWS[0], ROWS[0]]))
+    bad_partial = ROWS[0].split(";")
+    bad_partial[5] = "NA"
+    with pytest.raises(DataQualityError, match=r"<text>:2: policy id=3093186: partially missing claim block"):
+        PolicyDataset.from_csv_text("\n".join([HEADER, ";".join(bad_partial)]))

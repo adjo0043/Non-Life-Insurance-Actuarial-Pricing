@@ -285,20 +285,21 @@ Pour accélérer la réexécution des scripts et partager les vecteurs OOF avec 
 - **Scripts de sévérité (`scripts/severity/`)** :
   - `run_severity_threshold.py` : analyse EVT complète du péril `TPL_MD` (excès moyen empirique, estimateur de Hill, stabilité des paramètres GPD et QQ-plot au seuil retenu).
 - **Scripts de fréquence (`scripts/frequency/`)** :
-  - `run_all_frequency.py` : orchestrateur exécutant séquentiellement les 12 scripts du pipeline de fréquence (avec `--jobs`, `--skip-interpretation` et `--continue-on-error`) :
+  - `_common.py` : constantes tarifaires partagées (`M_FINAL_FEATURES`, `RF_FEATURES`, `PDP_TERMS`), chaîne standard de transformateurs (`_transformers`) et lecture uniforme des grilles (`best_from_grid_csv`).
+  - `run_all_frequency.py` : orchestrateur exécutant séquentiellement les étapes du pipeline de fréquence (avec `--jobs`, `--skip-interpretation` et `--continue-on-error`) :
     1. `run_frequency_glm_phases.py` : spécifications GLM par phases (`M1` à `M_final`), tests emboîtés, comparaison exposition offset vs libre, surdispersion et VIF.
     2. `run_frequency_glm_diagnostics.py` : sélection séquentielle, relativités, résidus, calibration OOF et diagnostics de `M_final`.
-    3. `Run_frequency_gam.py` : comparaison `M_final (GLM)` vs `GAM_final` et tracé des effets lissés.
+    3. `run_frequency_gam.py` : comparaison `M_final (GLM)` vs `GAM_final` et tracé des effets lissés.
     4. `run_frequency_rf.py` : calibration hors sac, validation croisée top-5 et importance/dépendances partielles de la forêt aléatoire.
     5. `run_frequency_gbm.py` : grille en validation croisée, trajectoire d'apprentissage et influence relative du GBM.
     6. `run_frequency_nn.py` : grille en validation croisée (accélérée par `fit_epoch_checkpoints`) et trajectoires du réseau de neurones.
     7. `run_frequency_ycf_check.py` : comparaison des 5 familles (GLM, GAM, Forêt, GBM, Réseau) avec et sans `veh_years_claim_free`.
-    8. `run_frequency_gam2_checks.py` : vérifications pas à pas de `GAM_2` (dont `s(driv_m_age, by=flg_driv_m_age)`).
+    8. `run_frequency_gam2_checks.py` : vérifications pas à pas de `GAM_2` (retrait de `veh_years_claim_free`, interaction `flg_missing_ycf` x exercice et plafonnement de `cont_seniority` à 20 ans).
     9. `run_frequency_bi.py` : modélisation de la fréquence corporelle (**BI**) via `for_peril("bi")` : GLM hiérarchiques (`BI_0` à `BI_4`, `BI_2_year`), `GAM_bi` avec criblage forward encadré (`GAM_bi_ext`) et challengers ML régularisés (`RF_bi`, `GBM_bi`, `NN_bi`), sélection du champion BI et sauvegarde du cache `BI_champion`.
     10. `run_frequency_summary.py` : synthèse consolidée du tournoi MD depuis `.cache_oof/` (`benchmark_frequence_md.csv`, `stabilite_annuelle_oof.csv`, `calibration_deciles_oof.csv`).
-    11. `run_frequency_interpretation.py` : dépendances partielles, importance par permutation en validation croisée et courbes réel/attendu des modèles MD conservés.
-    12. `run_game_audit.py` : prédiction sur `game` et contrôles de cohérence multi-critères pour `--peril md` (choix du `--model`) ou `--peril bi` (résolution automatique du champion BI).
+    11. `run_frequency_interpretation.py` : dépendances partielles, importance par permutation en validation croisée (`--jobs`) et courbes réel/attendu des modèles MD conservés.
+    12. `run_game_audit.py` : prédiction sur `game` et contrôles de cohérence multi-critères pour `--peril md` (choix du `--model`) et `--peril bi` (résolution automatique du champion BI).
 - **Vérification de bout en bout** :
   - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
 - **Suite de tests automatisés (`tests/`)** :
-  - Exécutée via `pytest` (8 modules de tests + `conftest.py`, 116 tests au total) : `test_domain.py`, `test_preprocessing_analytics.py`, `test_modeling.py`, `Test_gam_frequency.py`, `Test_random_forest.py`, `test_pricing.py`, `test_architecture_contracts.py` et `test_speedup_equivalences.py` (vérifiant l'équivalence numérique et la non-régression des optimisations : `prepare_cv_folds`, signatures et isolation du cache OOF, propagation de colonnes, checkpoints NN, sélection $\lambda$ GAM, RF et GBM).
+  - Exécutée via `pytest` (8 modules de tests + `conftest.py`) : `test_domain.py`, `test_preprocessing_analytics.py`, `test_modeling.py`, `test_gam_frequency.py`, `test_random_forest.py`, `test_pricing.py`, `test_architecture_contracts.py` et `test_speedup_equivalences.py` (vérifiant l'équivalence numérique et la non-régression des optimisations : `prepare_cv_folds`, signatures et isolation du cache OOF, propagation de colonnes, checkpoints NN, sélection $\lambda$ GAM, RF et GBM).

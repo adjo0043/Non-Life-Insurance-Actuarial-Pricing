@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Optional
@@ -16,10 +17,19 @@ import statsmodels.api as sm
 
 def _scaled_rank(x: np.ndarray) -> int:
     """Rang de la matrice de design, chaque colonne non nulle étant ramenée à une norme de 1."""
-    norms = np.linalg.norm(x, axis=0)
-    x_norm = x / np.where(norms > 0.0, norms, 1.0)
-    if x_norm.size == 0:
+    if x.size == 0:
         return 0
+    norms = np.linalg.norm(x, axis=0)
+    nonzero = norms > 0.0
+    if not np.any(nonzero):
+        return 0
+    if x.shape[0] > 2 * x.shape[1] and bool(np.all(nonzero)):
+        inv_norms = 1.0 / norms
+        gram = (x.T @ x) * np.outer(inv_norms, inv_norms)
+        evals = np.linalg.eigvalsh(gram)
+        if evals.size and evals[-1] > 0.0 and evals[0] > 1e-10 * evals[-1]:
+            return int(x.shape[1])
+    x_norm = x / np.where(nonzero, norms, 1.0)
     if x_norm.shape[0] > 2 * x_norm.shape[1]:
         r = np.linalg.qr(x_norm, mode="r")
         s = np.linalg.svd(r, compute_uv=False)
@@ -84,23 +94,25 @@ def _fit_penalized_poisson_irls(
     if total_y > 0.0 and total_exp > 0.0:
         beta[0] = math.log(max(total_y / total_exp, 1e-8))
 
-    pen_diag = np.full(p, max(float(l2_penalty), 1e-5), dtype=np.float64)
+    pen_val = float(l2_penalty) if l2_penalty > 0.0 else 1e-5
+    pen_diag = np.full(p, pen_val, dtype=np.float64)
     pen_diag[0] = 0.0
-    P = np.diag(pen_diag)
+    diag_idx = np.diag_indices(p)
 
     def _objective(b: np.ndarray) -> float:
         eta_loc = np.clip(X @ b + offset, -25.0, 25.0)
         mu_loc = np.exp(eta_loc)
         ll = float(np.sum(y * eta_loc - mu_loc))
-        pen = 0.5 * float(b @ (P @ b))
+        pen = 0.5 * float(np.dot(pen_diag, b * b))
         return -ll + pen
 
     obj_curr = _objective(beta)
     for _ in range(max(max_iter, 25)):
         eta = np.clip(X @ beta + offset, -25.0, 25.0)
         mu = np.exp(eta)
-        grad = X.T @ (y - mu) - (P @ beta)
-        H = (X.T * mu) @ X + P
+        grad = X.T @ (y - mu) - pen_diag * beta
+        H = (X.T * mu) @ X
+        H[diag_idx] += pen_diag
         try:
             step = np.linalg.solve(H, grad)
         except np.linalg.LinAlgError:
@@ -120,7 +132,8 @@ def _fit_penalized_poisson_irls(
 
     eta_final = np.clip(X @ beta + offset, -25.0, 25.0)
     mu_final = np.maximum(np.exp(eta_final), 1e-12)
-    info_mat = (X.T * mu_final) @ X + P
+    info_mat = (X.T * mu_final) @ X
+    info_mat[diag_idx] += pen_diag
     try:
         cov_poisson = np.linalg.inv(info_mat)
     except np.linalg.LinAlgError:
@@ -153,7 +166,8 @@ def fit_poisson_glm_backend(
     solver_used = "penalized_irls_fallback"
 
     # Ajustement via statsmodels.api.GLM lorsque le problème est non pénalisé et de plein rang
-    if alpha == 0.0 and n > p and _scaled_rank(X) == p:
+    rank_x = _scaled_rank(X) if (alpha == 0.0 and n > p) else p
+    if alpha == 0.0 and n > p and rank_x == p:
         try:
             glm_mod = sm.GLM(
                 y,
@@ -180,15 +194,22 @@ def fit_poisson_glm_backend(
 
     # Repli numérique robuste (IRLS avec régularisation L2 légère)
     if beta is None or se_poisson is None:
+        fallback_l2 = float(alpha) if alpha > 0.0 else 1e-5
         beta, se_poisson = _fit_penalized_poisson_irls(
             X,
             y,
             offset,
-            l2_penalty=max(alpha, 1e-5),
+            l2_penalty=fallback_l2,
             max_iter=max_iter,
             tol=tol,
         )
         solver_used = "penalized_irls_fallback"
+        if alpha == 0.0:
+            warnings.warn(
+                "Matrice de design de rang déficient ou non-convergence IRLS : repli sur IRLS pénalisé L2.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     eta_hat = np.clip(X @ beta + offset, -30.0, 30.0)
     mu_hat = np.clip(np.exp(eta_hat), 1e-12, None)
@@ -217,8 +238,9 @@ def fit_poisson_glm_backend(
         else 0.0
     )
 
-    df_model = int(max(p - 1, 0))
-    df_resid = int(max(n - p, 1))
+    eff_p = rank_x if (alpha == 0.0 and solver_used == "penalized_irls_fallback" and rank_x < p) else p
+    df_model = int(max(eff_p - 1, 0))
+    df_resid = int(max(n - eff_p, 1))
     phi_pearson = float(np.sum(((y - mu_hat) ** 2) / mu_hat) / df_resid)
     aic = float(-2.0 * log_likelihood + 2.0 * p)
     aicc = compute_aicc(aic, float(p), float(n))

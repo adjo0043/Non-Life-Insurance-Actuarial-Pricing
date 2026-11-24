@@ -29,7 +29,7 @@ from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
 from actuarial_pricing.modeling.frequency.baseline import BaselineExposureFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached_oof_cv  # noqa: E402
 from actuarial_pricing.modeling.validation import oof_calibration_table, oof_deviance_by_year  # noqa: E402
-from run_frequency_rf import _transformers  # noqa: E402
+from _common import _transformers  # noqa: E402
 from run_game_audit import OOF_CACHE_KEYS, _models as _kept_models  # noqa: E402
 
 TOURNAMENT_ORDER: tuple[str, ...] = ("M0", "GLM", "GAM_final", "GAM_2", "Forêt", "GBM", "Réseau")
@@ -76,7 +76,7 @@ def main() -> None:
     loaded: list[tuple[str, Any, np.ndarray]] = []
     for name, model, transformers, candidate_keys, ignore_hp in _tournament_entries(args.seed, outputs_root):
         sig = build_cv_signature(
-            train.copy(),
+            train,
             model,
             transformers,
             n_splits=5,

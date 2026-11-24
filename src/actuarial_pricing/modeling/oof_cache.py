@@ -59,8 +59,7 @@ def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
     """Empreinte SHA-256 déterministe du jeu de données (polices, cibles, variables et indicateurs en cache)."""
     h = hashlib.sha256()
     h.update(f"n={dataset.size()};".encode("utf-8"))
-    ids = "\n".join(str(v) for v in dataset.column_array("id").tolist()).encode("utf-8")
-    h.update(ids)
+    h.update(np.ascontiguousarray(dataset.column_array("id"), dtype=np.int64).tobytes())
     for col in ("claim_number", "admi_risk_exposure", "admi_risk_year"):
         h.update(np.ascontiguousarray(dataset.column_array(col)).tobytes())
     available = set(PolicyDataset.available_columns())
@@ -68,7 +67,10 @@ def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
         if col in available:
             h.update(f"|col:{col}:".encode("utf-8"))
             arr = dataset.column_array(col)
-            if arr.dtype.kind in "UO":
+            if arr.dtype.kind == "U":
+                h.update(str(arr.dtype).encode("utf-8"))
+                h.update(np.ascontiguousarray(arr).tobytes())
+            elif arr.dtype.kind == "O":
                 h.update("\n".join(str(v) for v in arr.tolist()).encode("utf-8"))
             else:
                 h.update(np.ascontiguousarray(arr).tobytes())
@@ -86,22 +88,31 @@ def _transformer_spec(tr: FeatureTransformer) -> dict[str, Any]:
     return {"class": f"{type(tr).__module__}.{type(tr).__qualname__}", "repr": repr(tr)}
 
 
-def _model_spec(model: ActuarialModel, *, ignore_hyperparams: frozenset[str] = frozenset()) -> dict[str, Any]:
+def _model_spec(
+    model: ActuarialModel,
+    *,
+    ignore_hyperparams: frozenset[str] = frozenset(),
+    dataset: Optional[PolicyDataset] = None,
+) -> dict[str, Any]:
     """Décrit un modèle par sa classe, sa phase, ses variables, ses options de base et ses hyperparamètres."""
     hp = {k: v for k, v in model.hyperparameters.items() if k not in ignore_hyperparams}
+    base_entry: Optional[dict[str, Any]] = None
+    if model.base_model is not None:
+        base_entry = {
+            "spec": _model_spec(model.base_model, ignore_hyperparams=ignore_hyperparams, dataset=dataset),
+            "training_years": sorted(int(y) for y in model.base_model.training_years),
+            "repr": repr(model.base_model),
+        }
+        if dataset is not None and model.base_model.is_fitted:
+            base_offset = np.ascontiguousarray(model._base_log_offset(dataset), dtype=np.float64)
+            base_entry["offset_digest"] = hashlib.sha256(base_offset.tobytes()).hexdigest()
     spec: dict[str, Any] = {
         "class": f"{type(model).__module__}.{type(model).__qualname__}",
         "phase": model.phase.name,
         "features": list(model.features),
         "include_risk_year": bool(model.include_risk_year),
         "reference_prediction_year": int(model.reference_prediction_year),
-        "base_model": None
-        if model.base_model is None
-        else {
-            "spec": _model_spec(model.base_model, ignore_hyperparams=ignore_hyperparams),
-            "training_years": sorted(int(y) for y in model.base_model.training_years),
-            "repr": repr(model.base_model),
-        },
+        "base_model": base_entry,
         "hyperparameters": _canonicalize(hp),
     }
     if isinstance(model, FrequencyModel):
@@ -114,6 +125,11 @@ def _model_spec(model: ActuarialModel, *, ignore_hyperparams: frozenset[str] = f
 def resolve_oof_cache_dir(outdir: str | Path) -> Path:
     """Renvoie le dossier partagé ``.cache_oof`` sous le dossier racine des sorties."""
     resolved = Path(outdir).resolve()
+    if resolved.name == "outputs" or (resolved / ".cache_oof").is_dir():
+        return resolved / ".cache_oof"
+    for anc in resolved.parents:
+        if anc.name == "outputs" or (anc / ".cache_oof").is_dir():
+            return anc / ".cache_oof"
     parent = resolved.parent if resolved.parent != resolved else resolved
     return parent / ".cache_oof"
 
@@ -136,7 +152,7 @@ def build_cv_signature(
         "strategy": str(strategy),
         "random_state": None if random_state is None else int(random_state),
         "transformers": [_transformer_spec(tr) for tr in transformers],
-        "model": _model_spec(model, ignore_hyperparams=ignore_hyperparams),
+        "model": _model_spec(model, ignore_hyperparams=ignore_hyperparams, dataset=dataset),
     }
     return json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 

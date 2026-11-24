@@ -36,7 +36,7 @@ from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
     QuantileClipper,
     UpperBoundCapper,
 )
-from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE  # noqa: E402
+from _common import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -168,6 +168,8 @@ def _evaluate(
 
 def main() -> None:
     """Teste les changements pas à pas et écrit la spécification finale."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_gam2")

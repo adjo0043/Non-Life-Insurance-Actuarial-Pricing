@@ -16,7 +16,13 @@ from sklearn.tree import DecisionTreeRegressor
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
-from actuarial_pricing.modeling.frequency._tree_features import _CATEGORY_PRIOR_GAMMA, TreeFeatureMixin, ids_digest, mean_poisson_deviance
+from actuarial_pricing.modeling.frequency._tree_features import (
+    _CATEGORY_PRIOR_GAMMA,
+    TreeFeatureMixin,
+    _PoissonDevianceScorer,
+    ids_digest,
+    mean_poisson_deviance,
+)
 
 __all__ = ["PoissonRandomForestFrequencyModel", "RandomForestFrequencyModel"]
 
@@ -86,6 +92,33 @@ def _tree_input(
     return _fill_tree_buffer(x_base.copy(), cat_idx, tables, levels)
 
 
+def _fit_tree_on_seed(
+    x_base: np.ndarray,
+    y: np.ndarray,
+    volumes: np.ndarray,
+    seed: int,
+    mtry: Optional[int],
+    leaf: int,
+    cat_idx: Sequence[int],
+    n_levels: Sequence[int],
+    cat_levels: Optional[tuple[np.ndarray, ...]] = None,
+) -> tuple[DecisionTreeRegressor, tuple[np.ndarray, ...], np.ndarray]:
+    """Ajuste un arbre de Poisson sur un tirage avec remise et renvoie le masque hors sac brut."""
+    raw_counts = _bootstrap_counts(seed, y.size)
+    raw_oob = raw_counts == 0
+    counts = raw_counts if float(np.dot(y, raw_counts)) > 0.0 else np.ones(y.size, dtype=np.int64)
+    rows = np.flatnonzero(counts)
+    levels = cat_levels if cat_levels is not None else _extract_cat_levels(x_base, cat_idx)
+    tables = _category_tables(x_base, cat_idx, n_levels, y, volumes, counts, cat_levels=levels)
+    if cat_idx:
+        row_levels = tuple(lvl[rows] for lvl in levels)
+        x = _fill_tree_buffer(x_base[rows], cat_idx, tables, row_levels)
+    else:
+        x = x_base[rows]
+    tree = DecisionTreeRegressor(criterion="poisson", max_features=mtry, min_samples_leaf=leaf, random_state=seed)
+    return tree.fit(x, y[rows] / volumes[rows], sample_weight=volumes[rows] * counts[rows]), tables, raw_oob
+
+
 def _grow_tree(
     x_base: np.ndarray,
     y: np.ndarray,
@@ -98,19 +131,8 @@ def _grow_tree(
     cat_levels: Optional[tuple[np.ndarray, ...]] = None,
 ) -> tuple[DecisionTreeRegressor, tuple[np.ndarray, ...]]:
     """Ajuste un arbre de Poisson sur un tirage avec remise ; l'ordre des modalités vient de ce seul tirage."""
-    counts = _bootstrap_counts(seed, y.size)
-    if float(np.dot(y, counts)) <= 0.0:
-        counts = np.ones(y.size, dtype=np.int64)
-    rows = np.flatnonzero(counts)
-    levels = cat_levels if cat_levels is not None else _extract_cat_levels(x_base, cat_idx)
-    tables = _category_tables(x_base, cat_idx, n_levels, y, volumes, counts, cat_levels=levels)
-    if cat_idx:
-        row_levels = tuple(lvl[rows] for lvl in levels)
-        x = _fill_tree_buffer(x_base[rows], cat_idx, tables, row_levels)
-    else:
-        x = x_base[rows]
-    tree = DecisionTreeRegressor(criterion="poisson", max_features=mtry, min_samples_leaf=leaf, random_state=seed)
-    return tree.fit(x, y[rows] / volumes[rows], sample_weight=volumes[rows] * counts[rows]), tables
+    tree, tables, _ = _fit_tree_on_seed(x_base, y, volumes, seed, mtry, leaf, cat_idx, n_levels, cat_levels)
+    return tree, tables
 
 
 def _chunks(n_items: int, n_jobs: int) -> list[range]:
@@ -142,42 +164,69 @@ def _sum_tree_predictions(
     return np.sum(Parallel(n_jobs=n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), n_jobs)), axis=0)
 
 
-def _fit_tree_sums(
-    trees: Sequence[DecisionTreeRegressor],
-    tables: Sequence[tuple[np.ndarray, ...]],
-    cat_idx: Sequence[int],
-    cat_levels: tuple[np.ndarray, ...],
+def _grow_and_eval_chunks(
+    x_base: np.ndarray,
+    y: np.ndarray,
+    volumes: np.ndarray,
     seeds: np.ndarray,
-    x: np.ndarray,
+    mtry: Optional[int],
+    leaf: int,
+    cat_idx: Sequence[int],
+    n_levels: Sequence[int],
+    cat_levels: tuple[np.ndarray, ...],
     *,
     compute_oob: bool,
     n_jobs: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Calcule en une seule passe les sommes complètes et, si demandé, les sommes hors sac."""
-    n = x.shape[0]
+) -> tuple[
+    tuple[DecisionTreeRegressor, ...],
+    tuple[tuple[np.ndarray, ...], ...],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Ajuste la forêt et accumule en une seule passe les sommes complètes et hors sac."""
+    n = x_base.shape[0]
 
-    def part(idx: range) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Sommes partielles complète et hors sac sur un bloc d'arbres."""
-        full = np.zeros(n)
-        total = np.zeros(n) if compute_oob else np.empty(0)
-        seen = np.zeros(n) if compute_oob else np.empty(0)
-        buf = x.copy() if cat_idx else x
+    def part(
+        idx: range,
+    ) -> tuple[
+        list[DecisionTreeRegressor],
+        list[tuple[np.ndarray, ...]],
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        """Construit un bloc d'arbres et évalue leurs prédictions avec tampon réutilisé."""
+        part_trees: list[DecisionTreeRegressor] = []
+        part_tables: list[tuple[np.ndarray, ...]] = []
+        full = np.zeros(n, dtype=np.float64)
+        total = np.zeros(n, dtype=np.float64) if compute_oob else np.empty(0, dtype=np.float64)
+        seen = np.zeros(n, dtype=np.float64) if compute_oob else np.empty(0, dtype=np.float64)
+        buf = x_base.copy() if cat_idx else x_base
         for b in idx:
+            tree, tables, oob = _fit_tree_on_seed(
+                x_base, y, volumes, int(seeds[b]), mtry, leaf, cat_idx, n_levels, cat_levels,
+            )
+            part_trees.append(tree)
+            part_tables.append(tables)
             if cat_idx:
-                _fill_tree_buffer(buf, cat_idx, tables[b], cat_levels)
-            preds = trees[b].predict(buf, check_input=False)
+                _fill_tree_buffer(buf, cat_idx, tables, cat_levels)
+            preds = tree.predict(buf, check_input=False)
             full += preds
             if compute_oob:
-                oob = _bootstrap_counts(int(seeds[b]), n) == 0
                 total[oob] += preds[oob]
                 seen[oob] += 1.0
-        return full, total, seen
+        return part_trees, part_tables, full, total, seen
 
-    parts = Parallel(n_jobs=n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), n_jobs))
-    full_sum = np.sum([p[0] for p in parts], axis=0)
+    parts = Parallel(n_jobs=n_jobs, prefer="threads")(
+        delayed(part)(idx) for idx in _chunks(len(seeds), n_jobs)
+    )
+    trees = tuple(t for p in parts for t in p[0])
+    tables = tuple(tb for p in parts for tb in p[1])
+    full_sum = np.sum([p[2] for p in parts], axis=0)
     if not compute_oob:
-        return full_sum, np.empty(0), np.empty(0)
-    return full_sum, np.sum([p[1] for p in parts], axis=0), np.sum([p[2] for p in parts], axis=0)
+        return trees, tables, full_sum, np.empty(0), np.empty(0)
+    return trees, tables, full_sum, np.sum([p[3] for p in parts], axis=0), np.sum([p[4] for p in parts], axis=0)
 
 
 class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
@@ -279,19 +328,16 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
         seeds.flags.writeable = False
         cat_idx, n_levels = schema["categorical_positions"], schema["n_levels"]
         cat_levels = _extract_cat_levels(x, cat_idx)
-        grown = Parallel(n_jobs=self._n_jobs, prefer="threads")(
-            delayed(_grow_tree)(x, y, volumes, int(s), mtry, self._min_samples_leaf, cat_idx, n_levels, cat_levels)
-            for s in seeds
-        )
-        trees = tuple(t for t, _ in grown)
-        tables = tuple(tb for _, tb in grown)
-        full_sum, total, seen = _fit_tree_sums(
-            trees,
-            tables,
-            cat_idx,
-            cat_levels,
-            seeds,
+        trees, tables, full_sum, total, seen = _grow_and_eval_chunks(
             x,
+            y,
+            volumes,
+            seeds,
+            mtry,
+            self._min_samples_leaf,
+            cat_idx,
+            n_levels,
+            cat_levels,
             compute_oob=self._compute_oob,
             n_jobs=self._n_jobs,
         )
@@ -357,17 +403,34 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
         trees, tables_all, seeds = be["trees"], be["category_tables"], be["seeds"]
 
         def _tree_oob(b: int) -> tuple[np.ndarray, np.ndarray]:
-            oob = _bootstrap_counts(int(seeds[b]), y.size) == 0
-            oob_levels = tuple(lvl[oob] for lvl in cat_levels) if cat_idx else ()
-            preds = trees[b].predict(_tree_input(x[oob], cat_idx, tables_all[b], cat_levels=oob_levels), check_input=False)
-            return oob, preds
+            oob_idx = np.flatnonzero(_bootstrap_counts(int(seeds[b]), y.size) == 0).astype(np.int32)
+            oob_levels = tuple(lvl[oob_idx] for lvl in cat_levels) if cat_idx else ()
+            preds = trees[b].predict(_tree_input(x[oob_idx], cat_idx, tables_all[b], cat_levels=oob_levels), check_input=False)
+            return oob_idx, preds
 
-        oob_results = Parallel(n_jobs=self._n_jobs, prefer="threads")(delayed(_tree_oob)(b) for b in range(len(trees)))
-        for b, (oob, preds) in enumerate(oob_results, start=1):
-            total[oob] += preds
-            seen[oob] += 1.0
-            ok = seen > 0.0
-            rows.append({"n_trees": b, "oob_mean_deviance": mean_poisson_deviance(y[ok], unit[ok] * total[ok] / seen[ok]), "oob_share": float(ok.mean())})
+        batch_size = max(16, effective_n_jobs(self._n_jobs) * 8)
+        scorer_full: Optional[_PoissonDevianceScorer] = None
+        for start in range(0, len(trees), batch_size):
+            batch_results = Parallel(n_jobs=self._n_jobs, prefer="threads")(
+                delayed(_tree_oob)(b) for b in range(start, min(start + batch_size, len(trees)))
+            )
+            for offset_b, (oob_idx, preds) in enumerate(batch_results):
+                b = start + offset_b + 1
+                total[oob_idx] += preds
+                seen[oob_idx] += 1.0
+                if scorer_full is None:
+                    ok = seen > 0.0
+                    if bool(np.all(ok)):
+                        scorer_full = _PoissonDevianceScorer(y)
+                        dev = scorer_full.from_mu(unit * (total / seen))
+                        share = 1.0
+                    else:
+                        dev = mean_poisson_deviance(y[ok], unit[ok] * total[ok] / seen[ok])
+                        share = float(ok.mean())
+                else:
+                    dev = scorer_full.from_mu(unit * (total / seen))
+                    share = 1.0
+                rows.append({"n_trees": b, "oob_mean_deviance": dev, "oob_share": share})
         return pd.DataFrame(rows)
 
     def permutation_importance(self, dataset: PolicyDataset, *, random_state: int = 0) -> pd.DataFrame:
@@ -387,18 +450,24 @@ class PoissonRandomForestFrequencyModel(TreeFeatureMixin, FrequencyModel):
         x, y, unit = self._oob_inputs(dataset)
         be = self._backend
         trees, seeds, cat_idx = be["trees"], be["seeds"], be["categorical_positions"]
+        cat_levels = _extract_cat_levels(x, cat_idx)
+
         def part(idx: range) -> np.ndarray:
             """Hausses de déviance d'un bloc d'arbres."""
             rng = np.random.default_rng([random_state, idx.start])
             gains = np.zeros((len(idx), x.shape[1]))
             for k, b in enumerate(idx):
                 oob = _bootstrap_counts(int(seeds[b]), y.size) == 0
-                xo, yo, uo = _tree_input(x[oob], cat_idx, be["category_tables"][b]), y[oob], unit[oob]
-                base = mean_poisson_deviance(yo, uo * trees[b].predict(xo, check_input=False))
+                oob_levels = tuple(lvl[oob] for lvl in cat_levels) if cat_idx else ()
+                xp = _tree_input(x[oob], cat_idx, be["category_tables"][b], cat_levels=oob_levels)
+                yo, uo = y[oob], unit[oob]
+                scorer = _PoissonDevianceScorer(yo)
+                base = scorer.from_mu(uo * trees[b].predict(xp, check_input=False))
                 for j in range(x.shape[1]):
-                    xp = xo.copy()
-                    xp[:, j] = rng.permutation(xp[:, j])
-                    gains[k, j] = mean_poisson_deviance(yo, uo * trees[b].predict(xp, check_input=False)) - base
+                    saved = xp[:, j].copy()
+                    xp[:, j] = rng.permutation(saved)
+                    gains[k, j] = scorer.from_mu(uo * trees[b].predict(xp, check_input=False)) - base
+                    xp[:, j] = saved
             return gains
         gains = np.vstack(Parallel(n_jobs=self._n_jobs, prefer="threads")(delayed(part)(idx) for idx in _chunks(len(trees), self._n_jobs)))
         imp = gains.mean(axis=0)

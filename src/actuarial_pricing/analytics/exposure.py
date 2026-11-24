@@ -151,34 +151,66 @@ def summarize_claims_by_group(
     """Agrège exposition, sinistres et sévérité selon un vecteur de libellés de groupe."""
     e, n, c, yr = _observed_claims(dataset)
     c = c * _severity_factors(yr, severity_index)
-    labels_arr = np.asarray([str(v) for v in group_labels], dtype=object)
-    if labels_arr.shape != e.shape:
-        raise ValueError(f"group_labels must have length {e.size}, got {labels_arr.size}.")
-    present = sorted(set(labels_arr.tolist()))
+    if isinstance(group_labels, np.ndarray) and group_labels.dtype.kind == "U":
+        if group_labels.shape != e.shape:
+            raise ValueError(f"group_labels must have length {e.size}, got {group_labels.size}.")
+        uniq, inv = np.unique(group_labels, return_inverse=True)
+        present = [str(v) for v in uniq.tolist()]
+    else:
+        str_list = [str(v) for v in group_labels]
+        if len(str_list) != e.size:
+            raise ValueError(f"group_labels must have length {e.size}, got {len(str_list)}.")
+        labels_arr = np.asarray(str_list, dtype=object)
+        uniq, inv = np.unique(labels_arr, return_inverse=True)
+        present = uniq.tolist()
+
     if order is None:
         groups = present
     else:
-        groups = [g for g in order if g in present] + [g for g in present if g not in set(order)]
+        present_set = set(present)
+        order_set = set(order)
+        groups = [g for g in order if g in present_set] + [g for g in present if g not in order_set]
     k = len(groups)
-    n_pol = np.zeros(k, dtype=np.int64)
-    expo = np.zeros(k)
-    clm = np.zeros(k)
+    code_map = {g: idx for idx, g in enumerate(present)}
+    perm = np.array([code_map[g] for g in groups], dtype=np.int64)
+    inv_code = np.empty(len(present), dtype=np.int64)
+    inv_code[perm] = np.arange(k, dtype=np.int64)
+    grp_idx = inv_code[inv]
+
+    n_pol = np.bincount(grp_idx, minlength=k).astype(np.int64)
+    expo = np.bincount(grp_idx, weights=e, minlength=k).astype(np.float64)
+    clm = np.bincount(grp_idx, weights=n, minlength=k).astype(np.float64)
     sev_mean = np.full(k, np.nan)
     sev_med = np.full(k, np.nan)
     sev_se = np.full(k, np.nan)
-    for j, g in enumerate(groups):
-        m = labels_arr == g
-        n_pol[j] = int(m.sum())
-        expo[j] = float(e[m].sum())
-        clm[j] = float(n[m].sum())
-        pos = m & (n >= 1.0)
-        if pos.any():
-            sev_mean[j] = float(c[pos].sum() / n[pos].sum())
-            sev_med[j] = float(np.median(c[pos] / n[pos]))
-            m_pos = int(pos.sum())
-            if m_pos > 1 and n[pos].sum() > 1.0:
-                spread = float(np.sum(n[pos] * (c[pos] / n[pos] - sev_mean[j]) ** 2) / float(m_pos - 1))
-                sev_se[j] = math.sqrt(spread / float(n[pos].sum()))
+
+    pos_idx = np.flatnonzero(n >= 1.0)
+    if pos_idx.size > 0:
+        pos_grp = grp_idx[pos_idx]
+        pos_n = n[pos_idx]
+        pos_c = c[pos_idx]
+        pos_avg = pos_c / pos_n
+        c_sum = np.bincount(pos_grp, weights=pos_c, minlength=k)
+        n_sum = np.bincount(pos_grp, weights=pos_n, minlength=k)
+        m_pos_arr = np.bincount(pos_grp, minlength=k)
+        order_pos = np.argsort(pos_grp, kind="mergesort")
+        sorted_grp = pos_grp[order_pos]
+        sorted_avg = pos_avg[order_pos]
+        sorted_n = pos_n[order_pos]
+        grp_range = np.arange(k)
+        starts = np.searchsorted(sorted_grp, grp_range, side="left")
+        ends = np.searchsorted(sorted_grp, grp_range, side="right")
+        for j in range(k):
+            if m_pos_arr[j] > 0:
+                mean_j = float(c_sum[j] / n_sum[j])
+                sev_mean[j] = mean_j
+                avg_slice = sorted_avg[starts[j]:ends[j]]
+                sev_med[j] = float(np.median(avg_slice))
+                if m_pos_arr[j] > 1 and n_sum[j] > 1.0:
+                    n_slice = sorted_n[starts[j]:ends[j]]
+                    spread = float(np.sum(n_slice * (avg_slice - mean_j) ** 2) / float(m_pos_arr[j] - 1))
+                    sev_se[j] = math.sqrt(spread / float(n_sum[j]))
+
     with np.errstate(divide="ignore", invalid="ignore"):
         freq = np.where(expo > 0.0, clm / expo, np.nan)
     lo, hi = _garwood_interval(clm, expo)
@@ -343,13 +375,28 @@ def audit_exposure_proportionality(
 
 def _categorical_labels(arr: np.ndarray) -> np.ndarray:
     """Libellés textuels d'une colonne catégorielle ou entière (NaN -> ``Missing``)."""
-    if arr.dtype.kind in ("U", "S", "O"):
-        return np.asarray([_MISSING_LABEL if (v is None or str(v).strip() in ("", "nan")) else str(v) for v in arr], dtype=object)
-    f = arr.astype(np.float64)
-    return np.asarray(
-        [_MISSING_LABEL if math.isnan(v) else (str(int(v)) if float(v).is_integer() else f"{v:g}") for v in f],
+    if arr.dtype.kind in ("U", "S"):
+        uniq, inv = np.unique(arr, return_inverse=True)
+        mapped = np.array(
+            [
+                _MISSING_LABEL if str(v).strip() in ("", "nan") else str(v)
+                for v in uniq.tolist()
+            ],
+            dtype=object,
+        )
+        return mapped[inv]
+    if arr.dtype.kind == "O":
+        return np.asarray(
+            [_MISSING_LABEL if (v is None or str(v).strip() in ("", "nan")) else str(v) for v in arr],
+            dtype=object,
+        )
+    f = arr.astype(np.float64, copy=False)
+    uniq, inv = np.unique(f, return_inverse=True)
+    mapped = np.array(
+        [_MISSING_LABEL if math.isnan(v) else (str(int(v)) if float(v).is_integer() else f"{v:g}") for v in uniq.tolist()],
         dtype=object,
     )
+    return mapped[inv]
 
 
 def one_way_claims_table(
@@ -388,9 +435,14 @@ def claims_by_year_and_level(
     if arr.shape != yr.shape:
         raise ValueError(f"values for {column!r} must have length {yr.size}.")
     lvl = _categorical_labels(arr)
-    labels = np.asarray([f"{int(y)} | {l}" for y, l in zip(yr.tolist(), lvl.tolist())], dtype=object)
-    levels = sorted(set(lvl.tolist()), key=lambda s: (s == _MISSING_LABEL, s))
-    order = [f"{y} | {l}" for y in sorted(set(yr.tolist())) for l in levels]
+    uniq_y, yr_inv = np.unique(yr, return_inverse=True)
+    yr_strs = [str(int(y)) for y in uniq_y.tolist()]
+    uniq_l, lvl_inv = np.unique(lvl, return_inverse=True)
+    lvl_strs = uniq_l.tolist()
+    pair_lut = np.array([f"{y} | {l}" for y in yr_strs for l in lvl_strs], dtype=object)
+    labels = pair_lut[yr_inv * len(lvl_strs) + lvl_inv]
+    levels = sorted(lvl_strs, key=lambda s: (s == _MISSING_LABEL, s))
+    order = [f"{y} | {l}" for y in yr_strs for l in levels]
     return summarize_claims_by_group(dataset, labels, variable=f"admi_risk_year x {column}", order=order)
 
 

@@ -40,7 +40,8 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
     cross_validate_frequency_with_oof,
     prepare_cv_folds,
 )
-from run_frequency_rf import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _plot_pdp, _transformers  # noqa: E402
+from _common import INTERACTIONS, M_FINAL_FEATURES, M_FINAL_KEPT_LEVELS, PHASE, RF_FEATURES, _transformers  # noqa: E402
+from run_frequency_rf import _plot_pdp  # noqa: E402
 
 DEPTH_GRID: tuple[int, ...] = (1, 2, 4, 6, 8)
 MIN_LEAF_GRID: tuple[int, ...] = (100, 500, 1000, 2500)
@@ -59,6 +60,7 @@ def _gbm(
     learning_rate: float = LEARNING_RATE,
     max_trees: int | None = None,
     patience: int | None = None,
+    backend: str = "sklearn",
 ) -> GBMFrequencyModel:
     """Construit un gradient boosting de fréquence."""
     scale = LEARNING_RATE / learning_rate
@@ -80,14 +82,23 @@ def _gbm(
         n_iter_no_change=pat,
         random_state=seed,
         include_risk_year=True,
+        backend=backend,  # type: ignore[arg-type]
     )
 
 
-def _cv_config(depth: int, min_leaf: int, seed: int, train: PolicyDataset, prepared_folds=None) -> tuple[dict, object, object]:
+def _cv_config(
+    depth: int,
+    min_leaf: int,
+    seed: int,
+    train: PolicyDataset,
+    prepared_folds=None,
+    *,
+    backend: str = "sklearn",
+) -> tuple[dict, object, object]:
     """Évalue un couple (ID, taille minimale des feuilles) en validation croisée et renvoie (ligne, oof, plis)."""
     start = time.time()
     cv, oof, fids = cross_validate_frequency_with_oof(
-        _gbm(depth, min_leaf, seed),
+        _gbm(depth, min_leaf, seed, backend=backend),
         train,
         n_splits=5,
         transformers=_transformers(),
@@ -172,6 +183,7 @@ def main() -> None:
     parser.add_argument("--outdir", "-o", default="outputs/frequence_gbm")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--jobs", type=int, default=2, help="nombre de couples évalués en parallèle")
+    parser.add_argument("--backend", choices=("sklearn", "lightgbm"), default="sklearn", help="moteur d'entraînement du GBM")
     parser.add_argument("--reuse-grid", action="store_true", help="relit la grille existante et refait seulement la validation croisée du couple retenu")
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
@@ -183,12 +195,12 @@ def main() -> None:
         grid = pd.read_csv(grid_path, sep=";", encoding="utf-8")
         old = grid.loc[grid["dev_cv"].idxmin()]
         depth, min_leaf = int(old["interaction_depth"]), int(old["min_leaf"])
-        best_row, best_oof, best_fids = _cv_config(depth, min_leaf, args.seed, train, prepared_folds=prepared_folds)
+        best_row, best_oof, best_fids = _cv_config(depth, min_leaf, args.seed, train, prepared_folds=prepared_folds, backend=args.backend)
         best = pd.Series(best_row)
         print(f"Couple relu dans la grille ; déviance 5-CV avant {old['dev_cv']:.6f}, refaite {best['dev_cv']:.6f}", flush=True)
     else:
         configs = [(d, m) for m in MIN_LEAF_GRID for d in DEPTH_GRID]
-        results = Parallel(n_jobs=args.jobs)(delayed(_cv_config)(d, m, args.seed, train, prepared_folds=prepared_folds) for d, m in configs)
+        results = Parallel(n_jobs=args.jobs)(delayed(_cv_config)(d, m, args.seed, train, prepared_folds=prepared_folds, backend=args.backend) for d, m in configs)
         rows = [r for r, _, _ in results]
         grid = pd.DataFrame(rows).sort_values(["min_leaf", "interaction_depth"])
         grid.to_csv(grid_path, sep=";", index=False, encoding="utf-8")
@@ -197,7 +209,7 @@ def main() -> None:
         best_pos = next(i for i, (d, m) in enumerate(configs) if d == depth and m == min_leaf)
         _, best_oof, best_fids = results[best_pos]
 
-    best_model = _gbm(depth, min_leaf, args.seed)
+    best_model = _gbm(depth, min_leaf, args.seed, backend=args.backend)
     best_scores = tuple(float(best[f"pli_{k}"]) for k in range(1, 6))
     save_cached_oof_cv(
         cache_dir,
@@ -231,7 +243,7 @@ def main() -> None:
     )
     glm_cv_time = time.time() - glm_cv_start
 
-    sens_model = _gbm(depth, min_leaf, args.seed, learning_rate=SENSITIVITY_LR)
+    sens_model = _gbm(depth, min_leaf, args.seed, learning_rate=SENSITIVITY_LR, backend=args.backend)
     sens_cv_start = time.time()
     sens_cv = cached_cross_validate(
         sens_model,

@@ -24,10 +24,21 @@ import pandas as pd  # noqa: E402
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+_FREQ_DIR = Path(__file__).resolve().parent
+if str(_FREQ_DIR) not in sys.path:
+    sys.path.insert(0, str(_FREQ_DIR))
 
+from _common import (  # noqa: E402
+    INTERACTIONS,
+    M_FINAL_FEATURES,
+    M_FINAL_KEPT_LEVELS,
+    PDP_TERMS,
+    PHASE,
+    RF_FEATURES,
+    RF_FEATURES_WITH_YCF,
+    _transformers,
+)
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
-from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
-from actuarial_pricing.modeling.base import cumulative_phase_features  # noqa: E402
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomForestFrequencyModel  # noqa: E402
@@ -42,38 +53,9 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
     cross_validate_model,
     prepare_cv_folds,
 )
-from actuarial_pricing.preprocessing.transformers import (  # noqa: E402
-    CategoryHarmonizer,
-    DriverAgeCapper,
-    MissingValueImputer,
-    QuantileClipper,
-    UpperBoundCapper,
-)
 
-PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
-# Spécification de M_final (identique à run_frequency_gam.py).
-M_FINAL_FEATURES: tuple[str, ...] = (
-    "driv_m_age", "driv_y_add_flg", "driv_y_age", "veh_age", "veh_fuel", "veh_use",
-    "cont_seniority", "veh_years_claim_free", "flg_missing_ycf", "geo_postcode_2digits",
-)
-M_FINAL_KEPT_LEVELS: dict[str, tuple[str, ...]] = {
-    "geo_postcode_2digits": ("10", "11", "12", "20", "21", "41", "44", "60", "62"),
-    "veh_fuel": ("petrol",),
-    "veh_use": ("professional",),
-}
-INTERACTIONS = (("driv_m_age", "veh_age"),)
-# Variables de la phase 3 et indicateurs. Les années sans sinistre valent l'âge du véhicule là où elles sont
-# renseignées : seule leur disponibilité est gardée, par l'indicateur. L'exercice est ajouté par le modèle.
-RF_FEATURES_WITH_YCF: tuple[str, ...] = cumulative_phase_features(PHASE) + ("flg_driv_m_age", "flg_veh_age", "flg_missing_ycf")
-RF_FEATURES: tuple[str, ...] = tuple(f for f in RF_FEATURES_WITH_YCF if f != "veh_years_claim_free")
 MTRY_GRID: tuple[int, ...] = (2, 3, 4, 6, 9, 13, 18)
 NODESIZE_GRID: tuple[int, ...] = (100, 250, 500, 1000, 2500, 5000)
-PDP_TERMS = {"driv_m_age": (49.0, "Âge du conducteur principal (ans)"), "veh_age": (6.0, "Âge du véhicule (ans)"), "cont_seniority": (3.0, "Ancienneté du contrat (ans)")}
-
-
-def _transformers() -> list:
-    """Renvoie la chaîne de prétraitement réajustée dans chaque pli."""
-    return [DriverAgeCapper(18, 80), QuantileClipper(), UpperBoundCapper({"veh_age": 25}), CategoryHarmonizer(min_exposure=100.0), MissingValueImputer()]
 
 
 def _rf(mtry: int, nodesize: int, n_trees: int, seed: int, *, features: tuple[str, ...] = RF_FEATURES, oob: bool = True) -> PoissonRandomForestFrequencyModel:
@@ -258,15 +240,16 @@ def main() -> None:
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_rf")
     parser.add_argument("--trees", type=int, default=500)
+    parser.add_argument("--grid-trees", type=int, default=200, help="nombre d'arbres pour le criblage hors sac")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--with-gam", action="store_true", help="refait aussi la validation croisée du GAM")
     args = parser.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(args.input).split_by_purpose()
-    prepared = train.copy()
+    prepared = train
     for tr in _transformers():
         prepared = tr.fit(prepared).transform_dataset(prepared)
-    grid = _oob_grid(prepared, args.trees, args.seed)
+    grid = _oob_grid(prepared, args.grid_trees, args.seed)
     grid.to_csv(os.path.join(args.outdir, "grille_rf_oob.csv"), sep=";", index=False, encoding="utf-8")
 
     prepared_folds = prepare_cv_folds(train, n_splits=5, transformers=_transformers(), random_state=42)

@@ -21,6 +21,75 @@ _MISSING_LEVEL: Final[str] = "Missing"
 _CATEGORY_PRIOR_GAMMA: Final[float] = 1.0
 
 
+class _PoissonDevianceScorer:
+    """Évalue rapidement la déviance de Poisson moyenne à cible ``y`` fixée."""
+
+    __slots__ = ("n", "pos", "yp", "sum_y", "y_log_y", "inv_n")
+
+    def __init__(self, y: np.ndarray) -> None:
+        y_arr = np.asarray(y, dtype=np.float64)
+        self.n = int(y_arr.size)
+        self.pos = np.flatnonzero(y_arr > 0.0)
+        self.yp = np.ascontiguousarray(y_arr[self.pos], dtype=np.float64)
+        self.sum_y = float(np.sum(y_arr))
+        self.y_log_y = float(np.dot(self.yp, np.log(self.yp))) if self.pos.size > 0 else 0.0
+        self.inv_n = 2.0 / float(max(self.n, 1))
+
+    def from_mu(self, mu: np.ndarray) -> float:
+        """Calcule la déviance de Poisson moyenne à partir des prédictions ``mu``."""
+        if self.n == 0:
+            return float("nan")
+        mu_safe = np.maximum(np.asarray(mu, dtype=np.float64), 1e-12)
+        log_part = (
+            self.y_log_y - float(np.dot(self.yp, np.log(mu_safe[self.pos])))
+            if self.pos.size > 0
+            else 0.0
+        )
+        return float(self.inv_n * (log_part - self.sum_y + float(np.sum(mu_safe))))
+
+    def from_log_rate(
+        self,
+        score: np.ndarray,
+        volumes: np.ndarray,
+        *,
+        buf: Optional[np.ndarray] = None,
+    ) -> float:
+        """Calcule la déviance moyenne depuis ``score`` et ``volumes`` en réutilisant ``buf``."""
+        if self.n == 0:
+            return float("nan")
+        work = np.empty_like(volumes, dtype=np.float64) if buf is None else buf
+        np.clip(score, -30.0, 30.0, out=work)
+        np.exp(work, out=work)
+        np.multiply(work, volumes, out=work)
+        np.maximum(work, 1e-12, out=work)
+        log_part = (
+            self.y_log_y - float(np.dot(self.yp, np.log(work[self.pos])))
+            if self.pos.size > 0
+            else 0.0
+        )
+        return float(self.inv_n * (log_part - self.sum_y + float(np.sum(work))))
+
+    def from_eta(
+        self,
+        eta: np.ndarray,
+        *,
+        buf: Optional[np.ndarray] = None,
+    ) -> float:
+        """Calcule la déviance moyenne depuis le prédicteur linéaire ``eta``."""
+        if self.n == 0:
+            return float("nan")
+        work = np.empty_like(eta, dtype=np.float64) if buf is None else buf
+        np.clip(eta, -30.0, 30.0, out=work)
+        np.exp(work, out=work)
+        np.maximum(work, 1e-12, out=work)
+        log_part = (
+            self.y_log_y - float(np.dot(self.yp, np.log(work[self.pos])))
+            if self.pos.size > 0
+            else 0.0
+        )
+        return float(self.inv_n * (log_part - self.sum_y + float(np.sum(work))))
+
+
 def mean_poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     """Calcule la déviance de Poisson moyenne."""
     mu_safe = np.maximum(np.asarray(mu, dtype=np.float64), 1e-12)
@@ -104,7 +173,22 @@ class TreeFeatureMixin:
                 out[:, j] = self._effective_risk_years(dataset, fitting=fitting)
             elif col in schema["category_codes"]:
                 code, default = schema["category_codes"][col], schema["category_defaults"][col]
-                out[:, j] = [code.get(lvl, default) for lvl in category_labels(dataset, col).tolist()]
+                arr = dataset.column_array(col)
+                uniq, inv = np.unique(arr, return_inverse=True)
+                if col == "driv_y_add_flg":
+                    labels_u = [
+                        _MISSING_LEVEL if math.isnan(float(v)) else ("1" if float(v) == 1.0 else "0")
+                        for v in uniq.tolist()
+                    ]
+                elif arr.dtype.kind == "U":
+                    labels_u = [str(v) for v in uniq.tolist()]
+                else:
+                    labels_u = [
+                        _MISSING_LEVEL if math.isnan(float(v)) else str(int(v))
+                        for v in uniq.tolist()
+                    ]
+                lut = np.array([code.get(lbl, default) for lbl in labels_u], dtype=np.float32)
+                out[:, j] = lut[inv]
             else:
                 arr = np.asarray(dataset.column_array(col), dtype=np.float64)
                 out[:, j] = np.where(np.isfinite(arr), arr, schema["medians"][col])
