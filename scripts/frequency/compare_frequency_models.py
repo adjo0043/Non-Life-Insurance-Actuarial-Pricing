@@ -19,6 +19,7 @@ game_predictions_*.csv) et génère pour chaque péril :
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -124,6 +125,20 @@ class _ColumnOverrideDataset(PolicyDataset):
         base_sub = object.__getattribute__(self, "_base").subset_by_indices(idx)
         overrides = {k: np.asarray(v)[idx] for k, v in object.__getattribute__(self, "_overrides").items()}
         return _ColumnOverrideDataset(base_sub, overrides)
+
+    def with_exposure(self, exposure: float) -> _ColumnOverrideDataset:
+        """Renvoie une vue à exposition constante en conservant les remplacements."""
+        base_unit = object.__getattribute__(self, "_base").with_exposure(exposure)
+        overrides = dict(object.__getattribute__(self, "_overrides"))
+        overrides.pop("admi_risk_exposure", None)
+        return _ColumnOverrideDataset(base_unit, overrides)
+
+    def with_risk_year(self, year: int) -> _ColumnOverrideDataset:
+        """Renvoie une vue à exercice fixé en conservant les remplacements."""
+        base_yr = object.__getattribute__(self, "_base").with_risk_year(year)
+        overrides = dict(object.__getattribute__(self, "_overrides"))
+        overrides.pop("admi_risk_year", None)
+        return _ColumnOverrideDataset(base_yr, overrides)
 
     def __getattr__(self, item: str) -> Any:
         return getattr(object.__getattribute__(self, "_base"), item)

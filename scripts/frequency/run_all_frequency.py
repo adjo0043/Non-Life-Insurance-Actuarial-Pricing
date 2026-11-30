@@ -26,6 +26,7 @@ PIPELINE: tuple[tuple[str, str, bool], ...] = (
     ("run_frequency_rf.py", "frequence_rf", False),
     ("run_frequency_gbm.py", "frequence_gbm", True),
     ("run_frequency_nn.py", "frequence_nn", True),
+    ("compare_frequency_models.py", "frequence_comparaison", False),
 )
 
 
@@ -37,6 +38,7 @@ def main() -> None:
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv", help="chemin du fichier CSV d'entrée")
     parser.add_argument("--outputs", "-o", default="outputs", help="dossier racine des sorties")
     parser.add_argument("--jobs", type=int, default=2, help="nombre de processus parallèles pour les grilles CV")
+    parser.add_argument("--skip-comparison", action="store_true", help="saute l'étape finale compare_frequency_models.py")
     parser.add_argument("--continue-on-error", action="store_true", help="continue même si un script échoue")
     args = parser.parse_args()
 
@@ -47,7 +49,11 @@ def main() -> None:
     total_start = time.time()
     failed: list[str] = []
 
-    for idx, (script_name, subdir, takes_jobs) in enumerate(PIPELINE, start=1):
+    active_pipeline = tuple(
+        item for item in PIPELINE if not (args.skip_comparison and item[0] == "compare_frequency_models.py")
+    )
+
+    for idx, (script_name, subdir, takes_jobs) in enumerate(active_pipeline, start=1):
         script_path = FREQ_DIR / script_name
         outdir = str(outputs_dir / subdir)
         cmd = [sys.executable, str(script_path), "-i", args.input, "-o", outdir]
@@ -55,7 +61,7 @@ def main() -> None:
             cmd.extend(["--jobs", str(args.jobs)])
 
         step_label = script_name
-        print(f"\n[{idx}/{len(PIPELINE)}] Exécution de {step_label} -> {outdir}", flush=True)
+        print(f"\n[{idx}/{len(active_pipeline)}] Exécution de {step_label} -> {outdir}", flush=True)
         step_start = time.time()
         result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=False)
         elapsed = time.time() - step_start
