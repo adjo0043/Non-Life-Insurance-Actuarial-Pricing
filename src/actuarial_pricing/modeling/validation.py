@@ -18,12 +18,17 @@ from .base import ActuarialModel, FrequencyModel, SeverityModel
 
 __all__ = [
     "CrossValidationReport",
+    "PairedFoldComparison",
     "build_cv_report",
     "cross_validate_frequency_with_oof",
     "cross_validate_model",
+    "fold_deviance_totals",
     "oof_calibration_table",
     "oof_deviance_by_year",
+    "oof_exposure_table",
     "out_of_fold_predictions",
+    "out_of_time_validation",
+    "paired_fold_comparison",
     "prepare_cv_folds",
 ]
 
@@ -591,3 +596,244 @@ def oof_calibration_table(
         }
     )
     return pd.DataFrame(rows)
+
+
+def _poisson_deviance_terms(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:
+    """Contribution individuelle ``2 * (y * log(y / mu) - (y - mu))`` à la déviance de Poisson."""
+    mu = np.maximum(y_pred, 1e-12)
+    term = np.zeros_like(mu, dtype=np.float64)
+    pos = y_true > 0.0
+    if bool(np.any(pos)):
+        term[pos] = y_true[pos] * np.log(y_true[pos] / mu[pos])
+    return np.maximum(0.0, 2.0 * (term - (y_true - mu)))
+
+
+def fold_deviance_totals(
+    y_true: Sequence[float] | np.ndarray,
+    y_pred: Sequence[float] | np.ndarray,
+    fold_ids: Sequence[int] | np.ndarray,
+) -> np.ndarray:
+    """Calcule la déviance de Poisson totale sur chaque pli, dans l'ordre croissant des identifiants de pli.
+
+    Args:
+        y_true: Nombres de sinistres observés (>= 0).
+        y_pred: Nombres de sinistres prédits (> 0).
+        fold_ids: Identifiants entiers des plis (>= 0), alignés sur ``y_true``.
+
+    Returns:
+        Tableau 1D des déviances totales par pli.
+
+    Raises:
+        ValueError: Si les dimensions diffèrent, sont vides ou contiennent des valeurs invalides.
+    """
+    y = np.asarray(y_true, dtype=np.float64)
+    mu = np.asarray(y_pred, dtype=np.float64)
+    fids = np.asarray(fold_ids, dtype=np.int64)
+    if y.ndim != 1 or y.size == 0 or mu.shape != y.shape or fids.shape != y.shape:
+        raise ValueError("y_true, y_pred and fold_ids must be non-empty 1D arrays of identical length.")
+    if not (bool(np.all(np.isfinite(y))) and bool(np.all(y >= 0.0))):
+        raise ValueError("y_true must contain finite non-negative values.")
+    if not (bool(np.all(np.isfinite(mu))) and bool(np.all(mu > 0.0))):
+        raise ValueError("y_pred must contain finite strictly positive values.")
+    if bool(np.any(fids < 0)):
+        raise ValueError("fold_ids must be non-negative integers.")
+    _, inv = np.unique(fids, return_inverse=True)
+    terms = _poisson_deviance_terms(y, mu)
+    return np.bincount(inv, weights=terms).astype(np.float64)
+
+
+@dataclass(frozen=True)
+class PairedFoldComparison:
+    """Comparaison appariée pli par pli de la déviance totale d'un modèle candidat à une référence.
+
+    Args:
+        delta: Somme sur les plis des écarts ``D_candidat - D_reference`` (< 0 si le candidat fait mieux).
+        std_error: Erreur-type appariée de la somme des écarts ``sqrt(K) * sd(ecarts, ddof=1)``.
+        tolerance: Seuil d'indifférence ``max(min_tolerance, n_std_errors * std_error)``.
+        folds_won: Nombre de plis où ``D_candidat < D_reference``.
+        verdict: ``"meilleur"``, ``"équivalent"`` ou ``"moins bon"``.
+    """
+
+    delta: float
+    std_error: float
+    tolerance: float
+    folds_won: int
+    verdict: str
+
+
+def paired_fold_comparison(
+    candidate_fold_deviance: Sequence[float] | np.ndarray,
+    reference_fold_deviance: Sequence[float] | np.ndarray,
+    *,
+    min_tolerance: float = 2.0,
+    n_std_errors: float = 1.0,
+) -> PairedFoldComparison:
+    """Compare pli par pli les déviances totales d'un candidat et d'un modèle de référence.
+
+    Args:
+        candidate_fold_deviance: Déviances totales par pli du modèle candidat.
+        reference_fold_deviance: Déviances totales par pli du modèle de référence.
+        min_tolerance: Tolérance plancher en points de déviance totale (par défaut 2,0, soit 1 point de log-vraisemblance).
+        n_std_errors: Nombre d'erreurs-types appariées pour la règle de parcimonie (par défaut 1,0).
+
+    Returns:
+        Instance de ``PairedFoldComparison``.
+
+    Raises:
+        ValueError: Si moins de 2 plis sont fournis ou si les entrées sont invalides.
+    """
+    cand = np.asarray(candidate_fold_deviance, dtype=np.float64)
+    ref = np.asarray(reference_fold_deviance, dtype=np.float64)
+    if cand.ndim != 1 or ref.ndim != 1 or cand.shape != ref.shape or cand.size < 2:
+        raise ValueError("candidate_fold_deviance and reference_fold_deviance must be 1D arrays of the same length >= 2.")
+    if not (bool(np.all(np.isfinite(cand))) and bool(np.all(np.isfinite(ref)))):
+        raise ValueError("Fold deviances must be finite.")
+    if not (_is_finite_real(min_tolerance) and float(min_tolerance) >= 0.0):
+        raise ValueError(f"min_tolerance must be a finite real >= 0, got {min_tolerance!r}.")
+    if not (_is_finite_real(n_std_errors) and float(n_std_errors) >= 0.0):
+        raise ValueError(f"n_std_errors must be a finite real >= 0, got {n_std_errors!r}.")
+
+    diffs = cand - ref
+    delta = float(np.sum(diffs))
+    se = float(math.sqrt(diffs.size) * np.std(diffs, ddof=1))
+    tol = float(max(float(min_tolerance), float(n_std_errors) * se))
+    won = int(np.sum(cand < ref))
+    if delta < -tol:
+        verdict = "meilleur"
+    elif delta > tol:
+        verdict = "moins bon"
+    else:
+        verdict = "équivalent"
+    return PairedFoldComparison(delta=delta, std_error=se, tolerance=tol, folds_won=won, verdict=verdict)
+
+
+_EXPOSURE_TABLE_BANDS: tuple[tuple[float, float, str], ...] = (
+    (0.0, 0.25, "< 0,25"),
+    (0.25, 0.50, "[0,25 ; 0,5)"),
+    (0.50, 0.75, "[0,5 ; 0,75)"),
+    (0.75, 0.999, "[0,75 ; 1)"),
+    (0.999, 1.02, "1 an"),
+)
+
+
+def oof_exposure_table(
+    dataset: PolicyDataset,
+    oof_predictions: np.ndarray,
+    bands: Sequence[tuple[float, float, str]] = _EXPOSURE_TABLE_BANDS,
+) -> pd.DataFrame:
+    """Construit la table observé / attendu hors pli par classe de durée d'exposition.
+
+    Args:
+        dataset: Jeu de données d'entraînement non vide.
+        oof_predictions: Prédictions hors pli du nombre de sinistres alignées sur ``dataset``.
+        bands: Tranches ``(borne_basse_incluse, borne_haute_exclue, libellé)``.
+
+    Returns:
+        DataFrame contenant ``band``, ``n_policies``, ``exposure``, ``observed_claims``,
+        ``expected_claims``, ``observed_frequency``, ``expected_frequency`` et ``oe_ratio``.
+    """
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot build OOF exposure table on an empty PolicyDataset.")
+    preds = np.asarray(oof_predictions, dtype=np.float64)
+    if preds.shape != (dataset.size(),):
+        raise ValueError(f"oof_predictions must have shape ({dataset.size()},), got {preds.shape}")
+    if not bool(np.all(np.isfinite(preds)) and np.all(preds > 0.0)):
+        raise ValueError("oof_predictions must contain finite strictly positive values")
+
+    y = np.asarray(dataset.column_array("claim_number"), dtype=np.float64)
+    expo = np.asarray(dataset.column_array("admi_risk_exposure"), dtype=np.float64)
+    rows: list[dict[str, object]] = []
+    for lo, hi, label in bands:
+        m = (expo >= lo) & (expo < hi)
+        if not bool(np.any(m)):
+            continue
+        e_sum = float(np.sum(expo[m]))
+        obs_sum = float(np.sum(y[m]))
+        exp_sum = float(np.sum(preds[m]))
+        rows.append(
+            {
+                "band": str(label),
+                "n_policies": int(np.sum(m)),
+                "exposure": e_sum,
+                "observed_claims": obs_sum,
+                "expected_claims": exp_sum,
+                "observed_frequency": obs_sum / max(e_sum, 1e-12),
+                "expected_frequency": exp_sum / max(e_sum, 1e-12),
+                "oe_ratio": obs_sum / max(exp_sum, 1e-12),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def out_of_time_validation(
+    model: FrequencyModel,
+    dataset: PolicyDataset,
+    transformers: Sequence[FeatureTransformer] = (),
+) -> dict[str, float]:
+    """Évalue un modèle de fréquence sur le dernier exercice après apprentissage sur les exercices antérieurs.
+
+    Les transformateurs de ``transformers`` sont ajustés exclusivement sur les exercices antérieurs
+    avant d'être appliqués au dernier exercice.
+
+    Args:
+        model: Modèle de fréquence non ajusté.
+        dataset: Portefeuille d'entraînement couvrant au moins deux exercices ``admi_risk_year``.
+        transformers: Séquence de transformateurs à ajuster sans fuite temporelle.
+
+    Returns:
+        Dictionnaire de métriques hors temps (``test_year``, ``n_policies``, ``exposure``,
+        ``observed_claims``, ``expected_claims``, ``oe_ratio``, ``deviance``, ``mean_deviance``,
+        ``null_deviance``, ``gain_pct``).
+    """
+    if not isinstance(model, FrequencyModel):
+        raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")
+    if not isinstance(dataset, PolicyDataset):
+        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+    if dataset.size() == 0:
+        raise EmptyDatasetError("Cannot run out-of-time validation on an empty PolicyDataset.")
+    if isinstance(transformers, (str, bytes)) or not isinstance(transformers, Sequence):
+        raise TypeError("transformers must be a Sequence of FeatureTransformer instances.")
+    for t in transformers:
+        if not isinstance(t, FeatureTransformer):
+            raise TypeError(f"Every transformer must be a FeatureTransformer, got {type(t).__name__}.")
+
+    years = np.asarray(dataset.column_array("admi_risk_year"), dtype=np.int64)
+    unique_years = sorted(set(int(v) for v in years.tolist()))
+    if len(unique_years) < 2:
+        raise ValueError("out_of_time_validation requires at least two distinct risk years.")
+    test_year = unique_years[-1]
+    train_part = dataset.subset_by_indices(np.flatnonzero(years < test_year).tolist())
+    test_part = dataset.subset_by_indices(np.flatnonzero(years == test_year).tolist())
+
+    for tr in transformers:
+        fitted_tr = tr.fit(train_part)
+        train_part = fitted_tr.transform_dataset(train_part)
+        test_part = fitted_tr.transform_dataset(test_part)
+
+    fitted_model = model.fit(train_part)
+    preds = fitted_model.predict(test_part)
+
+    y_tr = np.asarray(train_part.column_array("claim_number"), dtype=np.float64)
+    e_tr = np.asarray(train_part.column_array("admi_risk_exposure"), dtype=np.float64)
+    y_te = np.asarray(test_part.column_array("claim_number"), dtype=np.float64)
+    e_te = np.asarray(test_part.column_array("admi_risk_exposure"), dtype=np.float64)
+
+    null_rate = float(np.sum(y_tr) / max(float(np.sum(e_tr)), 1e-12))
+    mu_null = np.maximum(null_rate * e_te, 1e-12)
+    dev = float(np.sum(_poisson_deviance_terms(y_te, preds)))
+    null_dev = float(np.sum(_poisson_deviance_terms(y_te, mu_null)))
+
+    return {
+        "test_year": float(test_year),
+        "n_policies": float(test_part.size()),
+        "exposure": float(np.sum(e_te)),
+        "observed_claims": float(np.sum(y_te)),
+        "expected_claims": float(np.sum(preds)),
+        "oe_ratio": float(np.sum(y_te) / max(float(np.sum(preds)), 1e-12)),
+        "deviance": dev,
+        "mean_deviance": float(dev / max(test_part.size(), 1)),
+        "null_deviance": null_dev,
+        "gain_pct": float(100.0 * (1.0 - dev / max(null_dev, 1e-12))),
+    }

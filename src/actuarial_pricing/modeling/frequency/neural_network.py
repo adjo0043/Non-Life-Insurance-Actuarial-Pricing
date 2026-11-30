@@ -9,6 +9,7 @@ from typing import Any, Callable, ClassVar, Final, Optional, Self, TypeVar
 
 import numpy as np
 import pandas as pd
+import scipy.special
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
@@ -367,8 +368,15 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         backend: dict[str, Any] = {**schema, "activation": self._activation, "networks": networks, "traces": traces}
         mu_raw = volumes * np.mean([np.exp(np.clip(_forward(ws, x, self._activation)[0], -30.0, 30.0)) for ws in networks], axis=0)
         backend["balance_factor"] = float(y.sum() / mu_raw.sum())
-        backend["train_mean_deviance"] = mean_poisson_deviance(y, backend["balance_factor"] * mu_raw)
-        backend["n_weights"] = int(sum(w.size + b.size for w, b in networks[0]))
+        mu = np.maximum(backend["balance_factor"] * mu_raw, 1e-12)
+        n, m = int(y.size), int(sum(w.size + b.size for w, b in networks[0]))
+        loglik = float(np.sum(y * np.log(mu) - mu - scipy.special.gammaln(y + 1.0)))
+        backend["train_mean_deviance"] = mean_poisson_deviance(y, mu)
+        backend["train_deviance"] = float(n * backend["train_mean_deviance"])
+        backend["log_likelihood"] = loglik
+        backend["aic"] = float(2.0 * m - 2.0 * loglik)
+        backend["bic"] = float(math.log(max(n, 1)) * m - 2.0 * loglik)
+        backend["n_weights"] = m
         return backend
 
     def _run_training(
@@ -506,8 +514,9 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         """Renvoie un dictionnaire récapitulatif des diagnostics du réseau de neurones.
 
         Returns:
-            Dictionnaire exposant ``n_weights``, ``train_mean_deviance``, ``balance_factor``,
-            ``best_epochs`` et ``validation_mean_deviances``.
+            Dictionnaire exposant ``n_weights``, ``train_deviance``, ``train_mean_deviance``,
+            ``log_likelihood``, ``aic``, ``bic``, ``balance_factor``, ``best_epochs`` et
+            ``validation_mean_deviances``.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas encore ajusté.
@@ -516,7 +525,11 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         traces = be["traces"]
         return {
             "n_weights": int(be["n_weights"]),
+            "train_deviance": float(be["train_deviance"]),
             "train_mean_deviance": float(be["train_mean_deviance"]),
+            "log_likelihood": float(be["log_likelihood"]),
+            "aic": float(be["aic"]),
+            "bic": float(be["bic"]),
             "balance_factor": float(be["balance_factor"]),
             "best_epochs": tuple(int(t["best_epoch"]) for t in traces),
             "validation_mean_deviances": tuple(float(t["validation_mean_deviance"]) for t in traces),

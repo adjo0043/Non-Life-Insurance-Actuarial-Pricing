@@ -1,9 +1,19 @@
 """Sous-package regroupant les modèles de fréquence de sinistres (Étudiant 1)."""
 
 from .baseline import BaselineExposureFrequencyModel
-from .gam import DEFAULT_SMOOTH_TERMS, GAMFrequencyModel, PoissonGAMFrequencyModel, SmoothTerm
+from .gam import GAMFrequencyModel, PoissonGAMFrequencyModel, smooth_variables
 from .gbm import GBMFrequencyModel
-from .glm import PoissonGLMFrequencyModel
+from .glm import (
+    GLMSpec,
+    GLMTerm,
+    PhasedGLMSelection,
+    PoissonGLMFrequencyModel,
+    SelectionConfig,
+    SelectionResult,
+    annual_stability,
+    load_glm,
+    phase_variables,
+)
 from .neural_network import (
     NeuralNetFrequencyModel,
     NeuralNetworkFrequencyModel,
@@ -13,15 +23,22 @@ from .random_forest import PoissonRandomForestFrequencyModel, RandomForestFreque
 
 __all__ = [
     "BaselineExposureFrequencyModel",
-    "DEFAULT_SMOOTH_TERMS",
     "GAMFrequencyModel",
     "GBMFrequencyModel",
+    "GLMSpec",
+    "GLMTerm",
     "NeuralNetFrequencyModel",
     "NeuralNetworkFrequencyModel",
+    "PhasedGLMSelection",
     "PoissonGAMFrequencyModel",
     "PoissonGLMFrequencyModel",
     "PoissonNeuralNetworkFrequencyModel",
     "PoissonRandomForestFrequencyModel",
     "RandomForestFrequencyModel",
-    "SmoothTerm",
+    "SelectionConfig",
+    "SelectionResult",
+    "annual_stability",
+    "load_glm",
+    "phase_variables",
+    "smooth_variables",
 ]

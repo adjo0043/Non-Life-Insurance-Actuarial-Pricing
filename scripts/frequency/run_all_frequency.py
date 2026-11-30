@@ -18,21 +18,14 @@ from pathlib import Path
 FREQ_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = FREQ_DIR.parents[1]
 
-# (script, sous-dossier de sortie, accepte --jobs, accepte --outputs, arguments supplémentaires)
-PIPELINE: tuple[tuple[str, str, bool, bool, tuple[str, ...]], ...] = (
-    ("run_frequency_glm_phases.py", "frequence_glm", False, False, ()),
-    ("run_frequency_glm_diagnostics.py", "frequence_glm", False, False, ()),
-    ("run_frequency_gam.py", "frequence_gam", False, False, ()),
-    ("run_frequency_rf.py", "frequence_rf", False, False, ()),
-    ("run_frequency_gbm.py", "frequence_gbm", True, False, ()),
-    ("run_frequency_nn.py", "frequence_nn", True, False, ()),
-    ("run_frequency_ycf_check.py", "frequence_ycf", False, True, ()),
-    ("run_frequency_gam2_checks.py", "frequence_gam2", True, False, ()),
-    ("run_frequency_bi.py", "frequence_bi", False, False, ()),
-    ("run_frequency_summary.py", "frequence_synthese", False, True, ()),
-    ("run_frequency_interpretation.py", "frequence_interpretation", True, True, ()),
-    ("run_game_audit.py", "game_audit", False, True, ("--peril", "md")),
-    ("run_game_audit.py", "game_audit", False, True, ("--peril", "bi")),
+# (script, sous-dossier de sortie, accepte --jobs). Le GLM passe en premier : les autres modèles
+# relisent sa spécification et s'y comparent.
+PIPELINE: tuple[tuple[str, str, bool], ...] = (
+    ("run_frequency_glm.py", "frequence_glm", False),
+    ("run_frequency_gam.py", "frequence_gam", False),
+    ("run_frequency_rf.py", "frequence_rf", False),
+    ("run_frequency_gbm.py", "frequence_gbm", True),
+    ("run_frequency_nn.py", "frequence_nn", True),
 )
 
 
@@ -45,38 +38,24 @@ def main() -> None:
     parser.add_argument("--outputs", "-o", default="outputs", help="dossier racine des sorties")
     parser.add_argument("--jobs", type=int, default=2, help="nombre de processus parallèles pour les grilles CV")
     parser.add_argument("--continue-on-error", action="store_true", help="continue même si un script échoue")
-    parser.add_argument(
-        "--skip-interpretation",
-        action="store_true",
-        help="ignore run_frequency_interpretation.py tout en exécutant la modélisation et l'audit game",
-    )
     args = parser.parse_args()
 
-    os.makedirs(args.outputs, exist_ok=True)
+    outputs_dir = Path(args.outputs)
+    if not outputs_dir.is_absolute():
+        outputs_dir = PROJECT_ROOT / outputs_dir
+    outputs_dir.mkdir(parents=True, exist_ok=True)
     total_start = time.time()
     failed: list[str] = []
 
-    active_pipeline = tuple(
-        item
-        for item in PIPELINE
-        if not (args.skip_interpretation and item[0] == "run_frequency_interpretation.py")
-    )
-    if args.skip_interpretation:
-        print("[INFO] Option --skip-interpretation active : run_frequency_interpretation.py ignoré.", flush=True)
-
-    for idx, (script_name, subdir, takes_jobs, takes_outputs, extra_args) in enumerate(active_pipeline, start=1):
+    for idx, (script_name, subdir, takes_jobs) in enumerate(PIPELINE, start=1):
         script_path = FREQ_DIR / script_name
-        outdir = os.path.join(args.outputs, subdir)
+        outdir = str(outputs_dir / subdir)
         cmd = [sys.executable, str(script_path), "-i", args.input, "-o", outdir]
         if takes_jobs:
             cmd.extend(["--jobs", str(args.jobs)])
-        if takes_outputs:
-            cmd.extend(["--outputs", args.outputs])
-        if extra_args:
-            cmd.extend(extra_args)
 
-        step_label = f"{script_name} {' '.join(extra_args)}".strip()
-        print(f"\n[{idx}/{len(active_pipeline)}] Exécution de {step_label} -> {outdir}", flush=True)
+        step_label = script_name
+        print(f"\n[{idx}/{len(PIPELINE)}] Exécution de {step_label} -> {outdir}", flush=True)
         step_start = time.time()
         result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=False)
         elapsed = time.time() - step_start
