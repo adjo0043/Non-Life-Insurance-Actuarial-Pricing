@@ -92,7 +92,14 @@ INK, GREY, GRID, EXPO_BAR = "#191919", "#7a7a7a", "#e6e6e6", "#d9d9d9"
 
 # Hyperparamètres constants repris des scripts individuels (pour garantir la correspondance du cache OOF).
 _GBM_DEFAULTS = dict(n_estimators=5000, subsample=0.5, validation_fraction=0.2, n_iter_no_change=400)
-_NN_COMMON = dict(activation="tanh", learning_rate=0.001, batch_size=5000, patience=20, min_category_exposure=100.0)
+_NN_COMMON = dict(
+    activation="tanh",
+    numeric_scaling="standard",
+    learning_rate=0.003,
+    batch_size=1024,
+    patience=20,
+    min_category_exposure=1000.0,
+)
 _RF_IGNORED = frozenset({"compute_oob"})
 
 
@@ -226,6 +233,15 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str) -> dict[st
         raw_ep = str(nn_row["epochs"]).strip().lower()
         epochs = 0 if raw_ep in ("arrêt", "arret", "0", "0.0") else int(float(raw_ep))
         n_nets = int(nn_row["n_networks"]) if "n_networks" in nn_row.index else 5
+        nn_common = dict(_NN_COMMON)
+        if "numeric_scaling" in nn_row.index and pd.notna(nn_row["numeric_scaling"]):
+            nn_common["numeric_scaling"] = str(nn_row["numeric_scaling"])
+        if "learning_rate" in nn_row.index and pd.notna(nn_row["learning_rate"]):
+            nn_common["learning_rate"] = float(nn_row["learning_rate"])
+        if "batch_size" in nn_row.index and pd.notna(nn_row["batch_size"]):
+            nn_common["batch_size"] = int(nn_row["batch_size"])
+        if "min_category_exposure" in nn_row.index and pd.notna(nn_row["min_category_exposure"]):
+            nn_common["min_category_exposure"] = float(nn_row["min_category_exposure"])
         stop = dict(max_epochs=300, validation_fraction=0.15) if epochs == 0 else dict(max_epochs=epochs, validation_fraction=None)
         nn = PoissonNeuralNetworkFrequencyModel(
             PHASE,
@@ -236,7 +252,7 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str) -> dict[st
             random_state=seed,
             include_risk_year=True,
             **stop,
-            **_NN_COMMON,
+            **nn_common,
         )
         models["NN"] = (nn, {})
 

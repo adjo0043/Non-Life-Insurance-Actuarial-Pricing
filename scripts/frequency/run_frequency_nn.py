@@ -5,10 +5,10 @@ Usage :
 
 Pour chaque péril : grille (couches cachées, pénalité L2, durée d'apprentissage) jugée en validation
 croisée 5 plis ; la durée vaut soit un nombre fixe d'époques sur toutes les polices, soit un arrêt sur
-15 % des polices tenues à l'écart. Chaque modèle est la moyenne de plusieurs réseaux. Modèle retenu au
-minimum de la déviance 5-CV, comparaison appariée au GLM sélectionné, trajectoires d'apprentissage,
-dépendances partielles et prédictions game. Chaque réglage est mis en cache : une exécution
-interrompue reprend où elle s'est arrêtée.
+15 % des polices tenues à l'écart. Chaque modèle est la moyenne de plusieurs réseaux aux entrées continues
+centrées-réduites. Modèle retenu selon la règle de parcimonie à un écart-type apparié sur les 5 plis,
+comparaison appariée au GLM sélectionné, trajectoires d'apprentissage, dépendances partielles et
+prédictions game. Chaque réglage est mis en cache : une exécution interrompue reprend où elle s'est arrêtée.
 
 Sorties par péril : nn_<péril>_grid_cv.csv, nn_<péril>_calibration_oof.csv,
 game_predictions_nn_<péril>.csv et figures fig_nn_<péril>_*.png ; summary_nn.csv pour l'ensemble des périls.
@@ -37,7 +37,7 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached_oof_cv, resolve_oof_cache_dir, save_cached_oof_cv  # noqa: E402
-from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report  # noqa: E402
+from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report, paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     BLUE,
     GRID,
@@ -57,14 +57,65 @@ from _common import (  # noqa: E402
     write_game_predictions,
 )
 
-# Grilles par péril ; durée 0 : arrêt sur 15 % tenus à l'écart, sinon nombre fixe d'époques. La sinistralité
-# BI, quinze fois plus rare, appelle des réseaux plus petits et des pénalités plus fortes.
+# Grilles par péril ; durée 0 : arrêt sur 15 % tenus à l'écart, sinon nombre fixe d'époques.
+# L'échelle de la pénalité L2 suit celle de la déviance moyenne de Poisson (~0,18 en MD contre ~0,023 en BI),
+# afin de régulariser les indicatrices sans écraser les poids vers zéro sur le péril corporel rare.
 GRIDS: dict[str, dict[str, tuple]] = {
-    "md": {"layers": ((5,), (10,), (20,), (10, 5), (20, 10)), "l2": (0.0, 1e-4), "epochs": (0, 10, 20, 40)},
-    "bi": {"layers": ((2,), (4,), (8,)), "l2": (1e-3, 1e-2), "epochs": (0, 10, 25, 50)},
+    "md": {"layers": ((5,), (10,), (20,), (10, 5)), "l2": (0.0, 1e-5, 1e-4), "epochs": (0, 15, 30)},
+    "bi": {"layers": ((2,), (4,), (8,)), "l2": (0.0, 1e-6, 1e-5), "epochs": (0, 15, 30)},
 }
 N_NETWORKS = 5
-COMMON = dict(activation="tanh", learning_rate=0.001, batch_size=5000, patience=20, min_category_exposure=100.0)
+COMMON = dict(
+    activation="tanh",
+    numeric_scaling="standard",
+    learning_rate=0.003,
+    batch_size=1024,
+    patience=20,
+    min_category_exposure=1000.0,
+)
+
+
+def _count_weights(n_in: int, layers: tuple[int, ...]) -> int:
+    """Nombre exact de poids synaptiques (biais inclus) d'un réseau pour ``n_in`` colonnes d'entrée."""
+    sizes = (n_in, *layers, 1)
+    return sum((a + 1) * b for a, b in zip(sizes[:-1], sizes[1:]))
+
+
+def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.DataFrame, pd.Series]:
+    """Sélectionne le réseau le plus parcimonieux à moins d'une erreur-type appariée du minimum 5-CV."""
+    fold_cols = [f"pli_{k + 1}" for k in range(len(data.folds))]
+    fold_sizes = np.array([va.size() for _, va, _ in data.folds], dtype=np.float64)
+    fold_totals = grid[fold_cols].to_numpy(dtype=np.float64) * fold_sizes[None, :]
+    min_pos = int(np.argmin(grid["dev_cv"].to_numpy(dtype=np.float64)))
+    ref_totals = fold_totals[min_pos]
+
+    enriched = grid.copy()
+    n_weights_col, deltas, ses, within = [], [], [], []
+    for pos, row in enumerate(enriched.itertuples(index=False)):
+        layers_tup = tuple(int(h) for h in str(row.layers).split("-"))
+        n_weights_col.append(_count_weights(n_in, layers_tup))
+        comp = paired_fold_comparison(fold_totals[pos], ref_totals, min_tolerance=0.0, n_std_errors=1.0)
+        deltas.append(float(comp.delta))
+        ses.append(float(comp.std_error))
+        within.append(bool(comp.delta <= comp.tolerance))
+
+    enriched["n_weights"] = n_weights_col
+    enriched["delta_vs_min"] = deltas
+    enriched["se_vs_min"] = ses
+    enriched["within_1se"] = within
+
+    eligible = enriched[enriched["within_1se"]]
+    best_idx = min(
+        eligible.index,
+        key=lambda idx: (
+            int(enriched.loc[idx, "n_weights"]),
+            len(str(enriched.loc[idx, "layers"]).split("-")),
+            -float(enriched.loc[idx, "l2"]),
+            float(enriched.loc[idx, "dev_cv"]),
+        ),
+    )
+    enriched["chosen_1se"] = enriched.index == best_idx
+    return enriched, enriched.loc[best_idx]
 
 
 def _nn(layers: tuple[int, ...], l2: float, epochs: int, seed: int) -> PoissonNeuralNetworkFrequencyModel:
@@ -147,9 +198,10 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     tasks = [delayed(_evaluate_stop)(h, l2, data, cache_dir, args.seed) for l2 in g["l2"] for h in g["layers"] if 0 in g["epochs"]]
     if fixed:
         tasks += [delayed(_evaluate_fixed)(h, l2, fixed, data, cache_dir, args.seed) for l2 in g["l2"] for h in g["layers"]]
-    grid = pd.DataFrame([r for rows in Parallel(n_jobs=args.jobs)(tasks) for r in rows]).sort_values(["epochs", "l2", "layers"])
+    grid = pd.DataFrame([r for rows in Parallel(n_jobs=args.jobs)(tasks) for r in rows]).sort_values(["epochs", "l2", "layers"]).reset_index(drop=True)
+    probe_n_in = len(_nn((2,), 0.0, 1, args.seed)._prepare_fit_arrays(data.prepared)[3]["input_names"])
+    grid, best = _select_1se(grid, data, probe_n_in)
     save_table(outdir, f"nn_{peril}_grid_cv", grid, show=True)
-    best = grid.loc[grid["dev_cv"].idxmin()]
     layers, l2, epochs = tuple(int(h) for h in str(best["layers"]).split("-")), float(best["l2"]), int(best["epochs"])
     model = _nn(layers, l2, epochs, args.seed)
     cv, oof, _ = cross_validate(model, data, cache_dir, cache_key("NN", peril))
@@ -157,9 +209,21 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     nn = model.fit(data.prepared)
     diag = nn.diagnostics_summary()
     row, calibration = assess(f"NN_{peril}", cv, oof, data, glm_cv)
-    row |= {"layers": best["layers"], "l2": l2, "epochs": epochs or "arrêt", "n_networks": N_NETWORKS, "n_weights": diag["n_weights"],
-            "train_deviance": diag["train_deviance"], "aic": diag["aic"], "bic": diag["bic"],
-            "median_best_epoch": float(np.median(diag["best_epochs"]))}
+    row |= {
+        "layers": best["layers"],
+        "l2": l2,
+        "epochs": epochs or "arrêt",
+        "n_networks": N_NETWORKS,
+        "n_weights": diag["n_weights"],
+        "numeric_scaling": COMMON["numeric_scaling"],
+        "learning_rate": COMMON["learning_rate"],
+        "batch_size": COMMON["batch_size"],
+        "min_category_exposure": COMMON["min_category_exposure"],
+        "train_deviance": diag["train_deviance"],
+        "aic": diag["aic"],
+        "bic": diag["bic"],
+        "median_best_epoch": float(np.median(diag["best_epochs"])),
+    }
     save_table(outdir, f"nn_{peril}_calibration_oof", calibration, show=True)
     write_game_predictions(nn, data, outdir, "nn")
     plot_paths(data, nn, outdir)

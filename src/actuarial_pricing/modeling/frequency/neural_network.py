@@ -30,6 +30,7 @@ __all__ = [
 ]
 
 _ACTIVATIONS: Final[tuple[str, ...]] = ("tanh", "sigmoid")
+_SCALINGS: Final[tuple[str, ...]] = ("standard", "symmetric", "minmax")
 _OPTIMIZERS: Final[tuple[str, ...]] = ("adam", "momentum")
 _OUTPUT_INITS: Final[tuple[str, ...]] = ("random", "zero")
 _RARE_LEVEL: Final[str] = "_RARE_OR_UNSEEN_"
@@ -83,9 +84,9 @@ def _gradients(weights: Sequence[tuple[np.ndarray, np.ndarray]], x: np.ndarray, 
 
 
 def _init_weights(n_in: int, hidden: Sequence[int], intercept: float, rng: np.random.Generator) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Tire des poids gaussiens de variance 1 / nombre d'entrées ; le biais de sortie part de la fréquence moyenne."""
+    """Tire des poids et biais cachés gaussiens proches de zéro (Slide 131) ; le biais de sortie part de la fréquence moyenne."""
     sizes = [n_in, *hidden, 1]
-    weights = [(rng.normal(0.0, 1.0 / math.sqrt(a), size=(a, b)), np.zeros(b)) for a, b in zip(sizes[:-1], sizes[1:])]
+    weights = [(rng.normal(0.0, 1.0 / math.sqrt(a), size=(a, b)), rng.normal(0.0, 0.5, size=b)) for a, b in zip(sizes[:-1], sizes[1:])]
     weights[-1] = (weights[-1][0], np.array([intercept]))
     return weights
 
@@ -158,6 +159,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         features: Variables explicatives (toutes celles jusqu'à la phase par défaut).
         hidden_layers: Nombre de neurones de chaque couche cachée.
         activation: Fonction d'activation des couches cachées ("tanh" ou "sigmoid").
+        numeric_scaling: Normalisation des variables continues ("standard" : centrée-réduite, "symmetric" : [-1, 1], "minmax" : [0, 1]).
         optimizer: Méthode de descente ("adam" ou "momentum").
         learning_rate: Pas de la descente de gradient (> 0).
         momentum: Coefficient d'inertie de la méthode du moment, dans [0, 1).
@@ -187,18 +189,19 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         phase: ModelingPhase,
         features: Optional[Sequence[str]] = None,
         *,
-        hidden_layers: Sequence[int] = (20,),
+        hidden_layers: Sequence[int] = (10,),
         activation: str = "tanh",
+        numeric_scaling: str = "standard",
         optimizer: str = "adam",
-        learning_rate: float = 0.002,
+        learning_rate: float = 0.003,
         momentum: float = 0.9,
-        batch_size: int = 5000,
+        batch_size: int = 1024,
         max_epochs: int = 300,
         patience: int = 20,
         l2_penalty: float = 0.0,
         validation_fraction: Optional[float] = 0.15,
         n_networks: int = 1,
-        min_category_exposure: float = 100.0,
+        min_category_exposure: float = 500.0,
         random_state: Optional[int] = None,
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
@@ -210,6 +213,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model)
         self._hidden_layers = tuple(hidden_layers) if isinstance(hidden_layers, Sequence) and not isinstance(hidden_layers, str) else hidden_layers
         self._activation = activation
+        self._numeric_scaling = numeric_scaling
         self._optimizer = optimizer
         self._learning_rate = learning_rate
         self._momentum = momentum
@@ -231,6 +235,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return {
             "hidden_layers": self._hidden_layers,
             "activation": self._activation,
+            "numeric_scaling": self._numeric_scaling,
             "optimizer": self._optimizer,
             "learning_rate": self._learning_rate,
             "momentum": self._momentum,
@@ -276,8 +281,8 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return raw
 
     def _learn_schema(self, raw: Mapping[str, np.ndarray], columns: Sequence[str], exposures: np.ndarray) -> dict[str, Any]:
-        """Fige les bornes des variables numériques et les modalités des indicatrices."""
-        scaling: dict[str, tuple[float, float, float]] = {}
+        """Fige les paramètres de normalisation des continues (Slide 126) et les modalités des indicatrices."""
+        scaling: dict[str, tuple[float, float, float, str]] = {}
         levels: dict[str, tuple[str, ...]] = {}
         references: dict[str, str] = {}
         names: list[str] = []
@@ -301,14 +306,24 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
                 names.extend(f"{col}[{l}]" for l in levels[col])
             else:
                 finite = values[np.isfinite(values)]
-                lo, hi = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
-                scaling[col] = (float(np.median(finite)) if finite.size else 0.0, lo, hi if hi > lo else lo + 1.0)
+                med = float(np.median(finite)) if finite.size else 0.0
+                if not finite.size or bool(np.all((finite == 0.0) | (finite == 1.0))):
+                    # Les indicatrices binaires (0/1) restent codées en {0, 1} comme les modalités catégorielles.
+                    scaling[col] = (med, 0.0, 1.0, "binary")
+                elif self._numeric_scaling == "standard":
+                    center = float(finite.mean())
+                    std = float(finite.std())
+                    scaling[col] = (med, center, std if std > 1e-12 else 1.0, "standard")
+                else:
+                    lo, hi = float(finite.min()), float(finite.max())
+                    span = hi - lo if hi > lo else 1.0
+                    scaling[col] = (med, lo, span, self._numeric_scaling)
                 names.append(col)
         return {"columns": tuple(columns), "scaling": MappingProxyType(scaling), "levels": MappingProxyType(levels), "references": MappingProxyType(references), "input_names": tuple(names)}
 
     @staticmethod
     def _design(raw: Mapping[str, np.ndarray], schema: Mapping[str, Any]) -> np.ndarray:
-        """Construit la matrice d'entrée : variables numériques sur [0, 1] (bornées) et indicatrices."""
+        """Construit la matrice d'entrée : continues normalisées (Slide 126), binaires {0, 1} et indicatrices."""
         blocks: list[np.ndarray] = []
         for col in schema["columns"]:
             values = raw[col]
@@ -334,9 +349,21 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
                     block[valid, row_col[valid]] = 1.0
                 blocks.append(block)
             else:
-                med, lo, hi = schema["scaling"][col]
+                sc = schema["scaling"][col]
+                med, loc, scale = sc[0], sc[1], sc[2]
+                mode = sc[3] if len(sc) > 3 else "minmax"
                 filled = np.where(np.isfinite(values), values, med)
-                blocks.append(np.clip((filled - lo) / (hi - lo), -0.5, 1.5)[:, None])
+                if mode == "binary":
+                    col_vec = np.clip(filled, 0.0, 1.0)
+                elif mode == "standard":
+                    col_vec = np.clip((filled - loc) / scale, -5.0, 5.0)
+                elif mode == "symmetric":
+                    col_vec = np.clip(2.0 * (filled - loc) / scale - 1.0, -2.0, 2.0)
+                else:
+                    # Compatible avec l'ancien format à 3 éléments (med, lo, hi).
+                    denom = (scale - loc) if len(sc) == 3 else scale
+                    col_vec = np.clip((filled - loc) / denom, -0.5, 1.5)
+                blocks.append(col_vec[:, None])
         return np.hstack(blocks)
 
     def _prepare_fit_arrays(self, prepared_dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
@@ -587,6 +614,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         if not (
             isinstance(hidden, tuple) and len(hidden) >= 1 and all(_is_int(h, 1) for h in hidden)
             and getattr(self, "_activation", "tanh") in _ACTIVATIONS
+            and getattr(self, "_numeric_scaling", "standard") in _SCALINGS
             and getattr(self, "_optimizer", "adam") in _OPTIMIZERS
             and getattr(self, "_output_init", "random") in _OUTPUT_INITS
             and _is_real(getattr(self, "_learning_rate", 0.001), 0.0, low_open=True)
