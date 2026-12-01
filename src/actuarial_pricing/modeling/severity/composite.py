@@ -1,0 +1,431 @@
+"""Modèles composites de sévérité : couche attritionnelle (<= seuil), propension et excès GPD."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, Optional, Self
+
+import numpy as np
+from scipy.stats import genpareto
+
+from actuarial_pricing.analytics.exposure import severity_inflation_index
+from actuarial_pricing.domain.dataset import PolicyDataset
+from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
+from actuarial_pricing.modeling.base import ActuarialModel, SeverityModel
+
+from ._design import SeverityDesign, fit_gamma_or_lognormal
+
+__all__ = [
+    "AttritionalSeverityModel",
+    "CompositeSplicedSeverityModel",
+    "ExceedancePropensityModel",
+    "GPDExcessSeverityModel",
+]
+
+
+def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
+    if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
+        return False
+    return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
+
+
+def _compute_year_thresholds(
+    dataset: PolicyDataset,
+    threshold_quantile: float,
+    reference_year: int,
+    *,
+    inflation_cap_quantile: float = 0.95,
+) -> tuple[float, Mapping[int, float]]:
+    """Apprend sans fuite le seuil de référence ``u_ref`` et les facteurs d'indexation annuels sur ``dataset``."""
+    try:
+        idx_map = dict(
+            severity_inflation_index(dataset, base_year=reference_year, cap_quantile=inflation_cap_quantile)
+        )
+    except Exception:
+        years_u = np.unique(dataset.column_array("admi_risk_year")).astype(int).tolist()
+        idx_map = {int(y): 1.0 for y in years_u}
+    counts = np.asarray(dataset.column_array("claim_number"), dtype=np.float64)
+    amounts = np.asarray(dataset.column_array("claim_amount"), dtype=np.float64)
+    years = np.asarray(dataset.column_array("admi_risk_year"), dtype=np.int64)
+    hit = counts >= 1.0
+    unit_sev = amounts[hit] / counts[hit]
+    factors = np.array([float(idx_map.get(int(y), 1.0)) for y in years[hit]], dtype=np.float64)
+    indexed = unit_sev * factors
+    u_ref = float(np.quantile(indexed, threshold_quantile))
+    # Seuil nominal par année t : u_t = u_ref / factor_t (car S_t * factor_t > u_ref <=> S_t > u_ref / factor_t)
+    thresholds_by_year = {int(y): u_ref / max(float(f), 1e-8) for y, f in idx_map.items()}
+    return u_ref, MappingProxyType(thresholds_by_year)
+
+
+def _policy_thresholds(
+    years: np.ndarray,
+    thresholds_by_year: Mapping[int, float],
+    default_u: float,
+) -> np.ndarray:
+    return np.array([float(thresholds_by_year.get(int(y), default_u)) for y in years], dtype=np.float64)
+
+
+class AttritionalSeverityModel(SeverityModel):
+    """Modèle de sévérité attritionnelle : ajuste un ``SeverityModel`` sur ``min(S_i, u_t)``."""
+
+    def __init__(
+        self,
+        inner_model: SeverityModel,
+        *,
+        threshold_quantile: float = 0.95,
+    ) -> None:
+        if not isinstance(inner_model, SeverityModel):
+            raise TypeError(f"inner_model must be a SeverityModel, got {type(inner_model).__name__}")
+        super().__init__(
+            inner_model.phase,
+            inner_model.features,
+            include_risk_year=inner_model.include_risk_year,
+            reference_prediction_year=inner_model.reference_prediction_year,
+            base_model=inner_model.base_model,
+            model_value_ratio=inner_model.model_value_ratio,
+            min_severity_floor=inner_model.min_severity_floor,
+        )
+        self._inner_template = inner_model
+        self._threshold_quantile = float(threshold_quantile) if isinstance(threshold_quantile, int) and not isinstance(threshold_quantile, bool) else threshold_quantile
+        self._fitted_inner: Optional[SeverityModel] = None
+        self._u_ref: float = 0.0
+        self._thresholds_by_year: Optional[Mapping[int, float]] = None
+        if not self._rep_ok():
+            raise ValueError("Invalid parameters for AttritionalSeverityModel")
+
+    def _hyperparameters(self) -> Mapping[str, Any]:
+        return {"threshold_quantile": self._threshold_quantile, "inner": dict(self._inner_template.hyperparameters)}
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        u_ref, u_by_yr = _compute_year_thresholds(
+            prepared_dataset, self._threshold_quantile, self.reference_prediction_year
+        )
+        counts = np.asarray(prepared_dataset.column_array("claim_number"), dtype=np.float64)
+        amounts = np.asarray(prepared_dataset.column_array("claim_amount"), dtype=np.float64)
+        years = self._effective_risk_years(prepared_dataset, fitting=True)
+        u_vec = _policy_thresholds(years, u_by_yr, u_ref)
+        capped_amounts = counts * np.minimum(amounts / np.maximum(counts, 1.0), u_vec)
+        capped_ds = prepared_dataset._with_col_overrides({"claim_amount": capped_amounts})
+        fitted_inner = self._inner_template.fit(capped_ds)
+        return self._fitted_copy(
+            prepared_dataset,
+            _fitted_inner=fitted_inner,
+            _u_ref=u_ref,
+            _thresholds_by_year=u_by_yr,
+        )
+
+    def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        if self._fitted_inner is None:
+            raise UnfittedModelError("AttritionalSeverityModel must be fitted before predict()")
+        return self._fitted_inner.predict(dataset)
+
+    def _rep_ok(self) -> bool:
+        return (
+            super()._rep_ok()
+            and isinstance(self._inner_template, SeverityModel)
+            and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
+        )
+
+
+class ExceedancePropensityModel(ActuarialModel):
+    """Modèle de propension ``P(S_i > u_t | N_i >= 1, X_i)`` (régression logistique régularisée)."""
+
+    def __init__(
+        self,
+        phase: ModelingPhase,
+        features: Optional[Sequence[str]] = None,
+        *,
+        threshold_quantile: float = 0.95,
+        alpha: float = 1e-2,
+        include_risk_year: bool = True,
+        reference_prediction_year: int = 2024,
+    ) -> None:
+        super().__init__(
+            phase,
+            features,
+            include_risk_year=include_risk_year,
+            reference_prediction_year=reference_prediction_year,
+        )
+        self._threshold_quantile = float(threshold_quantile) if isinstance(threshold_quantile, int) and not isinstance(threshold_quantile, bool) else threshold_quantile
+        self._alpha = float(alpha) if isinstance(alpha, int) and not isinstance(alpha, bool) else alpha
+        self._design: Optional[SeverityDesign] = None
+        self._beta: Optional[np.ndarray] = None
+        if not self._rep_ok():
+            raise ValueError("Invalid parameters for ExceedancePropensityModel")
+
+    def _hyperparameters(self) -> Mapping[str, Any]:
+        return {"threshold_quantile": self._threshold_quantile, "alpha": self._alpha}
+
+    def _prepare_training_subset(self, dataset: PolicyDataset) -> PolicyDataset:
+        return dataset.filter_positive_claims()
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        u_ref, u_by_yr = _compute_year_thresholds(
+            prepared_dataset, self._threshold_quantile, self.reference_prediction_year
+        )
+        counts = np.asarray(prepared_dataset.column_array("claim_number"), dtype=np.float64)
+        amounts = np.asarray(prepared_dataset.column_array("claim_amount"), dtype=np.float64)
+        eff_years = self._effective_risk_years(prepared_dataset, fitting=True)
+        u_vec = _policy_thresholds(eff_years, u_by_yr, u_ref)
+        y_bin = (amounts / np.maximum(counts, 1.0) > u_vec).astype(np.float64)
+
+        design = SeverityDesign.learn(
+            prepared_dataset,
+            self.features,
+            effective_years=eff_years,
+            include_risk_year=self.include_risk_year,
+            reference_year=self.reference_prediction_year,
+            weights=counts,
+            geo_granularity="region",
+            min_level_claims=20.0,
+        )
+        x = design.build_parametric(prepared_dataset, effective_years=eff_years)
+        p_cols = x.shape[1]
+        w_sum = float(np.sum(counts))
+        p_bar = float(np.clip(np.sum(counts * y_bin) / max(w_sum, 1.0), 1e-4, 1.0 - 1e-4))
+        beta = np.zeros(p_cols, dtype=np.float64)
+        beta[0] = math.log(p_bar / (1.0 - p_bar))
+        pen = np.full(p_cols, max(self._alpha, 1e-6) * w_sum, dtype=np.float64)
+        pen[0] = 0.0
+
+        # Newton-Raphson logistique pondéré
+        for _ in range(50):
+            eta = np.clip(x @ beta, -15.0, 15.0)
+            prob = 1.0 / (1.0 + np.exp(-eta))
+            w_irls = counts * np.maximum(prob * (1.0 - prob), 1e-6)
+            grad = x.T @ (counts * (y_bin - prob)) - pen * beta
+            hess = x.T @ (x * w_irls[:, None]) + np.diag(pen)
+            try:
+                step = np.linalg.solve(hess, grad)
+            except np.linalg.LinAlgError:
+                break
+            beta = beta + step
+            if float(np.max(np.abs(step))) < 1e-7:
+                break
+
+        return self._fitted_copy(prepared_dataset, _design=design, _beta=beta)
+
+    def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        if self._design is None or self._beta is None:
+            raise UnfittedModelError("ExceedancePropensityModel must be fitted before predict()")
+        eff_years = self._effective_risk_years(dataset, fitting=False)
+        x = self._design.build_parametric(dataset, effective_years=eff_years)
+        eta = np.clip(x @ self._beta, -15.0, 15.0)
+        return np.clip(1.0 / (1.0 + np.exp(-eta)), 1e-6, 1.0 - 1e-6)
+
+    def _rep_ok(self) -> bool:
+        return (
+            super()._rep_ok()
+            and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
+            and _is_real(self._alpha, 0.0)
+        )
+
+
+class GPDExcessSeverityModel(SeverityModel):
+    """Modèle d'excès moyen au-delà du seuil ``u_t`` par loi de Pareto généralisée (EVT) indexée."""
+
+    def __init__(
+        self,
+        phase: ModelingPhase = ModelingPhase.PHASE_1_DRIVER_VEHICLE,
+        features: Optional[Sequence[str]] = None,
+        *,
+        threshold_quantile: float = 0.95,
+        max_xi: float = 0.80,
+        include_risk_year: bool = True,
+        reference_prediction_year: int = 2024,
+    ) -> None:
+        super().__init__(
+            phase,
+            features,
+            include_risk_year=include_risk_year,
+            reference_prediction_year=reference_prediction_year,
+        )
+        self._threshold_quantile = float(threshold_quantile) if isinstance(threshold_quantile, int) and not isinstance(threshold_quantile, bool) else threshold_quantile
+        self._max_xi = float(max_xi) if isinstance(max_xi, int) and not isinstance(max_xi, bool) else max_xi
+        self._mean_excess_ref: float = 0.0
+        self._u_ref: float = 0.0
+        self._thresholds_by_year: Optional[Mapping[int, float]] = None
+        self._xi: float = 0.0
+        self._sigma: float = 0.0
+        if not self._rep_ok():
+            raise ValueError("Invalid parameters for GPDExcessSeverityModel")
+
+    @property
+    def gpd_params(self) -> dict[str, float]:
+        """Paramètres GPD appris au niveau de référence ``(u_ref, xi, sigma, mean_excess_ref)``."""
+        if not self._is_fitted:
+            raise UnfittedModelError("GPDExcessSeverityModel is not fitted")
+        return {
+            "u_ref": self._u_ref,
+            "xi": self._xi,
+            "sigma": self._sigma,
+            "mean_excess_ref": self._mean_excess_ref,
+        }
+
+    def _hyperparameters(self) -> Mapping[str, Any]:
+        return {"threshold_quantile": self._threshold_quantile, "max_xi": self._max_xi}
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        u_ref, u_by_yr = _compute_year_thresholds(
+            prepared_dataset, self._threshold_quantile, self.reference_prediction_year
+        )
+        counts = np.asarray(prepared_dataset.column_array("claim_number"), dtype=np.float64)
+        amounts = np.asarray(prepared_dataset.column_array("claim_amount"), dtype=np.float64)
+        eff_years = self._effective_risk_years(prepared_dataset, fitting=True)
+        u_vec = _policy_thresholds(eff_years, u_by_yr, u_ref)
+        unit_sev = amounts / np.maximum(counts, 1.0)
+        # Ramène les excédents au niveau de l'exercice de référence
+        scale_to_ref = u_ref / np.maximum(u_vec, 1e-8)
+        indexed_sev = unit_sev * scale_to_ref
+        excess = indexed_sev[indexed_sev > u_ref] - u_ref
+
+        if excess.size >= 15:
+            xi_hat, _, sigma_hat = genpareto.fit(excess, floc=0.0)
+            xi_eff = float(np.clip(xi_hat, -0.45, self._max_xi))
+            gpd_mean = float(sigma_hat / max(1.0 - xi_eff, 1e-3))
+            emp_mean = float(np.mean(excess))
+            # Stabilisation : si xi_hat approche la zone de variance/moyenne infinie, ancre sur l'excès moyen empirique
+            mean_excess_ref = emp_mean if xi_hat >= self._max_xi else 0.5 * (gpd_mean + emp_mean) if xi_hat > 0.5 else gpd_mean
+        elif excess.size > 0:
+            xi_eff, sigma_hat = 0.0, float(np.mean(excess))
+            mean_excess_ref = sigma_hat
+        else:
+            xi_eff, sigma_hat = 0.0, max(0.1 * u_ref, 1.0)
+            mean_excess_ref = sigma_hat
+
+        return self._fitted_copy(
+            prepared_dataset,
+            _mean_excess_ref=max(float(mean_excess_ref), 1.0),
+            _u_ref=u_ref,
+            _thresholds_by_year=u_by_yr,
+            _xi=float(xi_eff),
+            _sigma=float(sigma_hat),
+        )
+
+    def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        if self._thresholds_by_year is None:
+            raise UnfittedModelError("GPDExcessSeverityModel must be fitted before predict()")
+        if self.include_risk_year:
+            eff_years = self._effective_risk_years(dataset, fitting=False)
+            u_vec = _policy_thresholds(eff_years, self._thresholds_by_year, self._u_ref)
+            scale_from_ref = u_vec / max(self._u_ref, 1e-8)
+            return np.maximum(self._mean_excess_ref * scale_from_ref, 1e-6)
+        return np.full(dataset.size(), max(self._mean_excess_ref, 1e-6), dtype=np.float64)
+
+    def _rep_ok(self) -> bool:
+        return (
+            super()._rep_ok()
+            and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
+            and _is_real(self._max_xi, 0.1, 0.99)
+        )
+
+
+class CompositeSplicedSeverityModel(SeverityModel):
+    """Modèle de sévérité composite ``S_attr + Propension * Exces_GPD`` (Slide 14).
+
+    Peut s'évaluer directement en validation croisée comme un ``SeverityModel`` unique,
+    et fournit ses trois composantes ajustées à ``TechnicalTariffEngine``.
+    """
+
+    def __init__(
+        self,
+        base_severity_model: SeverityModel,
+        *,
+        threshold_quantile: float = 0.95,
+        propensity_alpha: float = 1e-2,
+        recalibrate_total_balance: bool = True,
+    ) -> None:
+        if not isinstance(base_severity_model, SeverityModel):
+            raise TypeError(f"base_severity_model must be a SeverityModel, got {type(base_severity_model).__name__}")
+        super().__init__(
+            base_severity_model.phase,
+            base_severity_model.features,
+            include_risk_year=base_severity_model.include_risk_year,
+            reference_prediction_year=base_severity_model.reference_prediction_year,
+            min_severity_floor=base_severity_model.min_severity_floor,
+        )
+        self._base_template = base_severity_model
+        self._threshold_quantile = float(threshold_quantile) if isinstance(threshold_quantile, int) and not isinstance(threshold_quantile, bool) else threshold_quantile
+        self._propensity_alpha = float(propensity_alpha) if isinstance(propensity_alpha, int) and not isinstance(propensity_alpha, bool) else propensity_alpha
+        self._recalibrate_total_balance = recalibrate_total_balance
+
+        self._attritional: Optional[AttritionalSeverityModel] = None
+        self._propensity: Optional[ExceedancePropensityModel] = None
+        self._excess: Optional[GPDExcessSeverityModel] = None
+        self._total_balance_factor: float = 1.0
+
+        if not self._rep_ok():
+            raise ValueError("Invalid parameters for CompositeSplicedSeverityModel")
+
+    @property
+    def components(self) -> tuple[AttritionalSeverityModel, ExceedancePropensityModel, GPDExcessSeverityModel]:
+        """Renvoie le triplet ``(sev_model, propensity_model, excess_sev_model)`` ajusté."""
+        if not self._is_fitted or self._attritional is None or self._propensity is None or self._excess is None:
+            raise UnfittedModelError("CompositeSplicedSeverityModel must be fitted before reading components")
+        return self._attritional, self._propensity, self._excess
+
+    @property
+    def total_balance_factor(self) -> float:
+        """Facteur multiplicatif assurant l'équilibre exact sur la charge totale d'apprentissage."""
+        return self._total_balance_factor
+
+    def _hyperparameters(self) -> Mapping[str, Any]:
+        return {
+            "threshold_quantile": self._threshold_quantile,
+            "propensity_alpha": self._propensity_alpha,
+            "recalibrate_total_balance": self._recalibrate_total_balance,
+            "base": dict(self._base_template.hyperparameters),
+        }
+
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        attr_m = AttritionalSeverityModel(self._base_template, threshold_quantile=self._threshold_quantile).fit(prepared_dataset)
+        prop_m = ExceedancePropensityModel(
+            self.phase,
+            self.features,
+            threshold_quantile=self._threshold_quantile,
+            alpha=self._propensity_alpha,
+            include_risk_year=self.include_risk_year,
+            reference_prediction_year=self.reference_prediction_year,
+        ).fit(prepared_dataset)
+        exc_m = GPDExcessSeverityModel(
+            self.phase,
+            self.features,
+            threshold_quantile=self._threshold_quantile,
+            include_risk_year=self.include_risk_year,
+            reference_prediction_year=self.reference_prediction_year,
+        ).fit(prepared_dataset)
+
+        bal = 1.0
+        if self._recalibrate_total_balance:
+            w = np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64)
+            y_raw = np.asarray(self._training_average_severity(prepared_dataset), dtype=np.float64)
+            raw_total = attr_m.predict(prepared_dataset) + prop_m.predict(prepared_dataset) * exc_m.predict(prepared_dataset)
+            bal = float(np.sum(w * y_raw) / max(float(np.sum(w * raw_total)), 1e-12))
+
+        return self._fitted_copy(
+            prepared_dataset,
+            _attritional=attr_m,
+            _propensity=prop_m,
+            _excess=exc_m,
+            _total_balance_factor=bal,
+        )
+
+    def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        if self._attritional is None or self._propensity is None or self._excess is None:
+            raise UnfittedModelError("CompositeSplicedSeverityModel must be fitted before predict()")
+        combined = (
+            self._attritional.predict(dataset)
+            + self._propensity.predict(dataset) * self._excess.predict(dataset)
+        )
+        return np.maximum(self._total_balance_factor * combined, 1e-6)
+
+    def _rep_ok(self) -> bool:
+        return (
+            super()._rep_ok()
+            and isinstance(self._base_template, SeverityModel)
+            and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
+            and _is_real(self._propensity_alpha, 0.0)
+            and isinstance(self._recalibrate_total_balance, bool)
+        )

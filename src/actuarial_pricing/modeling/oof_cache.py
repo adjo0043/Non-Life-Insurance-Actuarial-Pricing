@@ -119,6 +119,7 @@ def _model_spec(
         spec["exposure_treatment"] = str(model.exposure_treatment)
     if isinstance(model, SeverityModel):
         spec["model_value_ratio"] = bool(model.model_value_ratio)
+        spec["min_severity_floor"] = float(model.min_severity_floor)
     return spec
 
 

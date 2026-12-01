@@ -51,6 +51,7 @@ class GBMSeverityModel(SeverityModel):
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
         model_value_ratio: bool = False,
+        min_severity_floor: float = 0.0,
     ) -> None:
         """Initialise un modèle GBM de sévérité non entraîné.
 
@@ -77,7 +78,7 @@ class GBMSeverityModel(SeverityModel):
         Raises:
             ValueError: Si un hyperparamètre ou une contrainte de monotonie est invalide.
         """
-        super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model, model_value_ratio=model_value_ratio)
+        super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model, model_value_ratio=model_value_ratio, min_severity_floor=min_severity_floor)
         self._n_estimators = n_estimators
         self._learning_rate = learning_rate
         self._num_leaves = num_leaves

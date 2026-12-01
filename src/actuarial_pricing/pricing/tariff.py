@@ -20,7 +20,7 @@ from actuarial_pricing.modeling.base import (
     SeverityModel,
 )
 
-__all__ = ["TechnicalTariffEngine"]
+__all__ = ["MultiPerilTariffEngine", "TechnicalTariffEngine"]
 
 
 class _UnfittedTariffModelError(UnfittedModelError, ValueError):
@@ -261,3 +261,101 @@ class TechnicalTariffEngine:
         recalibrated = dataclasses.replace(self, calibration_factor=new_factor)
         assert recalibrated._rep_ok(), "TechnicalTariffEngine rep invariant violated after with_recalibrated_factor()"
         return recalibrated
+
+
+@dataclass(frozen=True)
+class MultiPerilTariffEngine:
+    """Moteur tarifaire multi-périls assemblant les garanties RC matérielle (MD) et RC corporelle (BI).
+
+    Conserve par défaut les deux périls ``MD`` et ``BI`` :
+    ``prime_technique_totale(X_i) = prime_MD(X_i) + prime_BI(X_i)``,
+    où chaque terme combine l'espérance de fréquence ``E[N_{i,p} | X_i]`` (exposition en offset)
+    et l'espérance de sévérité ``E[S_{i,p} | X_i]`` (Slide 25).
+
+    Args:
+        md_engine: Moteur tarifaire entraîné pour les dommages matériels (TPL_MD).
+        bi_engine: Moteur tarifaire entraîné pour les dommages corporels (TPL_BI), optionnel uniquement
+            si l'on souhaite restreindre ultérieurement le périmètre au seul matériel.
+    """
+
+    md_engine: TechnicalTariffEngine
+    bi_engine: Optional[TechnicalTariffEngine] = None
+
+    def __post_init__(self) -> None:
+        if not self._rep_ok():
+            if not isinstance(self.md_engine, TechnicalTariffEngine) or not self.md_engine._rep_ok():
+                raise _TariffTypeError(
+                    f"md_engine must be a valid fitted TechnicalTariffEngine, got {self.md_engine!r}"
+                )
+            if self.bi_engine is not None and (
+                not isinstance(self.bi_engine, TechnicalTariffEngine) or not self.bi_engine._rep_ok()
+            ):
+                raise _TariffTypeError(
+                    f"bi_engine must be None or a valid fitted TechnicalTariffEngine, got {self.bi_engine!r}"
+                )
+
+    def _rep_ok(self) -> bool:
+        md_ok = isinstance(self.md_engine, TechnicalTariffEngine) and self.md_engine._rep_ok()
+        bi_ok = self.bi_engine is None or (
+            isinstance(self.bi_engine, TechnicalTariffEngine) and self.bi_engine._rep_ok()
+        )
+        return md_ok and bi_ok
+
+    def predict_technical_premium_components(self, dataset: PolicyDataset) -> dict[str, np.ndarray]:
+        """Prédit ``{'md': ..., 'bi': ..., 'total': ...}`` sur la période d'exposition observée de chaque contrat."""
+        TechnicalTariffEngine._validate_dataset(dataset)
+        assert self._rep_ok(), "MultiPerilTariffEngine rep invariant violated"
+        prem_md = self.md_engine.predict_technical_premium(dataset)
+        prem_bi = (
+            self.bi_engine.predict_technical_premium(dataset)
+            if self.bi_engine is not None
+            else np.zeros(dataset.size(), dtype=np.float64)
+        )
+        total = np.asarray(prem_md + prem_bi, dtype=np.float64)
+        assert bool(np.all(np.isfinite(total) & (total > 0.0)))
+        return {"md": prem_md, "bi": prem_bi, "total": total}
+
+    def predict_technical_premium(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit la prime technique totale ``MD + BI`` sur la période d'exposition observée."""
+        return self.predict_technical_premium_components(dataset)["total"]
+
+    def predict_annual_technical_premium_components(
+        self,
+        dataset: PolicyDataset,
+        *,
+        risk_year: Optional[int] = None,
+    ) -> dict[str, np.ndarray]:
+        """Prédit ``{'md': ..., 'bi': ..., 'total': ...}`` pour une année complète d'exposition (``e_i = 1``)."""
+        TechnicalTariffEngine._validate_dataset(dataset)
+        eval_ds = dataset.with_exposure(1.0)
+        if risk_year is not None:
+            eval_ds = eval_ds.with_risk_year(risk_year)
+        return self.predict_technical_premium_components(eval_ds)
+
+    def predict_annual_technical_premium(
+        self,
+        dataset: PolicyDataset,
+        *,
+        risk_year: Optional[int] = None,
+    ) -> np.ndarray:
+        """Prédit la prime technique annuelle totale ``MD + BI`` (``e_i = 1``)."""
+        return self.predict_annual_technical_premium_components(dataset, risk_year=risk_year)["total"]
+
+    def with_recalibrated_factors(
+        self,
+        *,
+        md_factor: Optional[float] = None,
+        bi_factor: Optional[float] = None,
+    ) -> "MultiPerilTariffEngine":
+        """Renvoie une nouvelle instance avec facteurs d'équilibre MD et/ou BI mis à jour."""
+        assert self._rep_ok()
+        new_md = self.md_engine if md_factor is None else self.md_engine.with_recalibrated_factor(md_factor)
+        if self.bi_engine is None:
+            if bi_factor is not None:
+                raise ValueError("cannot set bi_factor when bi_engine is None")
+            new_bi = None
+        else:
+            new_bi = self.bi_engine if bi_factor is None else self.bi_engine.with_recalibrated_factor(bi_factor)
+        out = MultiPerilTariffEngine(md_engine=new_md, bi_engine=new_bi)
+        assert out._rep_ok()
+        return out

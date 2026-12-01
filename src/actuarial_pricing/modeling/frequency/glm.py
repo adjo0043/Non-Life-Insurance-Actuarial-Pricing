@@ -945,6 +945,10 @@ class SelectionConfig:
         max_interaction_df: Nombre maximal de colonnes d'une interaction candidate (garde-fou de calcul).
         ridge: Terme de stabilisation de l'IRLS.
         reference_prediction_year: Exercice de référence (prospectif) du facteur exercice.
+        include_redundant_ycf: Si False (défaut), écarte ``veh_years_claim_free`` continue de la sélection
+            automatique en phase II (car identique à ``veh_age`` partout où elle est renseignée) et ne teste
+            que l'indicatrice de modalité manquante ``flg_missing_ycf`` (ainsi que son interaction éventuelle
+            avec ``veh_age``).
     """
 
     n_std_errors: float = 1.0
@@ -952,6 +956,7 @@ class SelectionConfig:
     max_interaction_df: int = 20
     ridge: float = 1e-4
     reference_prediction_year: int = 2024
+    include_redundant_ycf: bool = False
 
     def model(self, spec: GLMSpec, name: str = "GLM") -> PoissonGLMFrequencyModel:
         """Modèle non ajusté d'une spécification avec ces réglages."""
@@ -1304,6 +1309,8 @@ class PhasedGLMSelection:
         labels = {ModelingPhase.PHASE_1_DRIVER_VEHICLE: "phase I", ModelingPhase.PHASE_2_CONTRACT_HISTORY: "phase II",
                   ModelingPhase.PHASE_3_GEOGRAPHIC: "phase III"}
         for phase, variables in phase_variables().items():
+            if not self.config.include_redundant_ycf:
+                variables = tuple(v for v in variables if v != "veh_years_claim_free")
             self._log(f"{labels[phase]} : {', '.join(variables)}")
             current = self._forward(current, labels[phase], variables)
         self._log("vérification : retraits")

@@ -503,6 +503,7 @@ class ActuarialModel(ABC, metaclass=_ImmutableModelMeta):
             "_reference_prediction_year",
             "_base_model",
             "_model_value_ratio",
+            "_min_severity_floor",
             "_exposure_treatment",
             "_is_fitted",
             "_training_years",
@@ -657,11 +658,14 @@ class SeverityModel(ActuarialModel):
 
     Estime le coût moyen d'un sinistre ``cout_total / nb_sinistres`` sur les polices
     ayant subi au moins un sinistre (``nb_sinistres >= 1``), pondéré par ``nb_sinistres``.
+    Lorsque ``min_severity_floor > 0``, relève les micro-sinistres unitaires sous ce plancher
+    (cohérent avec ``ClaimOutcome.cap_and_floor(floor=...)``) avant l'estimation.
     Lorsque ``model_value_ratio=True``, modélise le ratio ``severite / veh_value`` puis
     remultiplie par ``veh_value`` lors de la prédiction.
     """
 
     _model_value_ratio: bool
+    _min_severity_floor: float
 
     def __init__(
         self,
@@ -672,6 +676,7 @@ class SeverityModel(ActuarialModel):
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
         model_value_ratio: bool = False,
+        min_severity_floor: float = 0.0,
     ) -> None:
         super().__init__(
             phase,
@@ -681,23 +686,35 @@ class SeverityModel(ActuarialModel):
             base_model=base_model,
         )
         self._model_value_ratio = model_value_ratio
+        self._min_severity_floor = float(min_severity_floor) if isinstance(min_severity_floor, int) and not isinstance(min_severity_floor, bool) else min_severity_floor
 
     @property
     def model_value_ratio(self) -> bool:
         """Indique si la cible modélisée est rapportée à la valeur du véhicule ``veh_value``."""
         return self._model_value_ratio
 
+    @property
+    def min_severity_floor(self) -> float:
+        """Plancher en euros appliqué au coût unitaire observé à l'entraînement (0.0 par défaut)."""
+        return float(getattr(self, "_min_severity_floor", 0.0))
+
     def _prepare_training_subset(self, dataset: PolicyDataset) -> PolicyDataset:
         """Ne conserve que les polices ayant enregistré au moins un sinistre (``nb_sinistres >= 1``)."""
         return dataset.filter_positive_claims()
 
     def _observed_average_severity(self, dataset: PolicyDataset) -> np.ndarray:
-        """Renvoie le coût moyen par sinistre observé ``claim_amount / claim_number``."""
+        """Renvoie le coût moyen par sinistre observé brut ``claim_amount / claim_number``."""
         return self._claim_amounts(dataset) / self._claim_counts(dataset)
 
-    def _observed_target(self, dataset: PolicyDataset) -> np.ndarray:
-        """Renvoie la cible d'entraînement (sévérité en euros ou rapportée à ``veh_value``)."""
+    def _training_average_severity(self, dataset: PolicyDataset) -> np.ndarray:
+        """Renvoie le coût moyen unitaire d'apprentissage (planchonné par ``min_severity_floor`` si > 0)."""
         avg_sev = self._observed_average_severity(dataset)
+        floor = self.min_severity_floor
+        return np.maximum(avg_sev, floor) if floor > 0.0 else avg_sev
+
+    def _observed_target(self, dataset: PolicyDataset) -> np.ndarray:
+        """Renvoie la cible d'entraînement (sévérité planchonnée en euros ou rapportée à ``veh_value``)."""
+        avg_sev = self._training_average_severity(dataset)
         if getattr(self, "_model_value_ratio", False):
             return avg_sev / dataset.column_array("veh_value")
         return avg_sev
@@ -714,4 +731,6 @@ class SeverityModel(ActuarialModel):
         return offset
 
     def _rep_ok(self) -> bool:
-        return super()._rep_ok() and isinstance(getattr(self, "_model_value_ratio", False), bool)
+        floor = getattr(self, "_min_severity_floor", 0.0)
+        floor_ok = isinstance(floor, (int, float)) and not isinstance(floor, bool) and bool(np.isfinite(floor)) and float(floor) >= 0.0
+        return super()._rep_ok() and isinstance(getattr(self, "_model_value_ratio", False), bool) and floor_ok

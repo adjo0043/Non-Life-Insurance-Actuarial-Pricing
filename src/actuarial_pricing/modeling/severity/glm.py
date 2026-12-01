@@ -1,21 +1,34 @@
-"""Squelette du modèle GLM Gamma pour la sévérité (coût moyen) des sinistres."""
+"""Modèle linéaire généralisé (GLM) Gamma / Log-Normal à lien logarithmique pour la sévérité."""
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any, ClassVar, Optional, Self
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, ClassVar, Final, Literal, Optional, Self
 
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
-from sklearn.preprocessing import StandardScaler
+import scipy.stats
 
 from actuarial_pricing.domain.dataset import PolicyDataset
-from actuarial_pricing.domain.exceptions import ModelingPhase
+from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import ActuarialModel, SeverityModel
 
-__all__ = ["GammaGLMSeverityModel"]
+from ._design import (
+    GammaFitResult,
+    SeverityDesign,
+    fit_gamma_or_lognormal,
+    weighted_gamma_deviance,
+)
+
+__all__ = ["GammaGLMSeverityModel", "load_severity_glm"]
+
+_DISTRIBUTIONS: Final[frozenset[str]] = frozenset({"gamma", "lognormal"})
+_GEO_GRANULARITIES: Final[frozenset[str]] = frozenset({"region", "province", "postcode"})
+_CONTINUOUS_FORMS: Final[frozenset[str]] = frozenset({"lin", "log", "quad"})
 
 
 def _is_int(x: object, minimum: int = 1) -> bool:
@@ -29,7 +42,16 @@ def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_o
 
 
 class GammaGLMSeverityModel(SeverityModel):
-    """Modèle linéaire généralisé (GLM) Gamma à lien logarithmique pour la sévérité."""
+    """GLM Gamma (ou Log-Normal, Slide 14) à lien logarithmique pour le coût moyen par sinistre.
+
+    Modélise le coût unitaire ``claim_amount / claim_number`` sur les polices sinistrées
+    (``claim_number >= 1``), pondéré par ``claim_number``, avec :
+    - contrôle temporel d'inflation par ``admi_risk_year`` lorsque ``include_risk_year=True`` ;
+    - encodage catégoriel propre de la géographie belge (``region``, ``province`` ou ``postcode``)
+      et regroupement des modalités rares dans la référence ;
+    - prise en compte cohérente de l'offset séquentiel ``base_model`` et du ratio ``model_value_ratio`` ;
+    - régularisation L2/Elastic-Net (``alpha``, ``l1_ratio``) et équilibre global exact en euros.
+    """
 
     distribution: ClassVar[str] = "gamma"
     link_function: ClassVar[str] = "log"
@@ -41,140 +63,236 @@ class GammaGLMSeverityModel(SeverityModel):
         *,
         alpha: float = 0.0,
         l1_ratio: float = 0.0,
-        max_iter: int = 1000,
-        tol: float = 1e-6,
+        max_iter: int = 200,
+        tol: float = 1e-8,
+        distribution_family: Literal["gamma", "lognormal"] = "gamma",
+        geo_granularity: Literal["region", "province", "postcode"] = "region",
+        min_level_claims: float = 10.0,
+        continuous_forms: Optional[Mapping[str, str]] = None,
+        winsorize_quantile: Optional[float] = None,
+        recalibrate_balance: bool = True,
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
         model_value_ratio: bool = False,
+        min_severity_floor: float = 0.0,
     ) -> None:
         super().__init__(
-            phase, features, include_risk_year=include_risk_year,
-            reference_prediction_year=reference_prediction_year, base_model=base_model,
+            phase,
+            features,
+            include_risk_year=include_risk_year,
+            reference_prediction_year=reference_prediction_year,
+            base_model=base_model,
             model_value_ratio=model_value_ratio,
+            min_severity_floor=min_severity_floor,
         )
-        self._alpha = alpha
-        self._l1_ratio = l1_ratio
+        self._alpha = float(alpha) if isinstance(alpha, int) and not isinstance(alpha, bool) else alpha
+        self._l1_ratio = float(l1_ratio) if isinstance(l1_ratio, int) and not isinstance(l1_ratio, bool) else l1_ratio
         self._max_iter = max_iter
-        self._tol = tol
-        self._results = None
-        self._fit_columns = None
-        self._scaler = None
-        
+        self._tol = float(tol) if isinstance(tol, int) and not isinstance(tol, bool) else tol
+        self._distribution_family = distribution_family
+        self._geo_granularity = geo_granularity
+        self._min_level_claims = float(min_level_claims) if isinstance(min_level_claims, int) and not isinstance(min_level_claims, bool) else min_level_claims
+        self._continuous_forms = MappingProxyType(dict(continuous_forms or {}))
+        self._winsorize_quantile = winsorize_quantile
+        self._recalibrate_balance = recalibrate_balance
+
+        # Champs appris par fit() via _fitted_copy(...)
+        self._design: Optional[SeverityDesign] = None
+        self._fit_result: Optional[GammaFitResult] = None
+        self._euro_balance_factor: float = 1.0
+        self._n_obs: int = 0
+        self._total_claims: float = 0.0
+
         if not self._rep_ok():
             raise ValueError("Invalid hyperparameters for GammaGLMSeverityModel")
         assert self._rep_ok()
 
+    @property
+    def distribution_family(self) -> str:
+        """Famille de distribution modélisée (``'gamma'`` ou ``'lognormal'``)."""
+        return self._distribution_family
+
+    @property
+    def geo_granularity(self) -> str:
+        """Granularité géographique appliquée à ``geo_postcode_2digits``."""
+        return self._geo_granularity
+
     def _hyperparameters(self) -> Mapping[str, Any]:
-        return {"alpha": self._alpha, "l1_ratio": self._l1_ratio, "max_iter": self._max_iter, "tol": self._tol}
+        return {
+            "alpha": self._alpha,
+            "l1_ratio": self._l1_ratio,
+            "max_iter": self._max_iter,
+            "tol": self._tol,
+            "distribution_family": self._distribution_family,
+            "geo_granularity": self._geo_granularity,
+            "min_level_claims": self._min_level_claims,
+            "continuous_forms": dict(self._continuous_forms),
+            "winsorize_quantile": self._winsorize_quantile,
+            "recalibrate_balance": self._recalibrate_balance,
+        }
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        # 1. Récupération de la cible et des poids
-        y = self._observed_target(prepared_dataset)
-        weights = self._severity_weights(prepared_dataset)
-        
-        # 2. DataFrame Pandas
-        if not self.features:
-            X_df = pd.DataFrame(index=range(prepared_dataset.size))
+        y_raw_target = np.asarray(self._observed_target(prepared_dataset), dtype=np.float64)
+        weights = np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64)
+        offset = np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64)
+        eff_years = self._effective_risk_years(prepared_dataset, fitting=True)
+
+        if self._winsorize_quantile is not None:
+            cap = float(np.quantile(y_raw_target, self._winsorize_quantile))
+            y_fit = np.minimum(y_raw_target, cap)
         else:
-            data = {col: prepared_dataset.column_array(col) for col in self.features}
-            X_df = pd.DataFrame(data)
+            y_fit = y_raw_target
 
-        # 3. One-Hot Encoding et nettoyage de base
-        X_df = pd.get_dummies(X_df, drop_first=True, dtype=float)
-        X_df = X_df.replace([np.inf, -np.inf], 0.0).fillna(0.0)
-        fit_cols = list(X_df.columns)
+        design = SeverityDesign.learn(
+            prepared_dataset,
+            self.features,
+            effective_years=eff_years,
+            include_risk_year=self.include_risk_year,
+            reference_year=self.reference_prediction_year,
+            weights=weights,
+            continuous_forms=self._continuous_forms,
+            geo_granularity=self._geo_granularity,
+            min_level_claims=self._min_level_claims,
+        )
+        x_mat = design.build_parametric(prepared_dataset, effective_years=eff_years)
 
-        # --- NETTOYAGE PRÉALABLE (WINSORISATION) ---
-        y_array = np.asarray(y, dtype=float)
-        y_array = np.nan_to_num(y_array, nan=1.0, posinf=1.0, neginf=1.0)
-        y_array = np.where(y_array <= 0, 1e-6, y_array) 
-        
-        # On coupe le top 1% pour éviter les valeurs aberrantes
-        cap_y = np.percentile(y_array, 99)
-        y_array = np.minimum(y_array, cap_y)
-        
-        # Nettoyage de X
-        X_array = X_df.values
-        X_array = np.nan_to_num(X_array, nan=0.0, posinf=0.0, neginf=0.0)
-        if X_array.shape[1] > 0:
-            lower = np.percentile(X_array, 1, axis=0)
-            upper = np.percentile(X_array, 99, axis=0)
-            X_array = np.clip(X_array, lower, upper)
+        fit_res = fit_gamma_or_lognormal(
+            x_mat,
+            y_fit=y_fit,
+            y_balance=y_raw_target,
+            weights=weights,
+            offset=offset,
+            distribution=self._distribution_family,
+            alpha=self._alpha,
+            l1_ratio=self._l1_ratio,
+            max_iter=self._max_iter,
+            tol=self._tol,
+            recalibrate_balance=self._recalibrate_balance,
+        )
 
-        # Nettoyage des poids
-        weights_array = np.asarray(weights, dtype=float)
-        weights_array = np.nan_to_num(weights_array, nan=1.0, posinf=1.0, neginf=1.0)
-        weights_array = np.where(weights_array <= 0, 1.0, weights_array)
+        # Garantit l'équilibre global exact en euros (y compris lorsque model_value_ratio=True)
+        euro_factor = 1.0
+        if self._recalibrate_balance:
+            raw_unit_preds = fit_res.balance_multiplier * np.exp(np.clip(x_mat @ fit_res.beta + offset, -30.0, 30.0))
+            if self.model_value_ratio:
+                veh_val = np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64)
+                euro_preds = raw_unit_preds * veh_val
+                euro_obs = y_raw_target * veh_val
+            else:
+                euro_preds = raw_unit_preds
+                euro_obs = y_raw_target
+            euro_factor = float(np.sum(weights * euro_obs) / max(float(np.sum(weights * euro_preds)), 1e-12))
 
-        # --- STANDARDISATION ---
-        scaler = StandardScaler()
-        if X_array.shape[1] > 0:
-            X_scaled = scaler.fit_transform(X_array)
-            X_scaled = np.nan_to_num(X_scaled, nan=0.0, posinf=0.0, neginf=0.0)
-        else:
-            X_scaled = X_array
-            
-        # Ajout de la constante (intercept)
-        X_with_const = sm.add_constant(X_scaled, has_constant='add')
-
-        # 5. GLM Gamma
-        family = sm.families.Gamma(link=sm.families.links.Log())
-        model = sm.GLM(y_array, X_with_const, family=family, freq_weights=weights_array)
-        result = model.fit(maxiter=self._max_iter, tol=self._tol)
-        
         return self._fitted_copy(
-            prepared_dataset, 
-            _results=result, 
-            _fit_columns=fit_cols, 
-            _scaler=scaler
+            prepared_dataset,
+            _design=design,
+            _fit_result=fit_res,
+            _euro_balance_factor=euro_factor,
+            _n_obs=prepared_dataset.size(),
+            _total_claims=float(np.sum(weights)),
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        # 1. DataFrame
-        if not self.features:
-            X_df = pd.DataFrame(index=range(dataset.size))
-        else:
-            data = {col: dataset.column_array(col) for col in self.features}
-            X_df = pd.DataFrame(data)
-            
-        # 2. One-Hot Encoding et nettoyage
-        X_df = pd.get_dummies(X_df, drop_first=True, dtype=float)
-        X_df = X_df.replace([np.inf, -np.inf], 0.0).fillna(0.0)
-        
-        # 3. Alignement des colonnes
-        if self._fit_columns is not None:
-            X_df = X_df.reindex(columns=self._fit_columns, fill_value=0.0)
-
-        # 4. Standardisation
-        X_array = X_df.values
-        if self._scaler is not None and X_array.shape[1] > 0:
-            X_scaled = self._scaler.transform(X_array)
-            X_scaled = np.nan_to_num(X_scaled, nan=0.0, posinf=0.0, neginf=0.0)
-        else:
-            X_scaled = X_array
-
-        X_with_const = sm.add_constant(X_scaled, has_constant='add')
-
-        # 5. Prédiction
-        preds = self._results.predict(X_with_const)
-
-        # 6. Offset
-        log_offset = self._total_log_offset(dataset)
-        log_offset = np.nan_to_num(log_offset, nan=0.0, posinf=0.0, neginf=0.0)
-        preds = preds * np.exp(log_offset)
-
-        # 7. Ratio
+        if self._design is None or self._fit_result is None:
+            raise UnfittedModelError("GammaGLMSeverityModel must be fitted before predict()")
+        eff_years = self._effective_risk_years(dataset, fitting=False)
+        x_mat = self._design.build_parametric(dataset, effective_years=eff_years)
+        offset = np.nan_to_num(self._total_log_offset(dataset), nan=0.0, posinf=0.0, neginf=0.0)
+        eta = np.clip(x_mat @ self._fit_result.beta + offset, -30.0, 30.0)
+        preds = (self._fit_result.balance_multiplier * self._euro_balance_factor) * np.exp(eta)
         if self.model_value_ratio:
-            preds = preds * dataset.column_array('veh_value')
-
+            preds = preds * np.asarray(dataset.column_array("veh_value"), dtype=np.float64)
         return np.maximum(preds, 1e-6)
 
+    def coefficient_table(self) -> pd.DataFrame:
+        """Tableau des coefficients, erreurs-types asymptotiques, valeurs z, p-valeurs et relativités."""
+        if not self._is_fitted or self._design is None or self._fit_result is None:
+            raise UnfittedModelError("GammaGLMSeverityModel must be fitted before coefficient_table()")
+        beta = self._fit_result.beta.copy()
+        beta[0] += math.log(max(self._fit_result.balance_multiplier * self._euro_balance_factor, 1e-12))
+        se = np.sqrt(np.maximum(np.diag(self._fit_result.covariance), 1e-16))
+        z_stat = beta / se
+        p_val = 2.0 * scipy.stats.norm.sf(np.abs(z_stat))
+        return pd.DataFrame(
+            {
+                "term": list(self._design.column_names),
+                "coef": beta,
+                "std_error": se,
+                "z_value": z_stat,
+                "p_value": p_val,
+                "relativity": np.exp(np.clip(beta, -20.0, 20.0)),
+            }
+        )
+
+    def diagnostics_summary(self) -> dict[str, Any]:
+        """Résumé statistique du modèle ajusté (paramètres, dispersion, déviances, AIC/BIC, convergence)."""
+        if not self._is_fitted or self._design is None or self._fit_result is None:
+            raise UnfittedModelError("GammaGLMSeverityModel must be fitted before diagnostics_summary()")
+        k = len(self._design.column_names)
+        n = max(self._n_obs, 1)
+        dev = self._fit_result.deviance
+        phi = max(self._fit_result.dispersion, 1e-8)
+        pseudo_aic = dev / phi + 2.0 * k
+        pseudo_bic = dev / phi + math.log(n) * k
+        return {
+            "distribution": self._distribution_family,
+            "n_obs": self._n_obs,
+            "total_claims": self._total_claims,
+            "n_params": k,
+            "deviance": dev,
+            "null_deviance": self._fit_result.null_deviance,
+            "dispersion": phi,
+            "pseudo_aic": pseudo_aic,
+            "pseudo_bic": pseudo_bic,
+            "converged": self._fit_result.converged,
+            "iterations": self._fit_result.iterations,
+        }
+
+    def to_json(self, path: str | Path, **extra: Any) -> None:
+        """Sauvegarde la configuration complète du modèle GLM de sévérité au format JSON."""
+        payload = {
+            "phase": self.phase.name,
+            "features": list(self.features),
+            "include_risk_year": self.include_risk_year,
+            "reference_prediction_year": self.reference_prediction_year,
+            "model_value_ratio": self.model_value_ratio,
+            "min_severity_floor": self.min_severity_floor,
+            "hyperparameters": dict(self._hyperparameters()),
+            **extra,
+        }
+        Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
     def _rep_ok(self) -> bool:
+        wins_ok = self._winsorize_quantile is None or _is_real(self._winsorize_quantile, 0.5, 1.0, low_open=True)
+        forms_ok = isinstance(self._continuous_forms, MappingProxyType) and all(
+            isinstance(k, str) and v in _CONTINUOUS_FORMS for k, v in self._continuous_forms.items()
+        )
         return (
             super()._rep_ok()
             and _is_real(self._alpha, 0.0)
             and _is_real(self._l1_ratio, 0.0, 1.0)
             and _is_int(self._max_iter, 1)
             and _is_real(self._tol, 0.0, low_open=True)
+            and self._distribution_family in _DISTRIBUTIONS
+            and self._geo_granularity in _GEO_GRANULARITIES
+            and _is_real(self._min_level_claims, 0.0)
+            and forms_ok
+            and wins_ok
+            and isinstance(self._recalibrate_balance, bool)
         )
+
+
+def load_severity_glm(path: str | Path) -> GammaGLMSeverityModel:
+    """Reconstruit un ``GammaGLMSeverityModel`` non ajusté depuis un fichier JSON écrit par ``to_json``."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    hp = dict(data.get("hyperparameters", {}))
+    return GammaGLMSeverityModel(
+        ModelingPhase[data["phase"]],
+        data["features"],
+        include_risk_year=bool(data.get("include_risk_year", True)),
+        reference_prediction_year=int(data.get("reference_prediction_year", 2024)),
+        model_value_ratio=bool(data.get("model_value_ratio", False)),
+        min_severity_floor=float(data.get("min_severity_floor", 0.0)),
+        **hp,
+    )

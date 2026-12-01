@@ -711,7 +711,7 @@ def plot_fig5_game(
         ax2.spines[["top", "right"]].set_visible(False)
         ax2.legend(frameon=False, fontsize=8, loc="upper right")
 
-    fig.suptitle(f"{tag} — Prédictions sur game (exercice de référence 2024) et transferts", x=0.01, ha="left", fontsize=11.5)
+    fig.suptitle(f"{tag} — Prédictions de fréquence annuelle sur game (exercices observés 2021–2024) et transferts", x=0.01, ha="left", fontsize=11.5)
     fig.tight_layout()
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_05_game.png", dpi=150)
     plt.close(fig)

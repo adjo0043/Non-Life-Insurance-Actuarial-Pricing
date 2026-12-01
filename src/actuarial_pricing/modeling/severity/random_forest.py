@@ -46,6 +46,7 @@ class RandomForestSeverityModel(SeverityModel):
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
         model_value_ratio: bool = False,
+        min_severity_floor: float = 0.0,
     ) -> None:
         """Initialise une forêt aléatoire de sévérité non entraînée.
 
@@ -70,7 +71,7 @@ class RandomForestSeverityModel(SeverityModel):
         super().__init__(
             phase, features, include_risk_year=include_risk_year,
             reference_prediction_year=reference_prediction_year, base_model=base_model,
-            model_value_ratio=model_value_ratio,
+            model_value_ratio=model_value_ratio, min_severity_floor=min_severity_floor,
         )
         self._n_estimators = n_estimators
         self._max_depth = max_depth

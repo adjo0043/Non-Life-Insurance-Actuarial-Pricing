@@ -70,7 +70,10 @@ CV_SEED: int = 42
 # Variables des modèles d'apprentissage automatique (forêt, GBM, réseau) : toutes les variables des trois
 # phases et les indicatrices de bornes et de valeur manquante, sans la valeur des années sans sinistre.
 ML_FEATURES: tuple[str, ...] = tuple(
-    f for f in cumulative_phase_features(PHASE) + ("flg_driv_m_age", "flg_veh_age", "flg_missing_ycf") if f != "veh_years_claim_free"
+    f
+    for f in cumulative_phase_features(PHASE)
+    + ("flg_driv_m_age", "flg_driv_y_age", "flg_veh_age", "flg_missing_ycf")
+    if f != "veh_years_claim_free"
 )
 # Variables des dépendances partielles : (valeur de référence, libellé).
 PDP_TERMS: dict[str, tuple[float, str]] = {
@@ -207,11 +210,21 @@ def save_table(outdir: str | Path, name: str, table: pd.DataFrame, show: bool = 
         print(f"\n### {name}\n{table.to_string(index=False, float_format=lambda v: f'{v:.5g}')}", flush=True)
 
 
-def write_game_predictions(model: FrequencyModel, data: PerilData, outdir: str | Path, tag: str) -> None:
-    """Écrit la fréquence annuelle prédite (exposition 1) des polices de game."""
-    rate = model.predict_annual_frequency(data.game)
-    pd.DataFrame({"id": data.game.column_array("id"), f"frequency_{data.peril}": rate}).to_csv(
-        Path(outdir) / f"game_predictions_{tag}_{data.peril}.csv", sep=";", index=False, encoding="utf-8")
+def write_game_predictions(model: FrequencyModel, data: PerilData, outdir: str | Path, tag: str, *, ref_year: int = 2024) -> None:
+    """Écrit sur game la fréquence annuelle (exercice observé et réf. 2024) et le nombre attendu sur l'exposition observée."""
+    rate_obs_year = model.predict_annual_frequency(data.game)
+    expected_period = model.predict(data.game)
+    rate_ref_year = model.predict_annual_frequency(data.game.with_risk_year(ref_year))
+    pd.DataFrame(
+        {
+            "id": data.game.column_array("id"),
+            "admi_risk_year": data.game.column_array("admi_risk_year"),
+            "admi_risk_exposure": data.game.column_array("admi_risk_exposure"),
+            f"frequency_{data.peril}": rate_obs_year,
+            f"expected_claims_{data.peril}": expected_period,
+            f"frequency_{data.peril}_ref{ref_year}": rate_ref_year,
+        }
+    ).to_csv(Path(outdir) / f"game_predictions_{tag}_{data.peril}.csv", sep=";", index=False, encoding="utf-8")
 
 
 def plot_partial_dependence(model: FrequencyModel, glm: PoissonGLMFrequencyModel, data: PerilData, path: str | Path, label: str) -> None:

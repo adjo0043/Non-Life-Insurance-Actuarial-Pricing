@@ -1,21 +1,21 @@
-"""Vérifie le seuil d'excédent des coûts unitaires indexés par une loi de Pareto généralisée (EVT).
+"""Vérifie le seuil d'excédent des coûts unitaires indexés par péril (MD : EVT GPD ; BI : diagnostic de plafond).
 
-Centralise l'ensemble des diagnostics de valeurs extrêmes TPL_MD :
-- Fonction d'excès moyen empirique (IC gaussien masqué lorsque l'indice de Hill >= 0,5) ;
-- Estimateur de Hill ;
-- Stabilité des paramètres GPD (indice de queue xi et échelle modifiée sigma - xi * u) ;
-- QQ-plot GPD au seuil retenu.
+Centralise les diagnostics de queue des coûts unitaires :
+- Péril MD (3 059 sinistres) : fonction d'excès moyen empirique, estimateur de Hill, stabilité GPD (xi et échelle
+  modifiée sigma - xi * u) et QQ-plot GPD au seuil retenu (P95 par défaut).
+- Péril BI (229 sinistres, montants écrêtés à 100 000 €) : diagnostic descriptif de queue et d'accumulation au
+  plafond montrant pourquoi l'effectif d'excédents (< 30 au-delà de P90/P95) et la censure amont excluent un
+  découpage GPD séparé.
 
 Usage :
-    python scripts/severity/run_severity_threshold.py -i Data/sample_auto_ulb.csv -o outputs/severite_seuil
-
-Sorties : stabilite_gpd.csv, fig_evt_panneau.png et fig_gpd_qqplot.png.
+    python scripts/severity/run_severity_threshold.py -i Data/sample_auto_ulb.csv -o outputs/severite_seuil --perils md bi
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -36,6 +36,7 @@ from actuarial_pricing.analytics.exposure import severity_inflation_index  # noq
 from actuarial_pricing.analytics.extremes import compute_hill_estimator, compute_mean_excess  # noqa: E402
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 
+PERILS: tuple[str, ...] = ("md", "bi")
 MIN_EXCESSES: int = 30
 REFERENCE_YEAR: int = 2024
 INFLATION_CAP_QUANTILE: float = 0.95
@@ -52,6 +53,14 @@ def indexed_severities(train: PolicyDataset, inflation_index: dict[int, float]) 
     n, c, y = counts[hit], amounts[hit], years[hit]
     factor = np.array([inflation_index[int(t)] for t in y], dtype=np.float64)
     return (c / n) * factor
+
+
+def raw_severities(train: PolicyDataset) -> np.ndarray:
+    """Coûts unitaires nominaux (non indexés) des polices sinistrées."""
+    counts = train.column_array("claim_number")
+    amounts = train.column_array("claim_amount")
+    hit = counts >= 1
+    return amounts[hit] / counts[hit]
 
 
 def fit_above(severities: np.ndarray, u: float) -> dict[str, float | int]:
@@ -96,7 +105,10 @@ def _mark_thresholds(
     ax.axvline(primary_u, color=ORANGE, lw=1.2, label=f"{primary_label} = {primary_u:,.0f} €".replace(",", " "))
     if sensitivity_u is not None:
         ax.axvline(
-            sensitivity_u, color=MUTED, lw=1.0, ls=":",
+            sensitivity_u,
+            color=MUTED,
+            lw=1.0,
+            ls=":",
             label=f"{sensitivity_u:,.0f} € (sensibilité)".replace(",", " "),
         )
     ax.set_xscale("log")
@@ -125,8 +137,13 @@ def plot_evt_panel(
     ax = axes[0, 0]
     reliable = excess["ci_reliable"]
     ax.fill_between(
-        excess["thresholds"], excess["ci_lower"], excess["ci_upper"],
-        where=reliable, color=BLUE, alpha=0.18, label="IC 95 % (Hill < 0,5)",
+        excess["thresholds"],
+        excess["ci_lower"],
+        excess["ci_upper"],
+        where=reliable,
+        color=BLUE,
+        alpha=0.18,
+        label="IC 95 % (Hill < 0,5)",
     )
     ax.plot(excess["thresholds"], excess["mean_excess"], color=BLUE, lw=2, marker="o", ms=2.5, label="Excès moyen empirique")
     ax.set_ylabel("Excès moyen au-delà de u (€)", fontsize=9)
@@ -176,31 +193,127 @@ def plot_gpd_qq(severities: np.ndarray, u: float, path: str) -> None:
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     print(
-        f"QQ-plot à u = {u:.2f} : xi = {xi:.3f}, sigma = {sigma:.1f}, "
+        f"[MD] QQ-plot à u = {u:.2f} : xi = {xi:.3f}, sigma = {sigma:.1f}, "
         f"plus grand excédent observé {excess[-1]:.0f} € contre {theory[-1]:.0f} € sous la loi ajustée"
     )
 
 
+def run_bi_tail_diagnostic(train_bi: PolicyDataset, outdir: Path, threshold_quantile: float) -> pd.DataFrame:
+    """Diagnostic descriptif de queue et d'écrêtement (_cut_) pour le péril corporel BI."""
+    nom = np.sort(raw_severities(train_bi))
+    n = int(nom.size)
+    max_val = float(nom.max())
+    n_at_max = int(np.sum(np.abs(nom - max_val) <= 1e-6))
+    n_micro = int(np.sum(nom < 10.0))
+    q_u = float(np.quantile(nom, threshold_quantile))
+    n_above_q = int(np.sum(nom > q_u))
+
+    diag_df = pd.DataFrame(
+        [
+            {
+                "peril": "bi",
+                "n_sinistres": n,
+                "n_micro_lt_10eur": n_micro,
+                "mediane_eur": float(np.median(nom)),
+                "moyenne_eur": float(np.mean(nom)),
+                "p90_eur": float(np.quantile(nom, 0.90)),
+                "p95_eur": float(np.quantile(nom, 0.95)),
+                "max_cut_eur": max_val,
+                "n_au_plafond_max": n_at_max,
+                "part_charge_au_plafond_pct": round(100.0 * float(nom[np.abs(nom - max_val) <= 1e-6].sum() / nom.sum()), 2),
+                "n_excedents_au_dela_p95": n_above_q,
+                "gpd_recommandee": False,
+                "motif": f"Effectif d'excédents insuffisant ({n_above_q} < {MIN_EXCESSES}) et écrêtement amont (_cut_) à {max_val:,.0f} €",
+            }
+        ]
+    )
+    diag_df.to_csv(outdir / "diagnostic_queue_bi.csv", sep=";", index=False, encoding="utf-8")
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.2))
+    probs = np.arange(1, n + 1) / float(n + 1)
+    ax1.plot(nom, 1.0 - probs, "o-", color=BLUE, ms=3.0, lw=1.2, label=f"Survie empirique BI (n = {n})")
+    ax1.axvline(max_val, color=ORANGE, lw=1.2, ls="--", label=f"Plafond _cut_ = {max_val:,.0f} € ({n_at_max} sinistres)".replace(",", " "))
+    ax1.set_xscale("log")
+    ax1.set_yscale("log")
+    ax1.set_xlabel("Coût unitaire BI nominal (€, échelle log)", fontsize=9)
+    ax1.set_ylabel("1 - F(x) (échelle log)", fontsize=9)
+    ax1.set_title("(a) Fonction de survie empirique et plafond _cut_", fontsize=10, loc="left")
+    ax1.legend(fontsize=8, frameon=False)
+    _style(ax1)
+
+    qs = np.linspace(0.50, 0.95, 25)
+    us = np.unique(np.quantile(nom, qs))
+    me = [float(np.mean(nom[nom > u] - u)) for u in us if np.sum(nom > u) >= 5]
+    us_ok = [float(u) for u in us if np.sum(nom > u) >= 5]
+    ax2.plot(us_ok, me, "o-", color=BLUE, ms=3.5, lw=1.5, label="Excès moyen empirique (décroissant vers le plafond)")
+    ax2.axvline(q_u, color=ORANGE, lw=1.1, ls=":", label=f"P{int(round(threshold_quantile * 100))} = {q_u:,.0f} € ({n_above_q} excès)".replace(",", " "))
+    ax2.set_xlabel("Seuil nominal u (€)", fontsize=9)
+    ax2.set_ylabel("Excès moyen E[S - u | S > u] (€)", fontsize=9)
+    ax2.set_title("(b) Excès moyen BI borné par l'écrêtement amont", fontsize=10, loc="left")
+    ax2.legend(fontsize=8, frameon=False)
+    _style(ax2)
+
+    fig.suptitle("TPL_BI — Diagnostic de queue et d'écrêtement (pas de couche GPD séparée)", x=0.01, ha="left", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(outdir / "fig_bi_censoring_tail.png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(
+        f"[BI] Diagnostic enregistré : n={n} sinistres, {n_at_max} au plafond {max_val:,.0f} €, "
+        f"{n_above_q} excédents > P{int(round(threshold_quantile * 100))} (< {MIN_EXCESSES} -> pas de couche GPD)."
+    )
+    return diag_df
+
+
+def run_md_evt(train_md: PolicyDataset, outdir: Path, threshold_quantile: float, sensitivity_threshold: float | None) -> pd.DataFrame:
+    """Exécute le diagnostic EVT complet et ajuste la GPD sur une grille de seuils pour TPL_MD."""
+    inflation_index = dict(
+        severity_inflation_index(train_md, base_year=REFERENCE_YEAR, cap_quantile=INFLATION_CAP_QUANTILE)
+    )
+    sev = np.sort(indexed_severities(train_md, inflation_index))
+    if sev.size <= MIN_EXCESSES + 1:
+        raise ValueError(f"Nombre insuffisant de sinistres ({sev.size}) pour un seuil à {MIN_EXCESSES} excédents.")
+    top = float(sev[-MIN_EXCESSES - 1])
+
+    primary_u = float(np.quantile(sev, threshold_quantile))
+    primary_label = f"P{int(round(threshold_quantile * 100))}"
+    extra_pts = [primary_u] + ([float(sensitivity_threshold)] if sensitivity_threshold is not None else [])
+    grid = np.unique(np.concatenate([np.quantile(sev, np.linspace(0.60, 0.99, 60)), extra_pts]))
+
+    table = pd.DataFrame([fit_above(sev, float(u)) for u in grid if float(u) < top])
+    if table.empty:
+        raise ValueError("Aucun seuil de la grille ne laisse assez d'excédents pour ajuster la GPD.")
+
+    csv_md = outdir / "stabilite_gpd_md.csv"
+    table.to_csv(csv_md, sep=";", index=False, encoding="utf-8")
+    shutil.copyfile(csv_md, outdir / "stabilite_gpd.csv")
+
+    for u in extra_pts:
+        r = table.iloc[(table["seuil"] - u).abs().argmin()]
+        print(
+            f"[MD] u = {r.seuil:9.2f}  k = {int(r.k):4d}  xi = {r.xi:.3f} [{r.xi_bas:.3f} ; {r.xi_haut:.3f}]  "
+            f"sigma - xi * u = {r.sigma_modifiee:9.1f} [{r.sigma_mod_bas:9.1f} ; {r.sigma_mod_haut:9.1f}]"
+        )
+
+    panel_md = outdir / "fig_evt_panneau_md.png"
+    qq_md = outdir / "fig_gpd_qqplot_md.png"
+    plot_evt_panel(train_md, table, inflation_index, primary_u, primary_label, sensitivity_threshold, str(panel_md))
+    plot_gpd_qq(sev, primary_u, str(qq_md))
+    shutil.copyfile(panel_md, outdir / "fig_evt_panneau.png")
+    shutil.copyfile(qq_md, outdir / "fig_gpd_qqplot.png")
+    return table
+
+
 def main() -> None:
-    """Ajuste la GPD sur une grille de seuils et génère stabilite_gpd.csv, fig_evt_panneau.png et fig_gpd_qqplot.png."""
+    """Exécute les diagnostics de seuil et de queue pour les périls demandés (MD et BI par défaut)."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv", help="Chemin vers le CSV")
     parser.add_argument("--outdir", "-o", default="outputs/severite_seuil", help="Dossier de sortie")
-    parser.add_argument(
-        "--threshold-quantile",
-        type=float,
-        default=0.95,
-        help="Quantile retenu comme seuil principal d'excédent (défaut : 0.95).",
-    )
-    parser.add_argument(
-        "--sensitivity-threshold",
-        type=float,
-        default=None,
-        help="Seuil alternatif optionnel en € (indexé 2024) pour test de sensibilité.",
-    )
+    parser.add_argument("--perils", nargs="+", choices=PERILS, default=list(PERILS), help="Périls analysés")
+    parser.add_argument("--threshold-quantile", type=float, default=0.95, help="Quantile du seuil principal (défaut : 0.95)")
+    parser.add_argument("--sensitivity-threshold", type=float, default=None, help="Seuil alternatif optionnel en € (indexé 2024)")
     args = parser.parse_args()
 
     if not (0.5 < args.threshold_quantile < 1.0):
@@ -214,52 +327,15 @@ def main() -> None:
         if candidate.exists():
             input_path = candidate
 
-    os.makedirs(args.outdir, exist_ok=True)
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
     train, _ = PolicyDataset.from_csv_file(str(input_path)).split_by_purpose()
-    inflation_index = dict(
-        severity_inflation_index(train, base_year=REFERENCE_YEAR, cap_quantile=INFLATION_CAP_QUANTILE)
-    )
-    sev = np.sort(indexed_severities(train, inflation_index))
-    if sev.size <= MIN_EXCESSES + 1:
-        raise ValueError(f"Nombre insuffisant de sinistres ({sev.size}) pour un seuil à {MIN_EXCESSES} excédents.")
-    top = float(sev[-MIN_EXCESSES - 1])
 
-    primary_u = float(np.quantile(sev, args.threshold_quantile))
-    primary_label = f"P{int(round(args.threshold_quantile * 100))}"
-    extra_pts = [primary_u] + ([float(args.sensitivity_threshold)] if args.sensitivity_threshold is not None else [])
-    grid = np.unique(np.concatenate([np.quantile(sev, np.linspace(0.60, 0.99, 60)), extra_pts]))
-
-    table = pd.DataFrame([fit_above(sev, float(u)) for u in grid if float(u) < top])
-    if table.empty:
-        raise ValueError("Aucun seuil de la grille ne laisse assez d'excédents pour ajuster la GPD.")
-    table.to_csv(os.path.join(args.outdir, "stabilite_gpd.csv"), sep=";", index=False, encoding="utf-8")
-
-    for u in extra_pts:
-        r = table.iloc[(table["seuil"] - u).abs().argmin()]
-        print(
-            f"u = {r.seuil:9.2f}  k = {int(r.k):4d}  xi = {r.xi:.3f} [{r.xi_bas:.3f} ; {r.xi_haut:.3f}]  "
-            f"sigma - xi * u = {r.sigma_modifiee:9.1f} [{r.sigma_mod_bas:9.1f} ; {r.sigma_mod_haut:9.1f}]"
-        )
-
-    above = table[table["seuil"] >= primary_u]
-    if not above.empty:
-        in_ci = np.mean((above["xi_bas"] <= above["xi"].iloc[0]) & (above["xi_haut"] >= above["xi"].iloc[0]))
-        print(
-            f"Au-delà de {primary_label} : xi entre {above['xi'].min():.3f} et {above['xi'].max():.3f} ; "
-            f"part des seuils dont l'IC contient xi({primary_label}) : {in_ci:.0%}"
-        )
-
-    plot_evt_panel(
-        train,
-        table,
-        inflation_index,
-        primary_u,
-        primary_label,
-        args.sensitivity_threshold,
-        os.path.join(args.outdir, "fig_evt_panneau.png"),
-    )
-    plot_gpd_qq(sev, primary_u, os.path.join(args.outdir, "fig_gpd_qqplot.png"))
-    print(f"[TERMINÉ] sorties dans {args.outdir}")
+    if "md" in args.perils:
+        run_md_evt(train.for_peril("md"), outdir, args.threshold_quantile, args.sensitivity_threshold)
+    if "bi" in args.perils:
+        run_bi_tail_diagnostic(train.for_peril("bi"), outdir, args.threshold_quantile)
+    print(f"[TERMINÉ] sorties dans {outdir}")
 
 
 if __name__ == "__main__":

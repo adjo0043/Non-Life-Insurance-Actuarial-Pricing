@@ -716,18 +716,21 @@ class CategoryHarmonizer(FeatureTransformer):
 
 @dataclass(frozen=True)
 class MissingValueImputer(FeatureTransformer):
-    """Transformateur imputant les valeurs manquantes par la médiane observée à l'entraînement.
+    """Transformateur gérant les valeurs manquantes selon les règles métier du portefeuille.
 
     Calibre uniquement sur ``train`` :
-    - la médiane de ``veh_years_claim_free`` sur les polices où la valeur est observée ;
     - la médiane de ``driv_y_age`` uniquement sur les polices où un second conducteur est
       déclaré (``driv_y_add_flg == 1``) et où ``driv_y_age`` est renseigné ;
+    - la médiane de ``veh_years_claim_free`` (conservée à titre optionnel uniquement : par défaut
+      ``impute_claim_free_years=False`` afin de ne pas écraser ~71 % de valeurs manquantes par une
+      médiane artificielle, l'absence étant portée par l'indicatrice ``flg_missing_ycf``) ;
     - les médianes de secours des autres variables numériques explicatives.
     """
 
     median_claim_free_years: Optional[float] = None
     median_young_driver_age: Optional[float] = None
     fallback_medians: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+    impute_claim_free_years: bool = False
     _is_fitted: bool = False
 
     def __post_init__(self) -> None:
@@ -784,7 +787,7 @@ class MissingValueImputer(FeatureTransformer):
         ya = dataset.column_array("driv_y_age")
         flg = dataset.column_array("driv_y_add_flg")
 
-        ycf_miss = np.isnan(ycf)
+        ycf_miss = np.isnan(ycf) if self.impute_claim_free_years else np.zeros(ycf.shape, dtype=bool)
         flg_is_true = flg == 1.0
         ya_miss = np.isnan(ya)
         impute_ya = flg_is_true & ya_miss
@@ -811,8 +814,10 @@ class MissingValueImputer(FeatureTransformer):
         return self._build_transformed_dataset(dataset, records, modified_cols)
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
-        """Remplace les valeurs manquantes de ``veh_years_claim_free`` et ``driv_y_age`` par les médianes.
+        """Complète ``driv_y_age`` (si ``driv_y_add_flg == True``) et optionnellement ``veh_years_claim_free``.
 
+        Par défaut (``impute_claim_free_years=False``), ``veh_years_claim_free`` n'est pas imputé par la
+        médiane afin d'éviter la distorsion de ~71 % de valeurs manquantes (représentées par ``flg_missing_ycf``).
         Pour le couple ``(driv_y_add_flg, driv_y_age)``, gère les 3 états de ``driv_y_add_flg``
         (``False``/0, ``True``/1, ``None``/manquant) et n'impute ``driv_y_age`` par la médiane
         des seconds conducteurs que lorsque ``driv_y_add_flg`` vaut ``True`` (1).
@@ -821,7 +826,7 @@ class MissingValueImputer(FeatureTransformer):
             record: Police à imputer.
 
         Returns:
-            Nouvelle police avec les valeurs manquantes complétées.
+            Nouvelle police avec les valeurs manquantes traitées.
 
         Raises:
             UnfittedModelError: Si l'imputeur n'est pas ajusté.
@@ -841,7 +846,7 @@ class MissingValueImputer(FeatureTransformer):
         new_veh = veh
         new_drv = drv
 
-        if veh.veh_years_claim_free is None:
+        if self.impute_claim_free_years and veh.veh_years_claim_free is None:
             imputed_ycf = max(0, int(round(float(self.median_claim_free_years))))
             new_veh = dataclasses.replace(veh, veh_years_claim_free=imputed_ycf)
 
@@ -869,7 +874,7 @@ class MissingValueImputer(FeatureTransformer):
 
     def _rep_ok(self) -> bool:
         """Vérifie la validité des médianes stockées."""
-        if not isinstance(self._is_fitted, bool):
+        if not isinstance(self._is_fitted, bool) or not isinstance(self.impute_claim_free_years, bool):
             return False
         if not isinstance(self.fallback_medians, Mapping):
             return False

@@ -36,6 +36,8 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import (  # noqa: E402
+    GLMSpec,
+    GLMTerm,
     PhasedGLMSelection,
     PoissonGLMFrequencyModel,
     SelectionConfig,
@@ -48,6 +50,7 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
     oof_calibration_table,
     oof_exposure_table,
     out_of_time_validation,
+    paired_fold_comparison,
 )
 from _common import (  # noqa: E402
     DECIMAL_COMMA,
@@ -166,6 +169,57 @@ def plot_calibration(tag: str, calibration: pd.DataFrame, exposure: pd.DataFrame
     plt.close(fig)
 
 
+def _ablation_claim_free(
+    selected_spec: GLMSpec,
+    folds: tuple,
+    prepared: PolicyDataset,
+    ds: PolicyDataset,
+    config: SelectionConfig,
+    *,
+    skip_oot: bool = False,
+) -> pd.DataFrame:
+    """Compare le GLM sans veh_years_claim_free, avec modalité Missing (flg_missing_ycf) et avec pente ycf."""
+    evaluator = PhasedGLMSelection(folds, prepared, config=config)
+    n_valid = np.asarray([len(idx) for _, _, idx in folds], dtype=np.float64)
+    spec_sans = selected_spec.without("flg_missing_ycf")
+    spec_missing = spec_sans.with_term(GLMTerm("flg_missing_ycf", "factor"))
+    spec_ycf_lin = spec_missing.with_term(GLMTerm("veh_years_claim_free", "lin"))
+
+    variants: list[tuple[str, GLMSpec]] = [
+        ("sans_ycf (variable exclue)", spec_sans),
+        ("avec_modalite_missing (flg_missing_ycf)", spec_missing),
+        ("avec_missing_et_ycf_lin (redondant veh_age)", spec_ycf_lin),
+    ]
+    if selected_spec not in {s for _, s in variants}:
+        variants.append(("spec_retenue (avec interaction)", selected_spec))
+
+    ev_sans = evaluator.evaluate(spec_sans)
+    assert ev_sans is not None
+    rows: list[dict] = []
+    for label, cand_spec in variants:
+        ev = evaluator.evaluate(cand_spec)
+        if ev is None:
+            continue
+        pair = paired_fold_comparison(ev.fold_deviance, ev_sans.fold_deviance, min_tolerance=0.0, n_std_errors=config.n_std_errors)
+        row: dict = {
+            "variante": label,
+            "retenue": bool(cand_spec == selected_spec),
+            "k": int(ev.n_params),
+            "cv_mean_deviance": float(np.mean(ev.fold_deviance / n_valid)),
+            "cv_total_deviance": float(ev.total),
+            "ecart_vs_sans_ycf": float(pair.delta),
+            "et_vs_sans_ycf": float(pair.std_error),
+            "plis_gagnes_vs_sans_ycf": int(pair.folds_won),
+            "verdict_vs_sans_ycf": "référence" if cand_spec == spec_sans else pair.verdict,
+        }
+        if not skip_oot:
+            oot = out_of_time_validation(config.model(cand_spec, name="GLM_ablation"), ds, _transformers())
+            row["oot_deviance"] = float(oot["deviance"])
+            row["oot_oe_ratio"] = float(oot["oe_ratio"])
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     """Sélection, validation croisée, diagnostics, validation dans le temps et prédictions game d'un péril."""
     start, tag, peril = time.time(), data.tag, data.peril
@@ -202,6 +256,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     exposure = oof_exposure_table(ds, oof)
     save_table(outdir, f"glm_{peril}_calibration_oof", calibration, show=True)
     save_table(outdir, f"glm_{peril}_exposure_oof", exposure)
+    ablation_ycf = _ablation_claim_free(model.spec, folds, prepared, ds, config, skip_oot=args.skip_oot)
+    save_table(outdir, f"glm_{peril}_ycf_ablation", ablation_ycf, show=True)
     stats = fitted.diagnostics_summary()
     summary = {
         "peril": peril, "model": model.name, "specification": model.spec.describe(), "k": stats["n_params"],

@@ -35,6 +35,7 @@ class BaselineMeanSeverityModel(SeverityModel):
         reference_prediction_year: int = 2024,
         base_model: Optional[ActuarialModel] = None,
         model_value_ratio: bool = False,
+        min_severity_floor: float = 0.0,
     ) -> None:
         """Initialise le modèle de sévérité constante non entraîné.
 
@@ -45,6 +46,7 @@ class BaselineMeanSeverityModel(SeverityModel):
             reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
             base_model: Modèle d'une phase précédente servant d'offset séquentiel.
             model_value_ratio: Indique si la cible est rapportée à ``veh_value``.
+            min_severity_floor: Plancher en euros par sinistre appliqué à l'ajustement (0.0 par défaut).
         """
         super().__init__(
             phase,
@@ -53,6 +55,7 @@ class BaselineMeanSeverityModel(SeverityModel):
             reference_prediction_year=reference_prediction_year,
             base_model=base_model,
             model_value_ratio=model_value_ratio,
+            min_severity_floor=min_severity_floor,
         )
         self._severity_bar = None
         if not self._rep_ok():
@@ -91,13 +94,14 @@ class BaselineMeanSeverityModel(SeverityModel):
         Raises:
             ValueError: Si le coût total observé des sinistres est nul ou négatif.
         """
-        total_cost = math.fsum(self._claim_amounts(prepared_dataset))
+        weights = self._severity_weights(prepared_dataset)
+        effective_amounts = self._training_average_severity(prepared_dataset) * weights
+        total_cost = math.fsum(effective_amounts.tolist())
         if total_cost <= 0.0:
             raise ValueError(
                 "total claim cost is zero: "
                 "the severity estimate would not be strictly positive"
             )
-        weights = self._severity_weights(prepared_dataset)
         scale = self._unit_scale(prepared_dataset)
         total_weighted = math.fsum(weights) if isinstance(scale, float) else math.fsum((weights * scale).tolist())
         return self._fitted_copy(prepared_dataset, _severity_bar=total_cost / total_weighted)

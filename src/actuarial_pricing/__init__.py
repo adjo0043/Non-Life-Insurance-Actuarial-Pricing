@@ -83,7 +83,7 @@ from .preprocessing import (
     extract_flg_missing_ycf,
     extract_flg_veh_age,
 )
-from .pricing import TechnicalTariffEngine
+from .pricing import MultiPerilTariffEngine, TechnicalTariffEngine
 
 __all__ = [
     # sous-packages
@@ -171,5 +171,6 @@ __all__ = [
     "phase_variables",
     "smooth_variables",
     # tarification
+    "MultiPerilTariffEngine",
     "TechnicalTariffEngine",
 ]
