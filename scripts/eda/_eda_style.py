@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Final
 
 import matplotlib
@@ -57,9 +58,9 @@ SEVERITY_ONE_WAY_VARIABLES: Final[tuple[tuple[str, bool], ...]] = (
 ) + ONE_WAY_VARIABLES
 
 # ==============================================================================
-# 1. PALETTES ACCESSIBLES (OKABE-ITO) & CHARTE GRAPHIQUE
+# 1. PALETTE & CHARTE GRAPHIQUE
 # ==============================================================================
-OKABE_ITO: Final[dict[str, str]] = {
+PALETTE: Final[dict[str, str]] = {
     "blue": "#0072B2",
     "orange": "#D55E00",
     "green": "#009E73",
@@ -76,6 +77,43 @@ YEAR_PALETTE: Final[dict[int, str]] = {
     2023: "#009E73",  # Vert
     2024: "#D55E00",  # Orange / Vermillon (Année de référence)
 }
+
+# Rampe séquentielle monotone en luminance (2021-2023) + orange saillant pour 2024 + encodage redondant
+YEAR_STYLES: Final[dict[int, dict[str, str]]] = {
+    2021: {"color": "#9ECAE1", "marker": "o", "ls": ":", "hatch": ".."},
+    2022: {"color": "#4292C6", "marker": "s", "ls": "--", "hatch": "//"},
+    2023: {"color": "#084594", "marker": "^", "ls": "-.", "hatch": "\\"},
+    2024: {"color": "#D55E00", "marker": "D", "ls": "-", "hatch": ""},
+}
+
+
+def euro_tick_fmt(val: float, _pos: int | None = None) -> str:
+    """Formate une graduation monétaire en euros ou kilo-euros lisibles (10 €, 1 k€, 2,5 k€)."""
+    if not np.isfinite(val) or val <= 0.0:
+        return ""
+    if val >= 1000.0:
+        v_k = val / 1000.0
+        return f"{v_k:,.0f} k€" if abs(v_k - round(v_k)) < 1e-6 else f"{v_k:,.1f} k€"
+    return f"{val:,.0f} €" if abs(val - round(val)) < 1e-6 else f"{val:,.1f} €"
+
+
+def shorten_bin_label(lbl: str) -> str:
+    """Compacte les libellés d'intervalles numériques ``[a, b)`` en ``a–b`` (avec suffixe ``k``)."""
+    m = re.match(r"^\[([^,]+),\s*([^)\]]+)[)\]]$", str(lbl).strip())
+    if not m:
+        return str(lbl)
+    try:
+        a, b = float(m.group(1)), float(m.group(2))
+    except ValueError:
+        return str(lbl)
+
+    def _fmt(v: float) -> str:
+        if abs(v) >= 1000.0:
+            vk = v / 1000.0
+            return f"{vk:.0f}k" if abs(vk - round(vk)) < 1e-6 else f"{vk:.1f}k"
+        return f"{v:.0f}" if abs(v - round(v)) < 1e-6 else f"{v:.1f}"
+
+    return f"{_fmt(a)}–{_fmt(b)}"
 
 
 def setup_publication_style() -> None:

@@ -1,10 +1,12 @@
-"""Analyse exploratoire et génération des figures et tableaux de diagnostic du portefeuille.
+"""Analyse exploratoire et génération harmonisée des figures et tableaux de diagnostic du portefeuille.
 
-Point d'entrée CLI orchestrant les sous-modules spécialisés :
-- ``_eda_style`` : Charte graphique Okabe-Ito, constantes et utilitaires d'export CSV/PNG.
+Point d'entrée CLI orchestrant les sous-modules spécialisés (source unique de vérité partagée
+avec ``notebook/eda_pipeline_corrigee.ipynb``) :
+- ``_eda_style`` : Charte graphique, constantes et utilitaires d'export CSV/PNG.
 - ``_eda_audits`` : Chargement via PolicyDataset, contrôles d'intégrité, audit train vs game et diagnostics.
-- ``_eda_plots_portfolio`` : Figures 1 à 4 (qualité, structure temporelle, profil d'âge, colinéarité pondérée).
-- ``_eda_plots_claims`` : Figures 5 à 8b et 10 (sévérité, entonnoir spatial, offset, one-way, fréquence corporelle).
+- ``_eda_plots_portfolio`` : Figures 01 à 04 (qualité, structure temporelle, profil d'âge, colinéarité hiérarchique).
+- ``_eda_plots_claims`` : Figures 05 à 12 (sévérité, entonnoir spatial linéaire, offset, one-way scindées, NA temporels, BI).
+- ``inspect_target_claims`` : Figures cibles MD vs BI (``targets_md_bi/target_claims_fig{1,2,3}``).
 
 Usage :
     python scripts/eda/generate_eda_figures.py -i Data/sample_auto_ulb.csv -o outputs/figures_eda
@@ -27,6 +29,7 @@ for _p in (str(_SRC_DIR), str(_EDA_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from actuarial_pricing.preprocessing import QuantileClipper  # noqa: E402
 from _eda_audits import (  # noqa: E402
     _audit_amount_censoring,
     audit_bi_frequency,
@@ -44,6 +47,7 @@ from _eda_plots_claims import (  # noqa: E402
     plot_fig8_univariate_frequency,
     plot_fig8b_severity_one_way,
     plot_fig10_bi_frequency,
+    plot_fig11_missing_confounding,
 )
 from _eda_plots_portfolio import (  # noqa: E402
     plot_fig1_data_quality,
@@ -58,14 +62,18 @@ from _eda_style import (  # noqa: E402
     export_tables,
     setup_publication_style,
 )
+from inspect_target_claims import (  # noqa: E402
+    build_target_claims_dataframe,
+    plot_all_target_claim_figures,
+)
 
 
 def main() -> None:
-    """Exécute le pipeline complet d'analyse exploratoire (10 figures et 13 tableaux CSV)."""
+    """Exécute la pipeline complète et harmonisée d'analyse exploratoire."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="Génère les 10 figures EDA, les diagnostics et les tableaux CSV.")
+    parser = argparse.ArgumentParser(description="Génère les figures EDA harmonisées, les diagnostics et les tableaux CSV.")
     parser.add_argument(
         "--input",
         "-i",
@@ -83,7 +91,7 @@ def main() -> None:
     parser.add_argument(
         "--no-index",
         action="store_true",
-        help="Désactive l'indexation des sévérités au niveau de l'année de référence (fig5, fig8b et table associée).",
+        help="Désactive l'indexation des sévérités au niveau de l'année de référence (fig05, fig07, fig09 et table associée).",
     )
     args = parser.parse_args()
 
@@ -98,16 +106,24 @@ def main() -> None:
     setup_publication_style()
 
     train_ds, game_ds, df_train = load_and_filter_train_data(args.input)
+    clipped_train_ds = QuantileClipper().fit(train_ds).transform_dataset(train_ds)
+
     print_yearly_summary(train_ds)
     results = print_complementary_eda_diagnostics(train_ds, game_ds)
     geo = load_aligned_geo_columns(args.input, train_ds)
     results.update(audit_geographic_cardinalities(geo, train_ds))
     results["bi_one_way"] = audit_bi_frequency(train_ds, geo)
 
-    one_way_freq = audit_one_way(train_ds, variables=ONE_WAY_VARIABLES)
+    censoring_df = _audit_amount_censoring(train_ds)
+    results["censoring_audit"] = censoring_df
+    print("\n8. AUDIT D'ÉCRÊTEMENT / CENSURE DES MONTANTS (MD & BI)")
+    print("-" * 95)
+    print(censoring_df.round(4).to_string(index=False))
+
     active_index = None if args.no_index else dict(results["inflation_index"])  # type: ignore[arg-type]
+    one_way_freq = audit_one_way(train_ds, variables=ONE_WAY_VARIABLES, clipped_ds=clipped_train_ds)
     results["one_way_indexed"] = audit_one_way(
-        train_ds, variables=SEVERITY_ONE_WAY_VARIABLES, severity_index=active_index
+        train_ds, variables=SEVERITY_ONE_WAY_VARIABLES, severity_index=active_index, clipped_ds=clipped_train_ds,
     )
 
     claims_arr = train_ds.column_array("claim_number")
@@ -122,12 +138,12 @@ def main() -> None:
         print(f"\n[INFO] Sévérité moyenne nominale (--no-index activé) : {mean_ref_severity:,.2f} €")
 
     plot_fig1_data_quality(df_train, args.outdir, veh_bounds=results.get("vehicle_bounds"))  # type: ignore[arg-type]
-    plot_fig2_categorical_and_temporal(df_train, args.outdir)
+    plot_fig2_categorical_and_temporal(df_train, args.outdir, geo_df=geo)
     plot_fig3_actuarial_age_profile(df_train, args.outdir)
-    plot_fig4_correlations(train_ds, df_train, args.outdir)
+    plot_fig4_correlations(train_ds, df_train, args.outdir, clipped_ds=clipped_train_ds)
     plot_fig5_severity_distribution(train_ds, args.outdir, active_index)
-    plot_fig6_spatial_postcode2(train_ds, args.outdir)
-    plot_fig7_exposure_proportionality(results["exposure_audit"], args.outdir)
+    plot_fig6_spatial_postcode2(train_ds, args.outdir, phi_p=results["exposure_audit"].phi_pearson)  # type: ignore[attr-defined]
+    plot_fig7_exposure_proportionality(results["exposure_audit"], args.outdir, train_ds=train_ds, inflation_index=active_index)
     plot_fig8_univariate_frequency(one_way_freq, results["exposure_audit"].lambda_hat, args.outdir)  # type: ignore[attr-defined]
     plot_fig8b_severity_one_way(
         results["one_way_indexed"],  # type: ignore[arg-type]
@@ -135,12 +151,15 @@ def main() -> None:
         args.outdir,
         indexed=not args.no_index,
     )
+    plot_fig11_missing_confounding(results, args.outdir)
     plot_fig10_bi_frequency(results["bi_one_way"], args.outdir)  # type: ignore[arg-type]
 
-    results["censoring_audit"] = _audit_amount_censoring(train_ds)
+    df_tgt = build_target_claims_dataframe(train_ds)
+    plot_all_target_claim_figures(df_tgt, Path(args.outdir) / "targets_md_bi")
+
     export_tables(results, one_way_freq, args.outdir)
 
-    print(f"\n[TERMINÉ] 10 figures et 13 tableaux CSV générés dans '{args.outdir}'")
+    print(f"\n[TERMINÉ] 16 figures harmonisées (fig01–fig12 + targets_md_bi) et 13 tableaux CSV générés dans '{args.outdir}'")
 
 
 if __name__ == "__main__":

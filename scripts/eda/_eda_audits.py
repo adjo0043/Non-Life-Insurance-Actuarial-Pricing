@@ -143,29 +143,64 @@ def load_and_filter_train_data(
 
 
 def print_yearly_summary(train_ds: PolicyDataset) -> None:
-    """Affiche le tableau récapitulatif annuel (2021-2024) directement à partir de train_ds."""
-    print("\n" + "=" * 90)
-    print("TABLEAU RÉCAPITULATIF PAR ANNÉE D'EXERCICE (TRAIN DATASET)")
-    print("=" * 90)
-    print(f"{'Année':<8} | {'Polices':>10} | {'Part (%)':>8} | {'Exposition':>12} | {'Fréq. (%)':>10} | {'Sév. Moy (€)':>12} | {'Prime Pure (€)':>14}")
-    print("-" * 90)
+    """Affiche le tableau récapitulatif annuel (2021-2024) présentant MD, BI et Total (MD + BI)."""
+    sep_line = "=" * 134
+    sub_line = "-" * 134
+    print("\n" + sep_line)
+    print("TABLEAU RÉCAPITULATIF PAR ANNÉE D'EXERCICE — MATÉRIEL (MD), CORPOREL (BI) & TOTAL (MD + BI) [TRAIN]")
+    print(sep_line)
+    print(
+        f"{'Année':<6} | {'Polices':>8} | {'Expo (AP)':>10} | "
+        f"{'Sin.MD':>6} | {'Fréq.MD':>7} | {'Sév.MD (€)':>10} | {'PP MD (€)':>9} | "
+        f"{'Sin.BI':>6} | {'Fréq.BI':>7} | {'Sév.BI (€)':>10} | {'PP BI (€)':>9} | "
+        f"{'PP Tot. (€)':>11}"
+    )
+    print(sub_line)
     n_tot = train_ds.size()
     years = train_ds.column_array("admi_risk_year")
     exposures = train_ds.column_array("admi_risk_exposure")
-    claims = train_ds.column_array("claim_number")
-    amounts = train_ds.column_array("claim_amount")
+    claims_md = train_ds.column_array("claim_number_md")
+    amounts_md = train_ds.column_array("claim_amount_md")
+    claims_bi = train_ds.column_array("claim_number_bi")
+    amounts_bi = train_ds.column_array("claim_amount_bi")
     for yr in sorted(int(y) for y in np.unique(years)):
         m = years == yr
-        pol, exp_s, nb_s, amt_s = int(np.sum(m)), float(exposures[m].sum()), float(claims[m].sum()), float(amounts[m].sum())
+        pol = int(np.sum(m))
+        exp_s = float(exposures[m].sum())
+        nb_md, amt_md = float(claims_md[m].sum()), float(amounts_md[m].sum())
+        nb_bi, amt_bi = float(claims_bi[m].sum()), float(amounts_bi[m].sum())
+        f_md = nb_md / exp_s * 100.0 if exp_s > 0 else np.nan
+        s_md = amt_md / nb_md if nb_md > 0 else np.nan
+        pp_md = amt_md / exp_s if exp_s > 0 else np.nan
+        f_bi = nb_bi / exp_s * 100.0 if exp_s > 0 else np.nan
+        s_bi = amt_bi / nb_bi if nb_bi > 0 else np.nan
+        pp_bi = amt_bi / exp_s if exp_s > 0 else np.nan
+        pp_tot = (amt_md + amt_bi) / exp_s if exp_s > 0 else np.nan
         print(
-            f"{yr:<8} | {pol:>10,} | {pol / max(n_tot, 1) * 100:>7.2f}% | {exp_s:>12,.1f} | "
-            f"{nb_s / exp_s * 100 if exp_s > 0 else np.nan:>9.2f}% | "
-            f"{amt_s / nb_s if nb_s > 0 else np.nan:>12,.2f} | {amt_s / exp_s if exp_s > 0 else np.nan:>14,.2f}"
+            f"{yr:<6} | {pol:>8,} | {exp_s:>10,.1f} | "
+            f"{int(nb_md):>6,} | {f_md:>6.2f}% | {s_md:>10,.2f} | {pp_md:>9,.2f} | "
+            f"{int(nb_bi):>6,} | {f_bi:>6.2f}% | {s_bi:>10,.2f} | {pp_bi:>9,.2f} | "
+            f"{pp_tot:>11,.2f}"
         )
-    exp_a, nb_a, amt_a = float(exposures.sum()), float(claims.sum()), float(amounts.sum())
-    print("-" * 90)
-    print(f"{'TOTAL':<8} | {n_tot:>10,} | {'100.00%':>8} | {exp_a:>12,.1f} | {nb_a / exp_a * 100:>9.2f}% | {amt_a / nb_a:>12,.2f} | {amt_a / exp_a:>14,.2f}")
-    print("=" * 90)
+    exp_a = float(exposures.sum())
+    nb_md_a, amt_md_a = float(claims_md.sum()), float(amounts_md.sum())
+    nb_bi_a, amt_bi_a = float(claims_bi.sum()), float(amounts_bi.sum())
+    pp_md_a = amt_md_a / exp_a
+    pp_bi_a = amt_bi_a / exp_a
+    pp_tot_a = (amt_md_a + amt_bi_a) / exp_a
+    print(sub_line)
+    print(
+        f"{'TOTAL':<6} | {n_tot:>8,} | {exp_a:>10,.1f} | "
+        f"{int(nb_md_a):>6,} | {nb_md_a / exp_a * 100.0:>6.2f}% | {amt_md_a / nb_md_a:>10,.2f} | {pp_md_a:>9,.2f} | "
+        f"{int(nb_bi_a):>6,} | {nb_bi_a / exp_a * 100.0:>6.2f}% | {amt_bi_a / nb_bi_a:>10,.2f} | {pp_bi_a:>9,.2f} | "
+        f"{pp_tot_a:>11,.2f}"
+    )
+    print(
+        f"   Part de la prime pure totale ({pp_tot_a:,.2f} €) : "
+        f"MD = {pp_md_a / pp_tot_a * 100.0:.1f} % ({pp_md_a:,.2f} €) | "
+        f"BI = {pp_bi_a / pp_tot_a * 100.0:.1f} % ({pp_bi_a:,.2f} €)"
+    )
+    print(sep_line)
 
 
 def audit_train_vs_game(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict[str, object]:
@@ -227,29 +262,58 @@ def audit_train_vs_game(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict
                 "diff_game_minus_train": val_ga - val_tr,
             })
 
-    # 3. Taux de valeurs manquantes et paramètres d'imputation appris sur train uniquement
+    # 3. Taux de valeurs manquantes, contrôle d'identité veh_years_claim_free == veh_age et paramètres d'imputation
     for col in ("veh_years_claim_free", "driv_y_age", "driv_y_add_flg"):
         na_tr = float(np.isnan(train_ds.column_array(col)).mean() * 100.0)
         na_ga = float(np.isnan(game_ds.column_array(col)).mean() * 100.0) if has_game else float("nan")
         print(f"   - Valeurs manquantes {col:<22} : train = {na_tr:>6.2f}% | game = {na_ga:>6.2f}%")
         rows.append({"section": "missing_pct", "metric": col, "train": na_tr, "game": na_ga, "diff_game_minus_train": na_ga - na_tr})
 
+    ycf_tr = np.asarray(train_ds.column_array("veh_years_claim_free"), dtype=np.float64)
+    vage_tr = np.asarray(train_ds.column_array("veh_age"), dtype=np.float64)
+    obs_tr = np.isfinite(ycf_tr)
+    eq_tr = int(np.sum(obs_tr & (ycf_tr == vage_tr)))
+    n_obs_tr = int(np.sum(obs_tr))
+    if has_game:
+        ycf_ga = np.asarray(game_ds.column_array("veh_years_claim_free"), dtype=np.float64)
+        vage_ga = np.asarray(game_ds.column_array("veh_age"), dtype=np.float64)
+        obs_ga = np.isfinite(ycf_ga)
+        eq_ga = int(np.sum(obs_ga & (ycf_ga == vage_ga)))
+        n_obs_ga = int(np.sum(obs_ga))
+    else:
+        eq_ga, n_obs_ga = 0, 0
+    pct_eq_tr = eq_tr / max(n_obs_tr, 1) * 100.0
+    pct_eq_ga = eq_ga / max(n_obs_ga, 1) * 100.0 if n_obs_ga > 0 else float("nan")
+    print(
+        f"   - Identité veh_years_claim_free == veh_age (hors NA) : "
+        f"train = {eq_tr:,}/{n_obs_tr:,} ({pct_eq_tr:.2f}%) | "
+        f"game = {eq_ga:,}/{n_obs_ga:,} ({pct_eq_ga:.2f}%) | "
+        f"total = {eq_tr + eq_ga:,}/{n_obs_tr + n_obs_ga:,}"
+    )
+    rows.append({
+        "section": "identity_check",
+        "metric": "ycf_equals_veh_age_pct",
+        "train": pct_eq_tr,
+        "game": pct_eq_ga,
+        "diff_game_minus_train": pct_eq_ga - pct_eq_tr if has_game else float("nan"),
+    })
+
     capper = DriverAgeCapper(*DRIVER_AGE_CAPPING_BOUNDS).fit(train_ds)
     train_capped = capper.transform_dataset(train_ds)
     imputer = MissingValueImputer().fit(train_capped)
     train_imputed = imputer.transform_dataset(train_capped)
     print(
-        f"   - Médianes (train) : veh_years_claim_free = {imputer.median_claim_free_years:.1f} ans | "
-        f"driv_y_age (si flg = 1) = {imputer.median_young_driver_age:.1f} ans | "
+        f"   - Traitement NA (train) : veh_years_claim_free NON imputée (médiane observée = {imputer.median_claim_free_years:.1f} ans, "
+        f"NA conservé via flg_missing_ycf = {int(extract_flg_missing_ycf(train_imputed).sum()):,}) | "
+        f"driv_y_age (si flg = 1) imputée à la médiane = {imputer.median_young_driver_age:.1f} ans | "
         f"flg_driv_m_age = {int(extract_flg_driv_m_age(train_imputed).sum()):,} | "
-        f"flg_veh_age = {int(extract_flg_veh_age(train_imputed, max_veh_age=VEHICLE_AGE_CAP).sum()):,} | "
-        f"flg_missing_ycf = {int(extract_flg_missing_ycf(train_imputed).sum()):,}"
+        f"flg_veh_age = {int(extract_flg_veh_age(train_imputed, max_veh_age=VEHICLE_AGE_CAP).sum()):,}"
     )
     return {"train_vs_game_audit": pd.DataFrame(rows)}
 
 
 def audit_categories_and_time(train_ds: PolicyDataset, game_ds: PolicyDataset) -> None:
-    """Bloc 1b : Audit des modalités rares sur train, inédites sur game et répartition de veh_seats."""
+    """Bloc 1b : Audit des modalités rares sur train, inédites sur game, veh_seats et croisement veh_type x veh_seats."""
     print("\n   Audit des modalités catégorielles (train vs game) :")
     harmonizer_all = CategoryHarmonizer(min_exposure=0.0, min_count=1).fit(train_ds)
     harmonizer_rare = CategoryHarmonizer(min_exposure=RARE_LEVEL_MIN_EXPOSURE, min_count=1).fit(train_ds)
@@ -271,6 +335,54 @@ def audit_categories_and_time(train_ds: PolicyDataset, game_ds: PolicyDataset) -
 
     print("\n   Répartition détaillée de veh_seats :")
     _print_grouped_table(one_way_claims_table(train_ds, "veh_seats"))
+
+    # Croisement veh_type x veh_seats et inspection des nombres de places différents de 4 et 5
+    df_seats = pd.DataFrame({
+        "veh_type": np.asarray(train_ds.column_array("veh_type"), dtype=object),
+        "veh_seats": np.asarray(train_ds.column_array("veh_seats"), dtype=np.int64),
+        "veh_use": np.asarray(train_ds.column_array("veh_use"), dtype=object),
+        "veh_make": np.asarray(train_ds.column_array("veh_make"), dtype=object),
+        "veh_weight": np.asarray(train_ds.column_array("veh_weight"), dtype=np.float64),
+        "veh_power": np.asarray(train_ds.column_array("veh_power"), dtype=np.float64),
+        "veh_value": np.asarray(train_ds.column_array("veh_value"), dtype=np.float64),
+        "exposure": np.asarray(train_ds.column_array("admi_risk_exposure"), dtype=np.float64),
+        "claims_md": np.asarray(train_ds.column_array("claim_number_md"), dtype=np.float64),
+    })
+    ct_counts = pd.crosstab(df_seats["veh_type"], df_seats["veh_seats"], margins=True, margins_name="Total")
+    print("\n   Croisement veh_type x veh_seats (nombre de polices, train) :")
+    for line in ct_counts.to_string().splitlines():
+        print(f"   {line}")
+
+    non_45 = df_seats[~df_seats["veh_seats"].isin([4, 5])]
+    pct_non_45 = len(non_45) / max(len(df_seats), 1) * 100.0
+    print(f"\n   Inspection des polices avec veh_seats != 4 et != 5 (n = {len(non_45):,} ; {pct_non_45:.2f} % du train) :")
+    print(
+        f"   {'veh_type':<8} | {'places':>6} | {'Polices':>8} | {'Part (%)':>8} | {'Expo (AP)':>9} | "
+        f"{'Sin.MD':>6} | {'Fréq.(%)':>8} | {'Poids moy':>9} | {'Puiss.moy':>9} | {'Usage dominant'}"
+    )
+    for (vtype, seats), grp in non_45.groupby(["veh_type", "veh_seats"], sort=True):
+        n_g = len(grp)
+        exp_g = float(grp["exposure"].sum())
+        clm_g = int(grp["claims_md"].sum())
+        freq_g = clm_g / exp_g * 100.0 if exp_g > 0 else float("nan")
+        top_use = grp["veh_use"].value_counts()
+        use_str = f"{top_use.index[0]} ({top_use.iloc[0] / n_g * 100.0:.0f}%)"
+        print(
+            f"   {str(vtype):<8} | {int(seats):>6d} | {n_g:>8,} | {n_g / len(df_seats) * 100.0:>7.2f}% | "
+            f"{exp_g:>9,.1f} | {clm_g:>6d} | {freq_g:>8.2f} | {grp['veh_weight'].mean():>8,.0f}kg | "
+            f"{grp['veh_power'].mean():>7,.0f}kW | {use_str}"
+        )
+    car_1 = non_45[(non_45["veh_type"] == "car") & (non_45["veh_seats"] == 1)]
+    if not car_1.empty:
+        makes_d = {str(k): int(v) for k, v in car_1["veh_make"].value_counts().items()}
+        uses_d = {str(k): int(v) for k, v in car_1["veh_use"].value_counts().items()}
+        print(
+            f"   -> Zoom 'car' à 1 place (n = {len(car_1)}) : "
+            f"marques = {makes_d} | "
+            f"usages = {uses_d} | "
+            f"poids médian = {car_1['veh_weight'].median():,.0f} kg | "
+            f"puissance médiane = {car_1['veh_power'].median():,.0f} kW"
+        )
 
 
 def audit_exposure(train_ds: PolicyDataset) -> dict[str, object]:
@@ -574,21 +686,22 @@ def audit_one_way(
     *,
     variables: Sequence[tuple[str, bool]] = ONE_WAY_VARIABLES,
     severity_index: dict[int, float] | None = None,
+    clipped_ds: PolicyDataset | None = None,
 ) -> list[GroupedClaimsTable]:
     """Analyses univariées sur variables véhicule écrêtées aux quantiles [0,5 % ; 99,5 %]."""
-    clipped_ds = QuantileClipper().fit(train_ds).transform_dataset(train_ds)
+    ds_use = clipped_ds if clipped_ds is not None else QuantileClipper().fit(train_ds).transform_dataset(train_ds)
     tables: list[GroupedClaimsTable] = []
     for col, continuous in variables:
         if continuous:
-            vals = np.asarray(clipped_ds.column_array(col), dtype=np.float64)
+            vals = np.asarray(ds_use.column_array(col), dtype=np.float64)
             edges = _quantile_edges(vals, N_QUANTILE_BINS)
-            tables.append(one_way_claims_table(clipped_ds, col, bin_edges=edges, severity_index=severity_index))
+            tables.append(one_way_claims_table(ds_use, col, bin_edges=edges, severity_index=severity_index))
         else:
-            tables.append(one_way_claims_table(clipped_ds, col, severity_index=severity_index))
+            tables.append(one_way_claims_table(ds_use, col, severity_index=severity_index))
     min_age, max_age = DRIVER_AGE_CAPPING_BOUNDS
     flags = extract_capping_and_missingness_indicators(
         train_ds, min_driver_age=min_age, max_driver_age=max_age, max_veh_age=VEHICLE_AGE_CAP,
     )
     for name, arr in flags.items():
-        tables.append(one_way_claims_table(clipped_ds, name, values=np.asarray(arr, dtype=np.int64), severity_index=severity_index))
+        tables.append(one_way_claims_table(ds_use, name, values=np.asarray(arr, dtype=np.int64), severity_index=severity_index))
     return tables

@@ -1,40 +1,64 @@
-"""Figures 5 à 8b de l'analyse exploratoire : distribution de sévérité, géographie, offset et one-way."""
+"""Figures 05 à 12 de l'analyse exploratoire : sévérité, géographie, offset, one-way, NA temporels et BI."""
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import seaborn as sns
 
 from actuarial_pricing import PolicyDataset
-from actuarial_pricing.analytics import GroupedClaimsTable, one_way_claims_table
+from actuarial_pricing.analytics import GroupedClaimsTable, one_way_claims_table, summarize_claims_by_group
+from actuarial_pricing.analytics.exposure import DEFAULT_EXPOSURE_BAND_EDGES
 
 from _eda_style import (
-    OKABE_ITO,
+    MICRO_CLAIM_EUR,
+    PALETTE,
     RARE_LEVEL_MIN_EXPOSURE,
     REFERENCE_YEAR,
+    euro_tick_fmt,
     save_figure,
+    shorten_bin_label,
 )
+
+CONTINUOUS_ORDINAL_SET: frozenset[str] = frozenset(
+    {"driv_m_age", "veh_power", "veh_value", "veh_weight", "veh_age", "cont_seniority", "veh_years_claim_free", "veh_seats"}
+)
+NOMINAL_VARIABLES: frozenset[str] = frozenset({"veh_fuel", "veh_use", "veh_type", "veh_make", "driv_y_add_flg"})
+
+
+def _sort_table_by_exposure(tab: GroupedClaimsTable) -> GroupedClaimsTable:
+    order = np.argsort(-tab.exposure)
+    return GroupedClaimsTable(
+        variable=tab.variable,
+        labels=tuple(tab.labels[i] for i in order),
+        n_policies=tab.n_policies[order],
+        exposure=tab.exposure[order],
+        claims=tab.claims[order],
+        frequency=tab.frequency[order],
+        freq_ci_low=tab.freq_ci_low[order],
+        freq_ci_high=tab.freq_ci_high[order],
+        severity_mean=tab.severity_mean[order],
+        severity_median=tab.severity_median[order],
+        severity_se=tab.severity_se[order],
+    )
 
 
 def plot_fig5_severity_distribution(
     train_ds: PolicyDataset,
-    out_dir: str,
+    out_dir: str | Path,
     inflation_index: dict[int, float] | None,
-) -> None:
-    """Distribution de la sévérité unitaire et fonction de survie empirique (poids de la queue).
-
-    L'analyse EVT détaillée (Mean Excess, Hill, stabilité GPD et QQ-plot) est centralisée
-    dans ``scripts/severity/run_severity_threshold.py``.
-    """
+) -> Path | None:
+    """Distribution de la sévérité unitaire (axes € log natifs, seuil micro-sinistres < 10 €) et queue lourde."""
     claims_ds = train_ds.filter_positive_claims()
     if claims_ds.size() == 0:
-        print("[ATTENTION] Aucun sinistre positif : figure 5 non produite.")
-        return
+        print("[ATTENTION] Aucun sinistre positif : figure 05 non produite.")
+        return None
 
     counts = claims_ds.column_array("claim_number").astype(np.float64)
     amounts = claims_ds.column_array("claim_amount").astype(np.float64)
@@ -44,332 +68,457 @@ def plot_fig5_severity_distribution(
 
     pos = np.isfinite(sev_raw) & (sev_raw > 0.0)
     if not bool(np.any(pos)):
-        print("[ATTENTION] Aucune sévérité strictement positive : figure 5 non produite.")
-        return
+        print("[ATTENTION] Aucune sévérité strictement positive : figure 05 non produite.")
+        return None
 
     s_unsorted = sev_raw[pos] * factors[pos]
     charge_idx = amounts[pos] * factors[pos]
     s_idx = np.sort(s_unsorted)
     tag = f"indexée {REFERENCE_YEAR}" if inflation_index else "nominale"
 
-    n_micro = int((s_idx < 50.0).sum())
+    n_micro = int((s_idx < MICRO_CLAIM_EUR).sum())
     med = float(np.median(s_idx))
     p95 = float(np.quantile(s_idx, 0.95))
     p99 = float(np.quantile(s_idx, 0.99))
-    tot_charge = float(charge_idx.sum())
-    share_top5 = float(charge_idx[s_unsorted >= p95].sum() / tot_charge * 100.0)
-    share_top1 = float(charge_idx[s_unsorted >= p99].sum() / tot_charge * 100.0)
+    tot_c = float(charge_idx.sum())
+    sh5 = float(charge_idx[s_unsorted >= p95].sum() / tot_c * 100.0)
+    sh1 = float(charge_idx[s_unsorted >= p99].sum() / tot_c * 100.0)
     print(
         f"[INFO] Sévérité unitaire ({tag}) : médiane = {med:,.0f} € | P95 = {p95:,.0f} € | P99 = {p99:,.0f} € | "
-        f"max = {s_idx[-1]:,.0f} € | part de charge top 5 % = {share_top5:.1f} %, top 1 % = {share_top1:.1f} %."
+        f"max = {s_idx[-1]:,.0f} € | micro-sinistres (< {MICRO_CLAIM_EUR:.0f} €) = {n_micro} | "
+        f"part de charge top 5 % = {sh5:.1f} %, top 1 % = {sh1:.1f} %."
     )
 
-    fig, (ax_hist, ax_tail) = plt.subplots(1, 2, figsize=(14.0, 5.4))
+    fig, (ax_h, ax_t) = plt.subplots(1, 2, figsize=(14.4, 5.4))
     plt.subplots_adjust(wspace=0.28)
 
-    sns.histplot(np.log10(s_idx), bins=45, kde=True, color=OKABE_ITO["blue"], edgecolor="white", alpha=0.65, ax=ax_hist)
-    ax_hist.axvline(np.log10(50.0), color=OKABE_ITO["purple"], linestyle="--", lw=1.3, label=f"< 50 € : {n_micro}")
-    ax_hist.axvline(np.log10(med), color=OKABE_ITO["black"], linestyle="-.", lw=1.3, label=f"Médiane : {med:,.0f} €")
-    ax_hist.axvline(np.log10(p95), color=OKABE_ITO["green"], linestyle="--", lw=1.3, label=f"P95 : {p95:,.0f} €")
-    ax_hist.axvline(np.log10(p99), color=OKABE_ITO["orange"], linestyle=":", lw=1.6, label=f"P99 : {p99:,.0f} €")
-    ax_hist.set_xlabel(f"log10(coût moyen par sinistre, € {tag})")
-    ax_hist.set_ylabel("Nombre de polices sinistrées")
-    ax_hist.set_title(f"A. Distribution de la sévérité unitaire ({tag})")
-    ax_hist.legend(loc="upper left", fontsize=8.2)
-    sns.despine(ax=ax_hist)
+    bins_log = np.geomspace(max(float(s_idx.min()), 0.1), float(s_idx.max()), 45)
+    ax_h.hist(s_idx, bins=bins_log, color=PALETTE["blue"], edgecolor="white", alpha=0.78)
+    ax_h.set_xscale("log")
+    ax_h.xaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+    ax_h.axvline(MICRO_CLAIM_EUR, color=PALETTE["purple"], ls="--", lw=1.3, label=f"< {MICRO_CLAIM_EUR:.0f} € : {n_micro}")
+    ax_h.axvline(med, color=PALETTE["black"], ls="-.", lw=1.4, label=f"Médiane : {med:,.0f} €")
+    ax_h.axvline(p95, color=PALETTE["green"], ls="--", lw=1.4, label=f"P95 : {p95:,.0f} €")
+    ax_h.axvline(p99, color=PALETTE["orange"], ls=":", lw=1.7, label=f"P99 : {p99:,.0f} €")
+    ax_h.set_xlabel(f"Coût moyen par sinistre ({tag}, échelle log)")
+    ax_h.set_ylabel("Nombre de polices sinistrées")
+    ax_h.set_title(f"A. Distribution de la sévérité unitaire ({tag})")
+    ax_h.legend(loc="upper left", fontsize=8.2)
+    sns.despine(ax=ax_h)
 
-    # Panneau B : Fonction de survie empirique en log-log (visualisation directe de la queue lourde)
-    n_obs = s_idx.size
-    surv = (np.arange(n_obs, 0, -1, dtype=np.float64) - 0.5) / float(n_obs)
-    ax_tail.plot(s_idx, surv, color=OKABE_ITO["blue"], lw=1.8, label="Survie empirique P(S > s)")
-    ax_tail.axvline(p95, color=OKABE_ITO["green"], linestyle="--", lw=1.3, label=f"P95 : {p95:,.0f} €")
-    ax_tail.axvline(p99, color=OKABE_ITO["orange"], linestyle=":", lw=1.6, label=f"P99 : {p99:,.0f} €")
-    ax_tail.set_xscale("log")
-    ax_tail.set_yscale("log")
-    ax_tail.set_xlabel(f"Coût unitaire s (€ {tag}, échelle log)")
-    ax_tail.set_ylabel("Probabilité de dépassement P(S > s) (échelle log)")
-    ax_tail.set_title("B. Queue supérieure et concentration de la charge (log-log)")
-    ax_tail.text(
+    surv = (np.arange(s_idx.size, 0, -1, dtype=np.float64) - 0.5) / float(s_idx.size)
+    ax_t.plot(s_idx, surv, color=PALETTE["blue"], lw=1.8, label="Survie empirique P(S > s)")
+    ax_t.axvline(p95, color=PALETTE["green"], ls="--", lw=1.3, label=f"P95 : {p95:,.0f} €")
+    ax_t.axvline(p99, color=PALETTE["orange"], ls=":", lw=1.6, label=f"P99 : {p99:,.0f} €")
+    ax_t.set_xscale("log")
+    ax_t.set_yscale("log")
+    ax_t.xaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+    ax_t.set_xlabel(f"Coût unitaire s ({tag}, échelle log)")
+    ax_t.set_ylabel("Probabilité de dépassement P(S > s)")
+    ax_t.set_title("B. Queue supérieure et concentration de la charge")
+    ax_t.text(
         0.04, 0.08,
-        f"Concentration de la charge :\n"
-        f"- Top 5 % (>= P95) : {share_top5:.1f} % du coût\n"
-        f"- Top 1 % (>= P99) : {share_top1:.1f} % du coût\n"
-        f"- Maximum observé : {s_idx[-1]:,.0f} €",
-        transform=ax_tail.transAxes, ha="left", va="bottom", fontsize=8.3,
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="#F8F9FA", edgecolor="#CCCCCC"),
+        f"Concentration de la charge :\n- Top 5 % (>= P95) : {sh5:.1f} %\n- Top 1 % (>= P99) : {sh1:.1f} %\n- Max : {s_idx[-1]:,.0f} €",
+        transform=ax_t.transAxes, ha="left", va="bottom", fontsize=8.3,
+        bbox=dict(boxstyle="round,pad=0.3", fc="#F8F9FA", ec="#CCCCCC"),
     )
-    ax_tail.legend(loc="upper right", fontsize=8.2)
-    sns.despine(ax=ax_tail)
+    ax_t.legend(loc="upper right", fontsize=8.2)
+    sns.despine(ax=ax_t)
 
-    save_figure(fig, os.path.join(out_dir, "fig5_eda_severite_distribution_queue.png"))
+    out_p = Path(out_dir) / "fig05_eda_severite_distribution_queue.png"
+    save_figure(fig, str(out_p))
+    return out_p
 
 
-def plot_fig6_spatial_postcode2(train_ds: PolicyDataset, out_dir: str) -> None:
-    """Graphique en entonnoir : fréquence par zone postale en fonction de son exposition."""
+def plot_fig6_spatial_postcode2(
+    train_ds: PolicyDataset,
+    out_dir: str | Path,
+    phi_p: float = 1.0,
+) -> Path:
+    """Entonnoir spatial en échelle linéaire (bandes phi=1 et Quasi-Poisson) + Top 15 trié par fréquence."""
     tab = one_way_claims_table(train_ds, "geo_postcode_2digits")
     lam = float(tab.claims.sum() / tab.exposure.sum())
-    fig, (ax_f, ax_s) = plt.subplots(1, 2, figsize=(15.5, 6.4))
+    fig, (ax_f, ax_s) = plt.subplots(1, 2, figsize=(15.8, 6.4))
     plt.subplots_adjust(wspace=0.28)
 
-    e_grid = np.geomspace(max(tab.exposure.min(), 1.0), tab.exposure.max() * 1.05, 200)
-    for z, ls in ((1.96, "--"), (3.0, ":")):
-        band = z * np.sqrt(lam / e_grid)
-        ax_f.plot(e_grid, 100 * (lam + band), ls, color=OKABE_ITO["grey"], lw=1.1, label=f"lambda +/- {z:g} sqrt(lambda/E)")
-        ax_f.plot(e_grid, 100 * np.maximum(lam - band, 0.0), ls, color=OKABE_ITO["grey"], lw=1.1)
-    z_scores = (tab.frequency - lam) / np.sqrt(lam / tab.exposure)
-    is_outlier = np.abs(z_scores) > 1.96
-    colors = np.where(is_outlier, OKABE_ITO["orange"], OKABE_ITO["blue"])
-    ax_f.scatter(tab.exposure, 100 * tab.frequency, c=colors, s=36, edgecolors="#222222", linewidths=0.5, zorder=3)
+    e_grid = np.linspace(max(float(tab.exposure.min()), 1.0), float(tab.exposure.max()) * 1.05, 300)
+    band_p1 = 1.96 * np.sqrt(lam / e_grid)
+    band_qp = 1.96 * np.sqrt(max(phi_p, 1.0) * lam / e_grid)
+    ax_f.plot(e_grid, 100 * (lam + band_p1), ":", color=PALETTE["grey"], lw=1.2, label="Poisson (phi=1) : ±1,96 sqrt(lambda/E)")
+    ax_f.plot(e_grid, 100 * np.maximum(lam - band_p1, 0.0), ":", color=PALETTE["grey"], lw=1.2)
+    ax_f.plot(e_grid, 100 * (lam + band_qp), "--", color=PALETTE["green"], lw=1.4, label=f"Quasi-Poisson (phi_P={phi_p:.2f}) : ±1,96 sqrt(phi_P*lambda/E)")
+    ax_f.plot(e_grid, 100 * np.maximum(lam - band_qp, 0.0), "--", color=PALETTE["green"], lw=1.4)
 
-    # Étiquettes des zones hors bande : à droite du point, sauf si une zone voisine (exposition à moins de 15 %
-    # et fréquence à moins de 0,6 point) est déjà étiquetée à droite, auquel cas l'étiquette passe à gauche
-    outlier_indices = np.flatnonzero(is_outlier)
-    placed: list[tuple[float, float, bool]] = []
-    for idx in outlier_indices[np.argsort(tab.exposure[outlier_indices])]:
+    z_qp = (tab.frequency - lam) / np.sqrt(max(phi_p, 1.0) * lam / tab.exposure)
+    is_out_qp = np.abs(z_qp) > 1.96
+    colors = np.where(is_out_qp, PALETTE["orange"], PALETTE["blue"])
+    ax_f.scatter(tab.exposure, 100 * tab.frequency, c=colors, s=38, edgecolors="#222222", lw=0.5, zorder=3)
+
+    e_span = max(float(tab.exposure.max() - tab.exposure.min()), 1.0)
+    out_idx = np.flatnonzero(is_out_qp)
+    out_sorted = out_idx[np.argsort(tab.exposure[out_idx])]
+    for pos_i, idx in enumerate(out_sorted):
         x_e, y_f = float(tab.exposure[idx]), float(100 * tab.frequency[idx])
-        crowded = any(abs(np.log(x_e / px)) < np.log(1.15) and abs(y_f - py) < 0.6 and pr for px, py, pr in placed)
-        right = not crowded
-        placed.append((x_e, y_f, right))
+        has_right_neighbor = any(
+            0.0 <= float(tab.exposure[j]) - x_e < 0.09 * e_span and abs(float(100 * tab.frequency[j]) - y_f) < 0.6
+            for j in out_sorted[pos_i + 1:]
+        )
+        right = (not has_right_neighbor) and (x_e < float(tab.exposure.max()) * 0.90)
         ax_f.annotate(
             f"Zone {tab.labels[idx]}", (x_e, y_f),
             xytext=(7 if right else -7, 3), textcoords="offset points", ha="left" if right else "right",
-            fontsize=7.8, fontweight="bold", bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75),
+            fontsize=7.8, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75),
         )
-    ax_f.axhline(100 * lam, color=OKABE_ITO["black"], lw=1.2, label=f"lambda = {100 * lam:.2f} %")
-    if tab.exposure.min() < RARE_LEVEL_MIN_EXPOSURE:
-        ax_f.axvline(
-            RARE_LEVEL_MIN_EXPOSURE, color=OKABE_ITO["purple"], lw=1.0, linestyle="-.",
-            label=f"Seuil de regroupement ({RARE_LEVEL_MIN_EXPOSURE:.0f} AP)",
-        )
-    ax_f.set_xscale("log")
-    ax_f.set_xlabel("Exposition de la zone (années-police, échelle log)")
+
+    ax_f.axhline(100 * lam, color=PALETTE["black"], lw=1.2, label=f"lambda = {100 * lam:.2f} %")
+    ax_f.axvline(RARE_LEVEL_MIN_EXPOSURE, color=PALETTE["purple"], lw=1.0, ls="-.", label=f"Seuil regroupement ({RARE_LEVEL_MIN_EXPOSURE:.0f} AP)")
+    ax_f.set_xlim(left=0.0)
+    ax_f.set_xlabel("Exposition de la zone (AP)")
     ax_f.set_ylabel("Fréquence annualisée (%)")
-    ax_f.set_title("A. Entonnoir de fréquence par zone postale à 2 chiffres\n[orange : |z| > 1,96 — toutes zones hors bande annotées]")
-    ax_f.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=3)
+    ax_f.set_title("A. Entonnoir spatial : phi=1 vs Quasi-Poisson (phi_P observé)\n[orange : |z_QP| > 1,96]")
+    ax_f.legend(fontsize=7.8, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2)
     sns.despine(ax=ax_f)
 
-    order = np.argsort(tab.exposure)[-15:]
+    top15 = np.argsort(tab.exposure)[-15:]
+    order = top15[np.argsort(tab.frequency[top15])]
     y_pos = np.arange(order.size)
     ax_s.errorbar(
         100 * tab.frequency[order], y_pos,
         xerr=[100 * (tab.frequency[order] - tab.freq_ci_low[order]), 100 * (tab.freq_ci_high[order] - tab.frequency[order])],
-        fmt="o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=3,
+        fmt="o", color=PALETTE["blue"], ecolor=PALETTE["grey"], capsize=3,
     )
-    ax_s.axvline(100 * lam, color=OKABE_ITO["black"], lw=1.0)
+    ax_s.axvline(100 * lam, color=PALETTE["black"], lw=1.0, ls="--")
     ax_s.set_yticks(y_pos)
     ax_s.set_yticklabels([f"Zone {tab.labels[i]} ({tab.exposure[i]:,.0f} AP)" for i in order])
-    ax_s.set_xlabel("Fréquence annualisée (%) et IC exact à 95 %")
-    ax_s.set_title("B. Les 15 zones les plus exposées")
+    ax_s.set_xlabel("Fréquence annualisée (%) et IC Garwood 95 %")
+    ax_s.set_title("B. Top 15 des zones les plus exposées (triées par fréquence)")
     sns.despine(ax=ax_s)
 
-    save_figure(fig, os.path.join(out_dir, "fig6_eda_geographie_postcode2.png"))
+    out_p = Path(out_dir) / "fig06_eda_geographie_postcode2.png"
+    save_figure(fig, str(out_p))
+    return out_p
 
 
-def plot_fig7_exposure_proportionality(audit, out_dir: str) -> None:
-    """Fréquence annualisée, contribution à la statistique de Pearson et sévérité par tranche d'exposition."""
+def plot_fig7_exposure_proportionality(
+    audit,
+    out_dir: str | Path,
+    train_ds: PolicyDataset | None = None,
+    inflation_index: dict[int, float] | None = None,
+) -> Path:
+    """Proportionnalité à l'exposition (fmt='o' sur tranches inégales, X2 et sévérité indexée 2024)."""
     tab = audit.table
+    if train_ds is not None and inflation_index is not None:
+        expo_raw = train_ds.column_array("admi_risk_exposure")
+        band_idx = np.clip(np.searchsorted(DEFAULT_EXPOSURE_BAND_EDGES[1:-1], expo_raw, side="right"), 0, len(tab.labels) - 1)
+        lbl_arr = np.array([tab.labels[i] for i in band_idx], dtype=object)
+        tab_sev = summarize_claims_by_group(train_ds, lbl_arr, variable="exposure_band", order=tab.labels, severity_index=inflation_index)
+        sev_tag = f"indexés {REFERENCE_YEAR}"
+    else:
+        tab_sev = tab
+        sev_tag = "nominaux"
+
     x = np.arange(len(tab.labels))
-    fig, (ax_freq, ax_x2, ax_sev) = plt.subplots(1, 3, figsize=(19.5, 5.6))
+    fig, (ax_freq, ax_x2, ax_sev) = plt.subplots(1, 3, figsize=(19.6, 5.8))
     plt.subplots_adjust(wspace=0.28)
 
     ax_freq.errorbar(
         x, 100 * tab.frequency,
         yerr=[100 * (tab.frequency - tab.freq_ci_low), 100 * (tab.freq_ci_high - tab.frequency)],
-        fmt="-o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=3,
+        fmt="o", color=PALETTE["blue"], ecolor=PALETTE["grey"], capsize=3, ms=5.5,
     )
-    ax_freq.axhline(
-        100 * audit.lambda_hat, color=OKABE_ITO["orange"], linestyle="--",
-        label=f"Fréquence homogène {100 * audit.lambda_hat:.2f} %",
-    )
+    ax_freq.axhline(100 * audit.lambda_hat, color=PALETTE["orange"], ls="--", label=f"Fréquence homogène {100 * audit.lambda_hat:.2f} %")
     ax_freq.set_yscale("log")
     ax_freq.set_xticks(x)
     ax_freq.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
-    ax_freq.set_xlabel("Tranche d'exposition e_i (années-police)")
-    ax_freq.set_ylabel("sum N / sum e (%, échelle log)")
-    ax_freq.set_title(
-        f"A. Fréquence annualisée par tranche (IC exact 95 %)\n"
-        f"[b(log(e)) = {audit.beta_log_exposure:.3f} +/- {1.96 * audit.se_beta_log_exposure:.3f} ; offset : b = 1]"
-    )
+    ax_freq.set_xlabel("Tranche d'exposition (largeurs inégales)")
+    ax_freq.set_ylabel("Fréquence sum N / sum e (%, log)")
+    ax_freq.set_title(f"A. Fréquence par tranche (points sans ligne)\n[b(log(e))={audit.beta_log_exposure:.3f} ± {1.96 * audit.se_beta_log_exposure:.3f}]")
     ax_freq.legend(fontsize=8)
     sns.despine(ax=ax_freq)
 
     share_pol = tab.n_policies / tab.n_policies.sum()
     w = 0.38
-    ax_x2.bar(x - w / 2, 100 * audit.pearson_share, width=w, color=OKABE_ITO["orange"], label="Part de X2 (modèle homogène)")
-    ax_x2.bar(x + w / 2, 100 * share_pol, width=w, color=OKABE_ITO["sky"], label="Part des polices (attendu si phi = 1)")
+    ax_x2.bar(x - w / 2, 100 * audit.pearson_share, width=w, color=PALETTE["orange"], label="Part de X2 (homogène)")
+    ax_x2.bar(x + w / 2, 100 * share_pol, width=w, color=PALETTE["sky"], label="Part des polices (phi=1)")
     ax_x2.set_xticks(x)
     ax_x2.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
-    ax_x2.set_xlabel("Tranche d'exposition e_i (années-police)")
+    ax_x2.set_xlabel("Tranche d'exposition e_i")
     ax_x2.set_ylabel("%")
-    ax_x2.set_title(f"B. Origine de la dispersion phi_P = {audit.phi_pearson:.3f}")
+    ax_x2.set_title(f"B. Origine de la surdispersion phi_P = {audit.phi_pearson:.3f}")
     ax_x2.legend(fontsize=8)
     sns.despine(ax=ax_x2)
 
-    # Panneau C : la sévérité varie-t-elle avec la durée d'exposition ? (montants nominaux)
-    sev = tab.severity_mean
-    se = np.nan_to_num(tab.severity_se, nan=0.0)
+    sev = tab_sev.severity_mean
+    se = np.nan_to_num(tab_sev.severity_se, nan=0.0)
     ax_sev.errorbar(
         x, sev, yerr=[np.minimum(1.96 * se, sev), 1.96 * se],
-        fmt="-o", color=OKABE_ITO["purple"], ecolor=OKABE_ITO["grey"], capsize=3,
-        label="Sévérité moyenne sum C / sum N (+/- 1,96 SE)",
+        fmt="o", color=PALETTE["purple"], ecolor=PALETTE["grey"], capsize=3, ms=5.5,
+        label="Sévérité moyenne (±1,96 SE)",
     )
-    ax_sev.plot(x, tab.severity_median, "-s", color=OKABE_ITO["green"], label="Sévérité médiane")
-    for xi, k in zip(x, tab.claims):
-        ax_sev.annotate(f"n={int(k)}", (xi, 0.0), xytext=(0, 4), textcoords="offset points",
-                        ha="center", fontsize=7, color=OKABE_ITO["grey"])
+    ax_sev.plot(x, tab_sev.severity_median, "s", color=PALETTE["green"], ms=5.0, label="Sévérité médiane")
     ax_sev.set_ylim(bottom=0.0)
     ax_sev.set_xticks(x)
-    ax_sev.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
-    ax_sev.set_xlabel("Tranche d'exposition e_i (années-police)")
-    ax_sev.set_ylabel("€ (nominaux)")
-    ax_sev.set_title("C. Sévérité par tranche d'exposition\n[n = nombre de sinistres de la tranche]")
+    ax_sev.set_xticklabels([f"{lbl}\n(n={int(k)})" for lbl, k in zip(tab.labels, tab_sev.claims)], rotation=40, ha="right", fontsize=7.6)
+    ax_sev.set_xlabel("Tranche d'exposition (effectif sinistres n)")
+    ax_sev.set_ylabel(f"€ ({sev_tag})")
+    ax_sev.set_title(f"C. Sévérité ({sev_tag}) par tranche d'exposition")
     ax_sev.legend(fontsize=8)
     sns.despine(ax=ax_sev)
 
-    save_figure(fig, os.path.join(out_dir, "fig7_eda_exposition_offset.png"))
+    out_p = Path(out_dir) / "fig07_eda_exposition_offset.png"
+    save_figure(fig, str(out_p))
+    return out_p
 
 
-def plot_fig8_univariate_frequency(tables: list[GroupedClaimsTable], lambda_hat: float, out_dir: str) -> None:
-    """Grille des fréquences univariées (IC exact 95 %) avec l'exposition en barres de fond."""
-    n = len(tables)
-    ncol = 4
-    nrow = int(np.ceil(n / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(4.6 * ncol, 3.7 * nrow), squeeze=False)
-    plt.subplots_adjust(hspace=0.95, wspace=0.42, top=0.90)
-    for idx, tab in enumerate(tables):
-        ax = axes[idx // ncol, idx % ncol]
-        x = np.arange(len(tab.labels))
-        ax2 = ax.twinx()
-        ax2.bar(x, tab.exposure, color=OKABE_ITO["sky"], alpha=0.35, width=0.7)
-        ax2.set_yticks([])
+def plot_fig8_univariate_frequency(
+    tables: list[GroupedClaimsTable],
+    lambda_hat: float,
+    out_dir: str | Path,
+) -> list[Path]:
+    """Planches scindées 08a/08b des fréquences univariées (continues vs nominales, IC Garwood 95 %)."""
+    cont_tabs = [t for t in tables if t.variable in CONTINUOUS_ORDINAL_SET]
+    nom_tabs = [_sort_table_by_exposure(t) if t.variable in NOMINAL_VARIABLES else t for t in tables if t.variable not in CONTINUOUS_ORDINAL_SET]
 
-        freq_pct = 100.0 * tab.frequency
-        lo_pct = 100.0 * tab.freq_ci_low
-        hi_pct = 100.0 * tab.freq_ci_high
-        if tab.variable == "veh_seats":
-            y_cap = 15.0
-            hi_clipped = np.minimum(hi_pct, y_cap - 0.3)
-            ax.errorbar(
-                x, freq_pct,
-                yerr=[np.maximum(0.0, freq_pct - lo_pct), np.maximum(0.0, hi_clipped - freq_pct)],
-                fmt="-o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=2, markersize=4, zorder=3,
-            )
-            ax.set_ylim(0.0, y_cap)
-            if hi_pct[0] > y_cap:
-                ax.annotate(
-                    f"IC sup. (1 pl.): {hi_pct[0]:.1f}%",
-                    xy=(0, y_cap - 0.35), xytext=(0.7, y_cap - 2.6),
-                    fontsize=6.8, fontweight="bold",
-                    arrowprops=dict(arrowstyle="->", color=OKABE_ITO["grey"], lw=0.8),
-                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="#CCCCCC"),
-                )
-        else:
-            ax.errorbar(
-                x, freq_pct,
-                yerr=[np.maximum(0.0, freq_pct - lo_pct), np.maximum(0.0, hi_pct - freq_pct)],
-                fmt="-o", color=OKABE_ITO["blue"], ecolor=OKABE_ITO["grey"], capsize=2, markersize=4, zorder=3,
-            )
-        ax.axhline(100 * lambda_hat, color=OKABE_ITO["orange"], lw=1.0, linestyle="--")
-        ax.set_zorder(ax2.get_zorder() + 1)
-        ax.patch.set_visible(False)
-        ax.set_xticks(x)
-        ax.set_xticklabels(tab.labels, rotation=55, ha="right", fontsize=6.8)
-        ax.set_title(tab.variable, fontsize=9.5)
-        ax.set_ylabel("Fréq. (%)", fontsize=8)
-    for idx in range(n, nrow * ncol):
-        axes[idx // ncol, idx % ncol].set_visible(False)
-
-    legend_handles = [
-        Patch(facecolor=OKABE_ITO["sky"], alpha=0.35, edgecolor="none", label="Exposition (AP, barres de fond)"),
-        Line2D([0], [0], color=OKABE_ITO["blue"], marker="o", lw=1.5, label="Fréquence empirique +/- IC Garwood 95 %"),
-        Line2D([0], [0], color=OKABE_ITO["orange"], lw=1.2, linestyle="--", label=f"Fréquence portefeuille ({100 * lambda_hat:.2f} %)"),
+    groups = [
+        ("fig08a_eda_frequence_univariee_continues.png", cont_tabs, "Fréquence univariée — Variables continues & ordinales (IC Garwood 95 %)"),
+        ("fig08b_eda_frequence_univariee_nominales.png", nom_tabs, "Fréquence univariée — Variables nominales & indicatrices (sans ligne)"),
     ]
-    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.965), ncol=3, fontsize=9)
-    save_figure(fig, os.path.join(out_dir, "fig8_eda_frequence_univariee.png"))
+    paths: list[Path] = []
+    for fname, sub_tabs, suptitle in groups:
+        ncol = 4
+        nrow = max(1, int(np.ceil(len(sub_tabs) / ncol)))
+        fig, axes = plt.subplots(nrow, ncol, figsize=(4.4 * ncol, 4.0 * nrow), squeeze=False)
+        plt.subplots_adjust(hspace=0.62, wspace=0.28, top=0.84)
+
+        all_hi = np.concatenate([100.0 * t.freq_ci_high for t in sub_tabs])
+        y_cap = max(float(np.quantile(all_hi[np.isfinite(all_hi)], 0.92)) * 1.15, 100.0 * lambda_hat * 2.2)
+
+        for idx, tab in enumerate(sub_tabs):
+            ax = axes[idx // ncol, idx % ncol]
+            x = np.arange(len(tab.labels))
+            ax2 = ax.twinx()
+            ax2.bar(x, tab.exposure, color=PALETTE["sky"], alpha=0.30, width=0.65)
+            ax2.set_ylim(0, float(np.max(tab.exposure)) * 2.5 if len(tab.exposure) else 1.0)
+            ax2.set_yticks([])
+
+            f_pct = 100.0 * tab.frequency
+            lo_pct = 100.0 * tab.freq_ci_low
+            hi_pct = 100.0 * tab.freq_ci_high
+            hi_clip = np.minimum(hi_pct, y_cap - 0.25)
+            use_line = tab.variable in CONTINUOUS_ORDINAL_SET and tab.variable != "veh_seats"
+            ax.errorbar(
+                x, np.minimum(f_pct, y_cap - 0.25),
+                yerr=[np.maximum(0.0, np.minimum(f_pct, y_cap - 0.25) - lo_pct), np.maximum(0.0, hi_clip - np.minimum(f_pct, y_cap - 0.25))],
+                fmt="-o" if use_line else "o",
+                color=PALETTE["blue"], ecolor=PALETTE["grey"], capsize=2.5, ms=4.5, lw=1.4, zorder=3,
+            )
+            for xi, hi_v in enumerate(hi_pct):
+                if hi_v > y_cap:
+                    ax.annotate(f"↑{hi_v:.1f}%", (xi, y_cap * 0.96), ha="center", va="top", fontsize=7.0, fontweight="bold", color=PALETTE["orange"])
+            ax.axhline(100 * lambda_hat, color=PALETTE["orange"], lw=1.1, ls="--")
+            ax.set_ylim(0.0, y_cap)
+            ax.set_zorder(ax2.get_zorder() + 1)
+            ax.patch.set_visible(False)
+            ax.set_xticks(x)
+            ax.set_xticklabels([shorten_bin_label(l) for l in tab.labels], rotation=42, ha="right", fontsize=7.6)
+            ttl = "veh_years_claim_free (= veh_age hors NA)" if tab.variable == "veh_years_claim_free" else tab.variable
+            ax.set_title(ttl, fontsize=9.6)
+            if idx % ncol == 0:
+                ax.set_ylabel("Fréq. (%)", fontsize=8.8)
+            sns.despine(ax=ax)
+
+        for idx in range(len(sub_tabs), nrow * ncol):
+            axes[idx // ncol, idx % ncol].set_visible(False)
+
+        handles = [
+            Patch(facecolor=PALETTE["sky"], alpha=0.30, label="Exposition (AP, fond plafonné)"),
+            Line2D([0], [0], color=PALETTE["blue"], marker="o", lw=1.4, label="Fréquence ± IC Garwood 95 %"),
+            Line2D([0], [0], color=PALETTE["orange"], lw=1.2, ls="--", label=f"Portefeuille ({100 * lambda_hat:.2f} %)"),
+        ]
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.94), ncol=3, fontsize=8.8)
+        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", y=0.99)
+        p_out = Path(out_dir) / fname
+        save_figure(fig, str(p_out))
+        paths.append(p_out)
+    return paths
 
 
 def plot_fig8b_severity_one_way(
     tables: list[GroupedClaimsTable],
     mean_severity: float,
-    out_dir: str,
+    out_dir: str | Path,
     *,
     indexed: bool = True,
-) -> None:
-    """Grille des sévérités univariées (+/- 1,96 erreur standard bornée à >= 0 €) incluant driv_m_age."""
-    n = len(tables)
-    ncol = 4
-    nrow = int(np.ceil(n / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(4.6 * ncol, 3.7 * nrow), squeeze=False)
-    plt.subplots_adjust(hspace=0.95, wspace=0.42, top=0.90)
-    y_label = f"Sév. indexée {REFERENCE_YEAR} (€)" if indexed else "Sév. nominale (€)"
-    for idx, tab in enumerate(tables):
-        ax = axes[idx // ncol, idx % ncol]
-        x = np.arange(len(tab.labels))
-        ax2 = ax.twinx()
-        ax2.bar(x, tab.exposure, color=OKABE_ITO["sky"], alpha=0.35, width=0.7)
-        ax2.set_yticks([])
+) -> list[Path]:
+    """Planches scindées 09a/09b des sévérités univariées (poids tab.claims w_i en fond, médiane et axes €)."""
+    cont_tabs = [t for t in tables if t.variable in CONTINUOUS_ORDINAL_SET]
+    nom_tabs = [_sort_table_by_exposure(t) if t.variable in NOMINAL_VARIABLES else t for t in tables if t.variable not in CONTINUOUS_ORDINAL_SET]
 
-        mean_vals = tab.severity_mean
-        se_vals = np.nan_to_num(tab.severity_se, nan=0.0)
-        ci_low = np.maximum(0.0, mean_vals - 1.96 * se_vals)
-        ci_high = mean_vals + 1.96 * se_vals
-        yerr_low = np.maximum(0.0, mean_vals - ci_low)
-        yerr_high = np.maximum(0.0, ci_high - mean_vals)
-
-        ax.errorbar(
-            x, mean_vals, yerr=[yerr_low, yerr_high],
-            fmt="-o", color=OKABE_ITO["green"], ecolor=OKABE_ITO["grey"], capsize=2, markersize=4, zorder=3,
-        )
-        ax.axhline(mean_severity, color=OKABE_ITO["orange"], lw=1.0, linestyle="--")
-        ax.set_ylim(bottom=0.0)
-        ax.set_zorder(ax2.get_zorder() + 1)
-        ax.patch.set_visible(False)
-        ax.set_xticks(x)
-        ax.set_xticklabels(tab.labels, rotation=55, ha="right", fontsize=6.8)
-        ax.set_title(tab.variable, fontsize=9.5)
-        ax.set_ylabel(y_label, fontsize=8)
-    for idx in range(n, nrow * ncol):
-        axes[idx // ncol, idx % ncol].set_visible(False)
-
-    legend_handles = [
-        Patch(facecolor=OKABE_ITO["sky"], alpha=0.35, edgecolor="none", label="Exposition (AP, barres de fond)"),
-        Line2D([0], [0], color=OKABE_ITO["green"], marker="o", lw=1.5, label="Sévérité moyenne +/- 1,96 SE (bornée à >= 0 €)"),
-        Line2D([0], [0], color=OKABE_ITO["orange"], lw=1.2, linestyle="--", label=f"Sévérité moyenne portefeuille ({mean_severity:,.0f} €)"),
+    tag = f"indexée {REFERENCE_YEAR}" if indexed else "nominale"
+    groups = [
+        ("fig09a_eda_severite_one_way_continues.png", cont_tabs, f"Sévérité univariée ({tag}) — Continues & ordinales [fond = nb sinistres]"),
+        ("fig09b_eda_severite_one_way_nominales.png", nom_tabs, f"Sévérité univariée ({tag}) — Nominales & indicatrices [fond = nb sinistres]"),
     ]
-    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.965), ncol=3, fontsize=9)
-    save_figure(fig, os.path.join(out_dir, "fig8b_eda_severite_one_way.png"))
+    paths: list[Path] = []
+    for fname, sub_tabs, suptitle in groups:
+        ncol = 4
+        nrow = max(1, int(np.ceil(len(sub_tabs) / ncol)))
+        fig, axes = plt.subplots(nrow, ncol, figsize=(4.4 * ncol, 4.0 * nrow), squeeze=False)
+        plt.subplots_adjust(hspace=0.62, wspace=0.28, top=0.84)
 
-def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str) -> None:
-    """Fréquence RC corporelle (IC exact de Garwood à 95 %) par regroupement, avec le nombre de sinistres."""
+        all_hi = np.concatenate([t.severity_mean + 1.96 * np.nan_to_num(t.severity_se, nan=0.0) for t in sub_tabs])
+        y_cap = max(float(np.quantile(all_hi[np.isfinite(all_hi)], 0.90)) * 1.15, mean_severity * 2.5)
+
+        for idx, tab in enumerate(sub_tabs):
+            ax = axes[idx // ncol, idx % ncol]
+            x = np.arange(len(tab.labels))
+            ax2 = ax.twinx()
+            ax2.bar(x, tab.claims, color=PALETTE["sky"], alpha=0.32, width=0.65)
+            ax2.set_ylim(0, float(np.max(tab.claims)) * 2.5 if len(tab.claims) and np.max(tab.claims) > 0 else 1.0)
+            ax2.set_yticks([])
+
+            means = tab.severity_mean
+            se = np.nan_to_num(tab.severity_se, nan=0.0)
+            lo = np.maximum(0.0, means - 1.96 * se)
+            hi = means + 1.96 * se
+            means_c = np.minimum(means, y_cap * 0.97)
+            hi_c = np.minimum(hi, y_cap * 0.98)
+            use_line = tab.variable in CONTINUOUS_ORDINAL_SET and tab.variable != "veh_seats"
+
+            ax.errorbar(
+                x, means_c,
+                yerr=[np.maximum(0.0, means_c - lo), np.maximum(0.0, hi_c - means_c)],
+                fmt="-o" if use_line else "o",
+                color=PALETTE["green"], ecolor=PALETTE["grey"], capsize=2.5, ms=4.5, lw=1.4, zorder=3,
+            )
+            ax.plot(x, np.minimum(tab.severity_median, y_cap * 0.97), "D", color=PALETTE["black"], ms=3.5, zorder=4)
+            for xi, (mv, hv) in enumerate(zip(means, hi)):
+                if hv > y_cap:
+                    ax.annotate(f"↑{euro_tick_fmt(hv)}", (xi, y_cap * 0.96), ha="center", va="top", fontsize=6.8, fontweight="bold", color=PALETTE["orange"])
+
+            ax.axhline(mean_severity, color=PALETTE["orange"], lw=1.1, ls="--")
+            ax.set_ylim(0.0, y_cap)
+            ax.yaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+            ax.set_zorder(ax2.get_zorder() + 1)
+            ax.patch.set_visible(False)
+            ax.set_xticks(x)
+            ax.set_xticklabels([shorten_bin_label(l) for l in tab.labels], rotation=42, ha="right", fontsize=7.6)
+            ttl = "veh_years_claim_free (= veh_age hors NA)" if tab.variable == "veh_years_claim_free" else tab.variable
+            ax.set_title(ttl, fontsize=9.6)
+            if idx % ncol == 0:
+                ax.set_ylabel("Sévérité", fontsize=8.8)
+            sns.despine(ax=ax)
+
+        for idx in range(len(sub_tabs), nrow * ncol):
+            axes[idx // ncol, idx % ncol].set_visible(False)
+
+        handles = [
+            Patch(facecolor=PALETTE["sky"], alpha=0.32, label="Nombre de sinistres w_i (fond)"),
+            Line2D([0], [0], color=PALETTE["green"], marker="o", lw=1.4, label="Moyenne ± 1,96 SE"),
+            Line2D([0], [0], color=PALETTE["black"], marker="D", ls="None", ms=4.5, label="Médiane"),
+            Line2D([0], [0], color=PALETTE["orange"], lw=1.2, ls="--", label=f"Moyenne ({mean_severity:,.0f} €)"),
+        ]
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.94), ncol=4, fontsize=8.6)
+        fig.suptitle(suptitle, fontsize=11.5, fontweight="bold", y=0.99)
+        p_out = Path(out_dir) / fname
+        save_figure(fig, str(p_out))
+        paths.append(p_out)
+    return paths
+
+
+def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str | Path) -> Path:
+    """Figure 11 : Confusion temporelle des valeurs manquantes (admi_risk_year x flg_missing_ycf & driv_y_add_flg)."""
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.2), sharex="col")
+    plt.subplots_adjust(hspace=0.28, wspace=0.26)
+
+    specs = [
+        ("year_x_flg_missing_ycf", "flg_missing_ycf (0 = observé, 1 = NA)", {"0": PALETTE["blue"], "1": PALETTE["orange"]}),
+        ("year_x_driv_y_add_flg", "driv_y_add_flg (0, 1, Missing)", {"0": PALETTE["blue"], "1": PALETTE["green"], "Missing": PALETTE["orange"]}),
+    ]
+    for col_idx, (key, title_grp, pal) in enumerate(specs):
+        tab = results_dict[key]
+        recs = pd.DataFrame(tab.to_records())  # type: ignore[union-attr]
+        recs[["year", "level"]] = recs["group"].str.split(" | ", regex=False, expand=True)
+        recs["year"] = recs["year"].astype(int)
+        yr_tot = recs.groupby("year")["exposure"].transform("sum")
+        recs["exp_share"] = 100.0 * recs["exposure"] / np.maximum(yr_tot, 1e-12)
+
+        ax_top, ax_bot = axes[0, col_idx], axes[1, col_idx]
+        years = sorted(recs["year"].unique())
+        levels = list(dict.fromkeys(recs["level"].tolist()))
+        x = np.arange(len(years))
+
+        bottom = np.zeros(len(years))
+        for lvl in levels:
+            sub = recs[recs["level"] == lvl].set_index("year").reindex(years)
+            vals = sub["exp_share"].fillna(0.0).to_numpy()
+            ax_top.bar(x, vals, bottom=bottom, color=pal.get(lvl, PALETTE["grey"]), edgecolor="#222222", lw=0.6, label=f"{lvl}")
+            bottom += vals
+        ax_top.set_ylabel("Part de l'exposition (%)")
+        ax_top.set_title(f"Structure de collecte : {title_grp}")
+        ax_top.legend(loc="upper right", fontsize=8.0, ncol=len(levels))
+        sns.despine(ax=ax_top)
+
+        markers = ["o", "s", "^"]
+        for m_idx, lvl in enumerate(levels):
+            sub = recs[recs["level"] == lvl].set_index("year").reindex(years)
+            f = 100.0 * sub["frequency"].to_numpy(dtype=np.float64)
+            lo = 100.0 * sub["freq_ci_low"].to_numpy(dtype=np.float64)
+            hi = 100.0 * sub["freq_ci_high"].to_numpy(dtype=np.float64)
+            shift = (m_idx - (len(levels) - 1) / 2.0) * 0.08
+            ax_bot.errorbar(
+                x + shift, f, yerr=[np.maximum(0.0, f - lo), np.maximum(0.0, hi - f)],
+                fmt=f"-{markers[m_idx % len(markers)]}", color=pal.get(lvl, PALETTE["grey"]),
+                capsize=3, ms=5.5, lw=1.6, label=f"Modalité {lvl}",
+            )
+        ax_bot.set_ylim(bottom=0.0)
+        ax_bot.set_xticks(x)
+        ax_bot.set_xticklabels([str(y) for y in years])
+        ax_bot.set_xlabel("Exercice de risque (admi_risk_year)")
+        ax_bot.set_ylabel("Fréquence annuelle (%)")
+        ax_bot.set_title(f"Fréquence conditionnelle : {title_grp}")
+        ax_bot.legend(loc="upper right", fontsize=8.0)
+        sns.despine(ax=ax_bot)
+
+    out_p = Path(out_dir) / "fig11_eda_confusion_temporelle_manquants.png"
+    save_figure(fig, str(out_p))
+    return out_p
+
+
+def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str | Path) -> Path:
+    """Figure 12 : Fréquence RC corporelle BI (IC Garwood 95 %, tri par exposition sur nominales)."""
     n = len(tables)
     ncol = 3
     nrow = int(np.ceil(n / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(5.4 * ncol, 4.2 * nrow), squeeze=False)
-    plt.subplots_adjust(hspace=0.75, wspace=0.32, top=0.88)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(5.2 * ncol, 4.1 * nrow), squeeze=False)
+    plt.subplots_adjust(hspace=0.68, wspace=0.30, top=0.88)
     claims_tot = float(tables[0].claims.sum())
     lam = claims_tot / float(tables[0].exposure.sum())
     for idx, tab in enumerate(tables):
+        t_use = _sort_table_by_exposure(tab) if tab.variable in ("geo_region_fr", "veh_fuel", "veh_use", "veh_type") else tab
         ax = axes[idx // ncol, idx % ncol]
-        x = np.arange(len(tab.labels))
-        f = 100.0 * tab.frequency
+        x = np.arange(len(t_use.labels))
+        f = 100.0 * t_use.frequency
         ax.errorbar(
-            x, f, yerr=[np.maximum(0.0, f - 100.0 * tab.freq_ci_low), np.maximum(0.0, 100.0 * tab.freq_ci_high - f)],
-            fmt="o", color=OKABE_ITO["orange"], ecolor=OKABE_ITO["grey"], capsize=3, markersize=5,
+            x, f, yerr=[np.maximum(0.0, f - 100.0 * t_use.freq_ci_low), np.maximum(0.0, 100.0 * t_use.freq_ci_high - f)],
+            fmt="o", color=PALETTE["orange"], ecolor=PALETTE["grey"], capsize=3, ms=5.0,
         )
-        for xi, (fi, k) in enumerate(zip(f, tab.claims)):
-            ax.annotate(f"{int(k)}", (xi, fi), xytext=(7, 0), textcoords="offset points", va="center", fontsize=7.5)
-        ax.axhline(100.0 * lam, color=OKABE_ITO["black"], lw=1.0, linestyle="--")
+        for xi, (fi, k) in enumerate(zip(f, t_use.claims)):
+            ax.annotate(f"{int(k)}", (xi, fi), xytext=(6, 0), textcoords="offset points", va="center", fontsize=7.5)
+        ax.axhline(100.0 * lam, color=PALETTE["black"], lw=1.0, ls="--")
         ax.set_ylim(bottom=0.0)
         ax.set_xticks(x)
-        ax.set_xticklabels(tab.labels, rotation=30, ha="right", fontsize=7.8)
-        ax.set_title(tab.variable, fontsize=9.5)
-        ax.set_ylabel("Fréq. BI (%)", fontsize=8)
+        ax.set_xticklabels(t_use.labels, rotation=28, ha="right", fontsize=7.8)
+        ax.set_title(t_use.variable, fontsize=9.8)
+        ax.set_ylabel("Fréq. BI (%)", fontsize=8.5)
         sns.despine(ax=ax)
     for idx in range(n, nrow * ncol):
         axes[idx // ncol, idx % ncol].set_visible(False)
     fig.suptitle(
-        f"Fréquence RC corporelle par regroupement ({int(claims_tot)} sinistres BI ; tirets : {100.0 * lam:.3f} % ; "
-        "chiffre = nombre de sinistres ; IC Garwood 95 %)",
-        fontsize=10.5, fontweight="bold",
+        f"Fréquence RC corporelle BI ({int(claims_tot)} sinistres ; moyenne = {100.0 * lam:.3f} % ; IC Garwood 95 %)",
+        fontsize=11.0, fontweight="bold",
     )
-    save_figure(fig, os.path.join(out_dir, "fig10_eda_frequence_corporelle.png"))
+    out_p = Path(out_dir) / "fig12_eda_frequence_corporelle.png"
+    save_figure(fig, str(out_p))
+    return out_p

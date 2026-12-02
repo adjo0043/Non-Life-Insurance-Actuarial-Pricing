@@ -21,16 +21,20 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FuncFormatter  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import seaborn as sns  # noqa: E402
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_EDA_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _EDA_DIR.parents[1]
 _SRC_DIR = _PROJECT_ROOT / "src"
-if str(_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(_SRC_DIR))
+for _p in (str(_SRC_DIR), str(_EDA_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from actuarial_pricing import PolicyDataset  # noqa: E402
-from actuarial_pricing.analytics.exposure import _garwood_interval  # noqa: E402
+from _eda_style import PALETTE, euro_tick_fmt, save_figure, setup_publication_style  # noqa: E402
 
 _TARGET_COLS: tuple[str, ...] = (
     "claim_nb_tpl_md",
@@ -205,7 +209,7 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
             f"  Min : {s_i.min():,.2f} € | Médiane : {q_vals[0]:,.2f} € | P90 : {q_vals[1]:,.2f} € | "
             f"P95 : {q_vals[2]:,.2f} € | P99 : {q_vals[3]:,.2f} € | Max : {s_i.max():,.2f} €"
         )
-        print(f"  Micro-sinistres (< 50 €) : {int((s_i < 50).sum())} | > 10 000 € : {int((s_i > 10000).sum())}")
+        print(f"  Micro-sinistres (< 10 €) : {int((s_i < 10).sum())} | > 10 000 € : {int((s_i > 10000).sum())}")
 
     print("\n" + "=" * 94)
     print("5. TABLE DE CONTINGENCE MATÉRIEL (TPL_MD) x CORPOREL (TPL_BI)")
@@ -228,229 +232,148 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def set_plot_style() -> None:
-    """Configure le style visuel des graphiques de diagnostic des cibles."""
-    plt.rcParams.update({
-        "figure.facecolor": "white",
-        "axes.facecolor": "#F8FAFC",
-        "axes.edgecolor": "#CBD5E1",
-        "axes.grid": True,
-        "grid.color": "#E2E8F0",
-        "grid.linestyle": "--",
-        "grid.alpha": 0.8,
-        "font.size": 10,
-        "axes.titlesize": 11,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 10,
+    """Configure la charte graphique unifiée pour les graphiques de diagnostic des cibles."""
+    setup_publication_style()
+
+
+def build_target_claims_dataframe(train_ds: PolicyDataset) -> pd.DataFrame:
+    """Construit le DataFrame cible MD/BI directement depuis ``train_ds``."""
+    return pd.DataFrame({
+        "admi_risk_year": train_ds.column_array("admi_risk_year").astype(int),
+        "admi_risk_exposure": train_ds.column_array("admi_risk_exposure").astype(float),
+        "claim_nb_tpl_md": train_ds.column_array("claim_number_md").astype(float),
+        "claim_amt_cut_tpl_md": train_ds.column_array("claim_amount_md").astype(float),
+        "claim_nb_tpl_bi": train_ds.column_array("claim_number_bi").astype(float),
+        "claim_amt_cut_tpl_bi": train_ds.column_array("claim_amount_bi").astype(float),
     })
 
 
-def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str) -> str:
-    """Figure 1 : Comptages MD vs BI, co-occurrence MD x BI et fréquences annuelles (Garwood 95 %)."""
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0))
+def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str | Path) -> str:
+    """Figure 1 : Comptages MD vs BI et co-occurrence MD x BI (1x2)."""
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.2, 5.2))
+    plt.subplots_adjust(wspace=0.28)
 
-    ax = axes[0]
-    md_counts = df_train["claim_nb_tpl_md"].astype(int).value_counts().sort_index()
-    bi_counts = df_train["claim_nb_tpl_bi"].astype(int).value_counts().sort_index()
-    all_k = sorted(set(md_counts.index).union(set(bi_counts.index)))
-    x = np.arange(len(all_k))
-    width = 0.36
-
-    bars_md = ax.bar(x - width / 2, [md_counts.get(k, 0) for k in all_k], width, label="Matériel (claim_nb_tpl_md)", color="#1E40AF")
-    bars_bi = ax.bar(x + width / 2, [bi_counts.get(k, 0) for k in all_k], width, label="Corporel (claim_nb_tpl_bi)", color="#D97706")
-    ax.set_yscale("log")
-    ax.set_xticks(x)
-    ax.set_xticklabels([f"N = {k}" for k in all_k])
-    ax.set_ylabel("Nombre de polices (échelle log)")
-    ax.set_title("A. Distribution des comptages (MD vs BI)")
-    ax.legend(frameon=True)
-
-    for b in list(bars_md) + list(bars_bi):
+    md_c = df_train["claim_nb_tpl_md"].astype(int).value_counts().sort_index()
+    bi_c = df_train["claim_nb_tpl_bi"].astype(int).value_counts().sort_index()
+    all_k = sorted(set(md_c.index) | set(bi_c.index))
+    xk = np.arange(len(all_k))
+    w = 0.36
+    b_md = ax_a.bar(xk - w / 2, [md_c.get(k, 0) for k in all_k], w, color=PALETTE["blue"], edgecolor="#222222", label="Matériel (MD)")
+    b_bi = ax_a.bar(xk + w / 2, [bi_c.get(k, 0) for k in all_k], w, color=PALETTE["orange"], edgecolor="#222222", label="Corporel (BI)")
+    ax_a.set_yscale("log")
+    ax_a.set_xticks(xk)
+    ax_a.set_xticklabels([f"N={k}" for k in all_k])
+    ax_a.set_ylabel("Polices (log)")
+    ax_a.set_title("A. Distribution des comptages (MD vs BI)")
+    ax_a.legend(fontsize=8.2)
+    for b in list(b_md) + list(b_bi):
         h = b.get_height()
         if h > 0:
-            ax.annotate(
-                f"{int(h):,}", xy=(b.get_x() + b.get_width() / 2, h),
-                xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8, fontweight="bold",
-            )
+            ax_a.annotate(f"{int(h):,}", (b.get_x() + b.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", fontsize=7.5, fontweight="bold")
+    sns.despine(ax=ax_a)
 
-    ax = axes[1]
-    md_pos = df_train["claim_nb_tpl_md"] >= 1
-    bi_pos = df_train["claim_nb_tpl_bi"] >= 1
-    categories = ["MD uniquement\n(MD>=1, BI=0)", "Mixte MD & BI\n(MD>=1, BI>=1)", "BI uniquement\n(MD=0, BI>=1)"]
-    values = [int((md_pos & ~bi_pos).sum()), int((md_pos & bi_pos).sum()), int((~md_pos & bi_pos).sum())]
-    bars = ax.bar(categories, values, color=["#2563EB", "#7C3AED", "#EA580C"], width=0.55)
-    ax.set_ylabel("Nombre de polices sinistrées")
-    n_md = f"{values[0] + values[1]:,}".replace(",", " ")
-    n_tot = f"{sum(values):,}".replace(",", " ")
-    ax.set_title(f"B. Croisement des sinistrés ({n_md} MD vs {n_tot} Total)")
+    md_pos, bi_pos = df_train["claim_nb_tpl_md"] >= 1, df_train["claim_nb_tpl_bi"] >= 1
+    cats = ["MD seul\n(MD>=1, BI=0)", "Mixte\n(MD>=1, BI>=1)", "BI seul\n(MD=0, BI>=1)"]
+    vals = [int((md_pos & ~bi_pos).sum()), int((md_pos & bi_pos).sum()), int((~md_pos & bi_pos).sum())]
+    bars = ax_b.bar(cats, vals, color=[PALETTE["blue"], PALETTE["purple"], PALETTE["orange"]], edgecolor="#222222", width=0.55)
     for b in bars:
         h = b.get_height()
-        ax.annotate(
-            f"{h:,} polices", xy=(b.get_x() + b.get_width() / 2, h),
-            xytext=(0, 4), textcoords="offset points", ha="center", va="bottom", fontsize=9, fontweight="bold",
-        )
-    ax.set_ylim(0, max(values) * 1.15)
+        ax_b.annotate(f"{h:,}", (b.get_x() + b.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", fontsize=8.5, fontweight="bold")
+    ax_b.set_ylim(0, max(vals) * 1.16)
+    ax_b.set_ylabel("Polices sinistrées")
+    ax_b.set_title("B. Co-occurrence MD x BI")
+    sns.despine(ax=ax_b)
 
-    ax = axes[2]
-    ax_bi = ax.twinx()
-    ax_bi.grid(False)
-
-    grp_yr = (
-        df_train.groupby(df_train["admi_risk_year"].dropna().astype(int))
-        .agg(
-            exp=("admi_risk_exposure", "sum"),
-            clm_md=("claim_nb_tpl_md", "sum"),
-            clm_bi=("claim_nb_tpl_bi", "sum"),
-        )
-        .sort_index()
-    )
-    years = [str(y) for y in grp_yr.index]
-    x_yr = np.arange(len(years))
-    exp_arr = grp_yr["exp"].to_numpy(dtype=np.float64)
-    md_arr = grp_yr["clm_md"].to_numpy(dtype=np.float64)
-    bi_arr = grp_yr["clm_bi"].to_numpy(dtype=np.float64)
-
-    freq_md = (md_arr / exp_arr) * 100.0
-    freq_bi = (bi_arr / exp_arr) * 100.0
-    md_lo, md_hi = _garwood_interval(md_arr, exp_arr)
-    bi_lo, bi_hi = _garwood_interval(bi_arr, exp_arr)
-    md_lo_pct, md_hi_pct = md_lo * 100.0, md_hi * 100.0
-    bi_lo_pct, bi_hi_pct = bi_lo * 100.0, bi_hi * 100.0
-
-    ax.errorbar(
-        x_yr - 0.05, freq_md, yerr=[freq_md - md_lo_pct, md_hi_pct - freq_md],
-        fmt="-o", linewidth=2.0, capsize=4, color="#1E40AF", label="Fréq. MD +/- IC 95 % (%)",
-    )
-    ax.fill_between(x_yr - 0.05, md_lo_pct, md_hi_pct, color="#1E40AF", alpha=0.14)
-
-    ax_bi.errorbar(
-        x_yr + 0.05, freq_bi, yerr=[freq_bi - bi_lo_pct, bi_hi_pct - freq_bi],
-        fmt="--s", linewidth=2.0, capsize=4, color="#D97706", label="Fréq. BI +/- IC 95 % (%)",
-    )
-    ax_bi.fill_between(x_yr + 0.05, bi_lo_pct, bi_hi_pct, color="#D97706", alpha=0.14)
-
-    ax.set_xticks(x_yr)
-    ax.set_xticklabels(years)
-    ax.set_ylim(0.0, max(float(md_hi_pct.max()) * 1.35, 7.5))
-    ax_bi.set_ylim(0.0, max(float(bi_hi_pct.max()) * 1.65, 0.75))
-    ax.set_xlabel("Année d'observation (admi_risk_year)")
-    ax.set_ylabel("Fréquence Matérielle MD (%)", color="#1E40AF")
-    ax_bi.set_ylabel("Fréquence Corporelle BI (%)", color="#D97706")
-    ax.set_title("C. Fréquences annuelles et IC Poisson 95 % (2021-2024)")
-
-    h1, l1 = ax.get_legend_handles_labels()
-    h2, l2 = ax_bi.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, fontsize=8.5)
-
-    fig.suptitle("Diagnostic Visuel 1 - Comptages, Co-occurrence et Stabilité Temporelle MD vs BI (TRAIN)", fontsize=13, fontweight="bold")
-    fig.tight_layout()
-    outpath = os.path.join(outdir, "target_claims_fig1_counts_frequencies.png")
-    fig.savefig(outpath, dpi=180)
-    plt.close(fig)
+    outpath = os.path.join(str(outdir), "target_claims_fig1_counts_frequencies.png")
+    save_figure(fig, outpath)
     return outpath
 
 
-def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str) -> str:
-    """Figure 2 : Distribution des coûts moyens par sinistre S_i = C_i / N_i (MD vs BI)."""
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-
+def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str | Path) -> str:
+    """Figure 2 : Distribution MD (<= P99) et évolution annuelle MD vs BI (1x2)."""
     pos_md = df_train[df_train["claim_nb_tpl_md"] >= 1]
-    pos_bi = df_train[df_train["claim_nb_tpl_bi"] >= 1]
     s_md = (pos_md["claim_amt_cut_tpl_md"] / pos_md["claim_nb_tpl_md"]).dropna().to_numpy(dtype=np.float64)
-    s_bi = (pos_bi["claim_amt_cut_tpl_bi"] / pos_bi["claim_nb_tpl_bi"]).dropna().to_numpy(dtype=np.float64)
+    s_md = s_md[s_md > 0]
     mean_md_w = float(pos_md["claim_amt_cut_tpl_md"].sum() / pos_md["claim_nb_tpl_md"].sum())
 
-    ax = axes[0, 0]
+    fig, (ax_s1, ax_s2) = plt.subplots(1, 2, figsize=(13.6, 5.2))
+    plt.subplots_adjust(wspace=0.26)
+
     p99_md = float(np.quantile(s_md, 0.99)) if len(s_md) > 0 else 1.0
-    ax.hist(s_md[s_md <= p99_md], bins=45, color="#1E40AF", alpha=0.82, edgecolor="white")
-    ax.axvline(mean_md_w, color="#DC2626", linestyle="--", linewidth=1.8, label=f"Moyenne : {mean_md_w:,.0f} €")
-    ax.axvline(float(np.median(s_md)), color="#10B981", linestyle="-.", linewidth=1.8, label=f"Médiane : {np.median(s_md):,.0f} €")
-    ax.set_xlabel("Coût par sinistre S_i (€) [jusqu'au P99]")
-    ax.set_ylabel("Nombre de polices sinistrées")
-    ax.set_title(f"A. Distribution de claim_amt_cut_tpl_md (n = {len(s_md):,})")
-    ax.legend(frameon=True)
+    ax_s1.hist(s_md[s_md <= p99_md], bins=45, color=PALETTE["blue"], alpha=0.80, edgecolor="white")
+    ax_s1.axvline(mean_md_w, color=PALETTE["orange"], ls="--", lw=1.9, label=f"Moyenne : {mean_md_w:,.0f} €")
+    ax_s1.axvline(float(np.median(s_md)), color=PALETTE["black"], ls="-.", lw=1.9, label=f"Médiane : {np.median(s_md):,.0f} €")
+    ax_s1.xaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+    ax_s1.set_xlabel("Coût par sinistre MD (€, <= P99)")
+    ax_s1.set_ylabel("Sinistrés")
+    ax_s1.set_title(f"A. Distribution MD (n={len(s_md):,})")
+    ax_s1.legend(fontsize=8.2)
+    sns.despine(ax=ax_s1)
 
-    ax = axes[0, 1]
-    log_md = np.log10(s_md[s_md > 0])
-    log_bi = np.log10(s_bi[s_bi > 0])
-    ax.hist(log_md, bins=40, density=True, alpha=0.65, color="#1E40AF", label=f"TPL_MD (n={len(s_md):,})")
-    if len(log_bi) > 0:
-        ax.hist(log_bi, bins=25, density=True, alpha=0.65, color="#D97706", label=f"TPL_BI (n={len(s_bi):,})")
-    ax.set_xlabel("log10(Coût par sinistre en €)")
-    ax.set_ylabel("Densité empirique")
-    ax.set_title("B. Comparaison des distributions sur échelle log10 (MD vs BI)")
-    ax.legend(frameon=True)
-
-    ax = axes[1, 0]
-    data_box = [log_md] + ([log_bi] if len(log_bi) > 0 else [])
-    labels_box = ["Matériel\n(claim_amt_cut_tpl_md)"] + (["Corporel\n(claim_amt_cut_tpl_bi)"] if len(log_bi) > 0 else [])
-    bp = ax.boxplot(data_box, vert=False, patch_artist=True, widths=0.45)
-    ax.set_yticks(np.arange(1, len(labels_box) + 1))
-    ax.set_yticklabels(labels_box)
-    for patch, col in zip(bp["boxes"], ["#93C5FD", "#FCD34D"]):
-        patch.set_facecolor(col)
-    ax.set_xlabel("log10(Coût par sinistre S_i en €)")
-    ax.set_title("C. Dispersion et valeurs extrêmes (échelle log10)")
-
-    ax = axes[1, 1]
-    years, sev_md_yr, sev_bi_yr = [], [], []
-    for yr, grp in df_train.groupby(df_train["admi_risk_year"].dropna().astype(int)):
-        years.append(str(yr))
-        n_m, c_m = float(grp["claim_nb_tpl_md"].sum()), float(grp["claim_amt_cut_tpl_md"].sum())
-        n_b, c_b = float(grp["claim_nb_tpl_bi"].sum()), float(grp["claim_amt_cut_tpl_bi"].sum())
-        sev_md_yr.append(c_m / n_m if n_m > 0 else 0.0)
-        sev_bi_yr.append(c_b / n_b if n_b > 0 else 0.0)
-
-    x = np.arange(len(years))
-    w = 0.36
-    b1 = ax.bar(x - w / 2, sev_md_yr, w, label="Sévérité moy. MD (€)", color="#1E40AF")
-    b2 = ax.bar(x + w / 2, sev_bi_yr, w, label="Sévérité moy. BI (€)", color="#D97706")
-    ax.set_xticks(x)
-    ax.set_xticklabels(years)
-    ax.set_xlabel("Année d'observation (admi_risk_year)")
-    ax.set_ylabel("Coût moyen par sinistre (€)")
-    ax.set_title("D. Évolution annuelle des sévérités moyennes (2021-2024)")
-    ax.legend(frameon=True)
-
+    yrs_l, sm_l, sb_l = [], [], []
+    for yr, g in df_train.groupby(df_train["admi_risk_year"].dropna().astype(int)):
+        yrs_l.append(str(yr))
+        sm_l.append(float(g["claim_amt_cut_tpl_md"].sum() / max(g["claim_nb_tpl_md"].sum(), 1)))
+        sb_l.append(float(g["claim_amt_cut_tpl_bi"].sum() / max(g["claim_nb_tpl_bi"].sum(), 1)))
+    x_s = np.arange(len(yrs_l))
+    b1 = ax_s2.bar(x_s - 0.18, sm_l, 0.36, color=PALETTE["blue"], edgecolor="#222222", label="Sévérité moy. MD")
+    b2 = ax_s2.bar(x_s + 0.18, sb_l, 0.36, color=PALETTE["orange"], edgecolor="#222222", label="Sévérité moy. BI")
     for b in list(b1) + list(b2):
         h = b.get_height()
         if h > 0:
-            ax.annotate(
-                f"{h:,.0f}€", xy=(b.get_x() + b.get_width() / 2, h),
-                xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8,
-            )
+            ax_s2.annotate(euro_tick_fmt(h), (b.get_x() + b.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", fontsize=7.6)
+    ax_s2.set_xticks(x_s)
+    ax_s2.set_xticklabels(yrs_l)
+    ax_s2.yaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+    ax_s2.set_ylabel("Coût moyen (€)")
+    ax_s2.set_title("B. Évolution annuelle MD vs BI (2021–2024)")
+    ax_s2.legend(fontsize=8.2)
+    sns.despine(ax=ax_s2)
 
-    fig.suptitle("Diagnostic Visuel 2 - Sévérités Unitaires et Dynamique Annuelle MD vs BI (TRAIN)", fontsize=13, fontweight="bold")
-    fig.tight_layout()
-    outpath = os.path.join(outdir, "target_claims_fig2_severities.png")
-    fig.savefig(outpath, dpi=180)
-    plt.close(fig)
+    outpath = os.path.join(str(outdir), "target_claims_fig2_severities.png")
+    save_figure(fig, outpath)
     return outpath
 
 
-def plot_fig3_mixed_claims_dependence(df_train: pd.DataFrame, outdir: str) -> str:
-    """Figure 3 : Dépendance des coûts matériels et corporels sur les sinistres mixtes (MD >= 1 & BI >= 1)."""
-    fig, ax = plt.subplots(figsize=(6.8, 5.4))
-
+def plot_fig3_mixed_claims_dependence(df_train: pd.DataFrame, outdir: str | Path) -> str:
+    """Figure 3 : Sinistres mixtes MD & BI avec diagonale de parité y = x."""
     both = df_train[(df_train["claim_nb_tpl_md"] >= 1) & (df_train["claim_nb_tpl_bi"] >= 1)]
+    fig, ax = plt.subplots(figsize=(6.8, 5.6))
+
     if len(both) > 0:
-        x_md = both["claim_amt_cut_tpl_md"].to_numpy(dtype=np.float64)
-        y_bi = both["claim_amt_cut_tpl_bi"].to_numpy(dtype=np.float64)
-        ax.scatter(x_md, y_bi, alpha=0.68, color="#7C3AED", edgecolors="black", linewidth=0.4)
+        x_m = both["claim_amt_cut_tpl_md"].to_numpy(dtype=np.float64)
+        y_b = both["claim_amt_cut_tpl_bi"].to_numpy(dtype=np.float64)
+        ax.scatter(x_m, y_b, color=PALETTE["blue"], alpha=0.72, edgecolors="#222222", lw=0.4, s=40, label=f"Sinistres mixtes (n={len(both)})")
+        lo_v = min(float(x_m.min()), float(y_b.min())) * 0.8
+        hi_v = max(float(x_m.max()), float(y_b.max())) * 1.2
+        ax.plot([lo_v, hi_v], [lo_v, hi_v], "--", color=PALETTE["orange"], lw=1.6, label=f"Parité BI = MD ({100.0 * np.mean(y_b > x_m):.1f} % avec BI > MD)")
         ax.set_xscale("log")
         ax.set_yscale("log")
+        ax.xaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+        ax.yaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
         corr_s = both["claim_amt_cut_tpl_md"].corr(both["claim_amt_cut_tpl_bi"], method="spearman")
-        ax.set_xlabel("Coût Matériel claim_amt_cut_tpl_md (€, log)")
-        ax.set_ylabel("Coût Corporel claim_amt_cut_tpl_bi (€, log)")
-        ax.set_title(f"Sinistres mixtes MD & BI (n = {len(both)}, Spearman = {corr_s:.2f})")
+        ax.set_xlabel("Coût Matériel MD (€, log)")
+        ax.set_ylabel("Coût Corporel BI (€, log)")
+        ax.set_title(f"Sinistres mixtes MD & BI (Spearman = {corr_s:.2f})")
+        ax.legend(loc="upper left", fontsize=8.4)
     else:
         ax.text(0.5, 0.5, "Aucun sinistre mixte MD & BI", ha="center", va="center")
         ax.set_title("Sinistres mixtes MD & BI")
+    sns.despine(ax=ax)
 
-    fig.tight_layout()
-    outpath = os.path.join(outdir, "target_claims_fig3_sinistres_mixtes.png")
-    fig.savefig(outpath, dpi=180)
-    plt.close(fig)
+    outpath = os.path.join(str(outdir), "target_claims_fig3_sinistres_mixtes.png")
+    save_figure(fig, outpath)
     return outpath
+
+
+def plot_all_target_claim_figures(df_train: pd.DataFrame, outdir: str | Path) -> tuple[str, str, str]:
+    """Génère les 3 figures harmonisées d'audit des cibles MD vs BI."""
+    os.makedirs(str(outdir), exist_ok=True)
+    return (
+        plot_fig1_counts_and_cooccurrence(df_train, outdir),
+        plot_fig2_severity_distributions(df_train, outdir),
+        plot_fig3_mixed_claims_dependence(df_train, outdir),
+    )
 
 
 def main() -> None:

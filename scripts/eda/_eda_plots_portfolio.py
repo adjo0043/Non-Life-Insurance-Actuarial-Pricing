@@ -1,13 +1,15 @@
-"""Figures 1 à 4 de l'analyse exploratoire : qualité, structure temporelle, profil d'âge et colinéarité."""
+"""Figures 01 à 04 de l'analyse exploratoire : qualité, structure temporelle, profil d'âge et colinéarité."""
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import scipy.cluster.hierarchy as sch
+import scipy.spatial.distance as ssd
 import seaborn as sns
 
 from actuarial_pricing import (
@@ -24,74 +26,60 @@ from actuarial_pricing import (
 from actuarial_pricing.analytics.exposure import _garwood_interval
 from actuarial_pricing.preprocessing import QuantileClipper
 
-from _eda_style import OKABE_ITO, YEAR_PALETTE, save_figure
-
-_INTEGER_HIST_COLUMNS = frozenset({"driv_m_age", "veh_age", "cont_seniority"})
-# Variables dont la proportion de valeurs manquantes est détaillée par exercice (figure 1A)
-_MISSING_BY_YEAR_COLUMNS = frozenset({"veh_years_claim_free", "driv_y_add_flg"})
-
-
-def _missing_share_by_year(df: pd.DataFrame, col: str) -> str:
-    """Proportion de valeurs manquantes de ``col`` dans chaque exercice, ex. « 21: 95% | 22: 87% »."""
-    shares = df.groupby(df["admi_risk_year"].astype(int))[col].apply(lambda s: s.isna().mean() * 100.0)
-    return " | ".join(f"{int(y) % 100:02d}: {v:.0f}%" for y, v in shares.sort_index().items())
+from _eda_style import B_LICENCE_MAX_MASS_KG, PALETTE, YEAR_STYLES, save_figure
 
 
 def plot_fig1_data_quality(
     df: pd.DataFrame,
-    out_dir: str,
+    out_dir: str | Path,
     veh_bounds: dict[str, tuple[int | float, int | float]] | None = None,
-) -> None:
-    """Trace la grille 2x3 d'audit des valeurs manquantes (> 0 %) et des distributions numériques."""
-    fig = plt.figure(figsize=(15.5, 9.4))
-    gs = gridspec.GridSpec(2, 3, height_ratios=[1, 1.15], hspace=0.40, wspace=0.28)
+) -> Path:
+    """Grille 2x4 d'audit des valeurs manquantes et distributions numériques (avec veh_weight & exposition)."""
+    fig = plt.figure(figsize=(17.5, 9.2))
+    gs = gridspec.GridSpec(2, 4, height_ratios=[1.0, 1.08], hspace=0.42, wspace=0.30)
 
     ax_miss = fig.add_subplot(gs[0, 0])
-    all_phase_features = cumulative_phase_features(ModelingPhase.PHASE_3_GEOGRAPHIC)
-    cols_present = [c for c in all_phase_features if c in df.columns]
+    all_feats = cumulative_phase_features(ModelingPhase.PHASE_3_GEOGRAPHIC)
+    cols_present = [c for c in all_feats if c in df.columns]
     miss_pct = (df[cols_present].isna().mean() * 100.0).sort_values(ascending=True)
-    miss_display = miss_pct[miss_pct > 0.0]
+    miss_disp = miss_pct[miss_pct > 0.0]
 
-    if miss_display.empty:
+    if miss_disp.empty:
         ax_miss.text(0.5, 0.5, "Aucune valeur manquante\nsur l'échantillon train", ha="center", va="center", fontsize=10)
         ax_miss.set_xticks([])
         ax_miss.set_yticks([])
     else:
-        y_pos = np.arange(len(miss_display))
-        colors = [OKABE_ITO["orange"] if v > 15 else OKABE_ITO["blue"] for v in miss_display.values]
-        ax_miss.hlines(y=y_pos, xmin=0, xmax=miss_display.values, color=colors, linewidth=2.6)
-        ax_miss.scatter(miss_display.values, y_pos, color=colors, s=65, zorder=3)
-        for i, (col_name, v) in enumerate(miss_display.items()):
+        y_pos = np.arange(len(miss_disp))
+        colors = [PALETTE["orange"] if v > 15 else PALETTE["blue"] for v in miss_disp.values]
+        ax_miss.hlines(y=y_pos, xmin=0, xmax=miss_disp.values, color=colors, linewidth=2.6)
+        ax_miss.scatter(miss_disp.values, y_pos, color=colors, s=65, zorder=3)
+        for i, (col_name, v) in enumerate(miss_disp.items()):
             extra = ""
-            if col_name in _MISSING_BY_YEAR_COLUMNS and "admi_risk_year" in df.columns:
-                # Détail par exercice sur une seconde ligne, sous la barre
-                ax_miss.text(
-                    1.0, i - 0.3, f"par exercice : {_missing_share_by_year(df, col_name)}",
-                    va="center", ha="left", fontsize=7.4, color=OKABE_ITO["black"],
-                )
-            elif col_name == "driv_y_age" and "driv_y_add_flg" in df.columns:
-                na_flg1 = df.loc[df["driv_y_add_flg"] == 1, col_name].isna().mean() * 100
+            if col_name == "driv_y_age" and "driv_y_add_flg" in df.columns:
+                na_flg1 = df.loc[df["driv_y_add_flg"] == 1, col_name].isna().mean() * 100.0
                 extra = f" (si flg=1: {na_flg1:.1f}%)"
-            ax_miss.text(v + 1.2, i, f"{v:.1f}%{extra}", va="center", fontsize=8.0, fontweight="bold")
+            ax_miss.text(v + 1.4, i, f"{v:.1f}%{extra}", va="center", fontsize=8.0, fontweight="bold")
         ax_miss.set_yticks(y_pos)
-        ax_miss.set_yticklabels(miss_display.index)
-        ax_miss.set_ylim(-0.7, len(miss_display) - 0.4)
-        ax_miss.set_xlim(0, max(118.0, float(miss_display.max()) * 1.55))
-        ax_miss.set_xlabel("Proportion de valeurs manquantes (%)")
-    ax_miss.set_title("A. Variables avec valeurs manquantes (Train)")
+        ax_miss.set_yticklabels(miss_disp.index)
+        ax_miss.set_ylim(-0.5, len(miss_disp) - 0.3)
+        ax_miss.set_xlim(0, max(118.0, float(miss_disp.max()) * 1.45))
+        ax_miss.set_xlabel("Proportion de NA (%)")
+    ax_miss.set_title("A. Valeurs manquantes (Train)")
     sns.despine(ax=ax_miss)
 
     vb = veh_bounds or {}
-    num_specs = [
-        ("driv_m_age", "B. Âge conducteur principal (driv_m_age)", "Âge (années)", OKABE_ITO["blue"], DRIVER_AGE_CAPPING_BOUNDS),
-        ("veh_age", "C. Âge du véhicule (veh_age)", "Âge (années)", OKABE_ITO["green"], (0, VEHICLE_AGE_CAP)),
-        ("veh_value", "D. Valeur véhicule (arrondie 1 000 €)", "Valeur (€)", OKABE_ITO["purple"], vb.get("veh_value")),
-        ("veh_power", "E. Puissance moteur (pics de discrétisation kW)", "Puissance (kW)", OKABE_ITO["orange"], vb.get("veh_power")),
-        ("cont_seniority", "F. Ancienneté du contrat (cont_seniority)", "Ancienneté (années)", OKABE_ITO["sky"], None),
+    specs = [
+        ("driv_m_age", "B. Âge conducteur (driv_m_age)", "Âge (ans)", PALETTE["blue"], DRIVER_AGE_CAPPING_BOUNDS, True, None),
+        ("veh_age", "C. Âge du véhicule (veh_age)", "Âge (ans)", PALETTE["green"], (0, VEHICLE_AGE_CAP), True, None),
+        ("veh_weight", "D. Poids véhicule (veh_weight)", "Poids (kg)", PALETTE["purple"], vb.get("veh_weight"), False, B_LICENCE_MAX_MASS_KG),
+        ("veh_value", "E. Valeur véhicule (arrondie 1 000 €)", "Valeur (€)", PALETTE["sky"], vb.get("veh_value"), False, None),
+        ("veh_power", "F. Puissance moteur (kW)", "Puissance (kW)", PALETTE["orange"], vb.get("veh_power"), False, None),
+        ("cont_seniority", "G. Ancienneté contrat", "Ancienneté (ans)", PALETTE["blue"], None, True, None),
+        ("admi_risk_exposure", "H. Exposition brute (admi_risk_exposure)", "Exposition (AP)", PALETTE["green"], None, False, None),
     ]
-    positions = [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+    positions = [(0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)]
 
-    for (col, title, xlabel, color, bounds), (r, c) in zip(num_specs, positions):
+    for (col, title, xlabel, color, bounds, is_discrete, ref_line), (r, c) in zip(specs, positions):
         ax = fig.add_subplot(gs[r, c])
         if col not in df.columns or df[col].dropna().empty:
             ax.text(0.5, 0.5, f"Colonne '{col}' absente", ha="center", va="center")
@@ -99,142 +87,200 @@ def plot_fig1_data_quality(
 
         series = df[col].dropna()
         p998 = float(series.quantile(0.998))
-        is_truncated = float(series.max()) > p998 * 1.5
-        if is_truncated:
+        if col != "admi_risk_exposure" and float(series.max()) > p998 * 1.5:
             clip_hi = max(p998, float(bounds[1]) * 1.06 if bounds else p998)
-            plot_series = series[series <= clip_hi]
-            xlabel_full = f"{xlabel} [affiché <= P99,8 ({p998:,.0f}) ; max={series.max():,.0f}]"
+            plot_s = series[series <= clip_hi]
+            xlabel_full = f"{xlabel} [<= P99,8 ; max={series.max():,.0f}]"
         else:
-            plot_series = series
+            plot_s = series
             xlabel_full = xlabel
 
-        if col in _INTEGER_HIST_COLUMNS:
-            sns.histplot(plot_series, discrete=True, kde=True, color=color, edgecolor="white", alpha=0.65, ax=ax)
+        if is_discrete:
+            sns.histplot(plot_s, discrete=True, kde=False, color=color, edgecolor="white", alpha=0.72, ax=ax)
         else:
-            sns.histplot(plot_series, bins=40, kde=True, color=color, edgecolor="white", alpha=0.65, ax=ax)
+            sns.histplot(plot_s, bins=36, kde=False, color=color, edgecolor="white", alpha=0.72, ax=ax)
+
         med = float(series.median())
         q99 = float(series.quantile(0.99))
-        ax.axvline(med, color=OKABE_ITO["black"], linestyle="--", lw=1.3, label=f"Médiane : {med:,.0f}")
-        ax.axvline(q99, color=OKABE_ITO["orange"], linestyle=":", lw=1.5, label=f"P99 : {q99:,.0f}")
+        fmt_num = "{:,.2f}" if col == "admi_risk_exposure" else "{:,.0f}"
+        ax.axvline(med, color=PALETTE["black"], ls="--", lw=1.3, label=f"Médiane : {fmt_num.format(med)}")
+        if col != "admi_risk_exposure":
+            ax.axvline(q99, color=PALETTE["orange"], ls=":", lw=1.5, label=f"P99 : {fmt_num.format(q99)}")
+        if ref_line is not None:
+            ax.axvline(ref_line, color=PALETTE["black"], ls="-.", lw=1.2, label=f"Permis B ({ref_line:,.0f} kg)")
+
         if bounds:
-            if plot_series.min() < bounds[0]:
-                ax.axvspan(plot_series.min(), bounds[0], color="#FFDCDC", alpha=0.45)
-            if plot_series.max() > bounds[1]:
-                ax.axvspan(bounds[1], plot_series.max(), color="#FFDCDC", alpha=0.45, label=f"Écrêtement [{bounds[0]}, {bounds[1]}]")
-        ax.set_ylim(0, ax.get_ylim()[1] * 1.22)
-        ax.set_title(title)
-        ax.set_xlabel(xlabel_full)
-        ax.set_ylabel("Nombre de polices")
-        leg_loc = "upper left" if col == "driv_m_age" else "upper right"
-        ax.legend(loc=leg_loc, fontsize=7.8)
+            labeled_clip = False
+            if plot_s.min() < bounds[0]:
+                ax.axvspan(
+                    plot_s.min(), bounds[0], facecolor="#E5E5E5", edgecolor="#666666",
+                    hatch="//", alpha=0.65, label=f"Écrêtement [{bounds[0]}, {bounds[1]}]",
+                )
+                ax.axvline(bounds[0], color="#444444", ls="--", lw=1.0)
+                labeled_clip = True
+            if plot_s.max() > bounds[1]:
+                ax.axvspan(
+                    bounds[1], plot_s.max(), facecolor="#E5E5E5", edgecolor="#666666",
+                    hatch="//", alpha=0.65, label=None if labeled_clip else f"Écrêtement [{bounds[0]}, {bounds[1]}]",
+                )
+                ax.axvline(bounds[1], color="#444444", ls="--", lw=1.0)
+
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.25)
+        ax.set_title(title, fontsize=10.0)
+        ax.set_xlabel(xlabel_full, fontsize=8.8)
+        ax.set_ylabel("Polices", fontsize=8.8)
+        ax.legend(loc="upper left" if col in ("driv_m_age", "admi_risk_exposure") else "upper right", fontsize=7.4)
         sns.despine(ax=ax)
 
-    save_figure(fig, os.path.join(out_dir, "fig1_eda_qualite_et_bornes.png"))
+    out_p = Path(out_dir) / "fig01_eda_qualite_et_bornes.png"
+    save_figure(fig, str(out_p))
+    return out_p
 
 
-def plot_fig2_categorical_and_temporal(df: pd.DataFrame, out_dir: str) -> None:
-    """Trace la grille 2x2 de répartition temporelle (polices vs exposition) et catégorielle."""
-    fig, axes = plt.subplots(2, 2, figsize=(14.8, 10.2))
-    plt.subplots_adjust(hspace=0.36, wspace=0.28)
+def plot_fig2_categorical_and_temporal(
+    df: pd.DataFrame,
+    out_dir: str | Path,
+    geo_df: pd.DataFrame | None = None,
+) -> Path:
+    """Grille 2x3 de répartition temporelle, constructeurs, carburant, usage, places et régions."""
+    fig, axes = plt.subplots(2, 3, figsize=(17.0, 9.6))
+    plt.subplots_adjust(hspace=0.40, wspace=0.30)
 
+    # A. Temporel polices vs exposition
     ax = axes[0, 0]
     yr_s = df["admi_risk_year"].dropna().astype(int)
     pol_shares = yr_s.value_counts(normalize=True).sort_index() * 100.0
     exp_by_yr = df.groupby(yr_s)["admi_risk_exposure"].sum().reindex(pol_shares.index)
     exp_shares = exp_by_yr / float(exp_by_yr.sum()) * 100.0
-
     x_yr = np.arange(len(pol_shares))
     w = 0.36
-    b_pol = ax.bar(
-        x_yr - w / 2, pol_shares.values, width=w, color=OKABE_ITO["blue"],
-        edgecolor="#222222", alpha=0.88, label="Part des polices (%)",
-    )
-    b_exp = ax.bar(
-        x_yr + w / 2, exp_shares.values, width=w, color=OKABE_ITO["green"],
-        edgecolor="#222222", alpha=0.88, label="Part de l'exposition acquise (%)",
-    )
-    for b in list(b_pol) + list(b_exp):
+    b1 = ax.bar(x_yr - w / 2, pol_shares.values, width=w, color=PALETTE["blue"], edgecolor="#222222", label="Part polices (%)")
+    b2 = ax.bar(x_yr + w / 2, exp_shares.values, width=w, color=PALETTE["green"], edgecolor="#222222", label="Part exposition (%)")
+    for b in list(b1) + list(b2):
         h = b.get_height()
-        ax.text(b.get_x() + b.get_width() / 2, h + 0.4, f"{h:.1f}%", ha="center", fontweight="bold", fontsize=8.0)
+        ax.text(b.get_x() + b.get_width() / 2, h + 0.4, f"{h:.1f}%", ha="center", fontsize=7.8, fontweight="bold")
     ax.set_xticks(x_yr)
     ax.set_xticklabels(pol_shares.index.astype(str))
-    ax.set_ylim(0, max(float(pol_shares.max()), float(exp_shares.max())) * 1.25)
-    ax.set_ylabel("Part du portefeuille d'entraînement (%)")
-    ax.set_xlabel("Année d'observation (admi_risk_year)")
-    ax.set_title("A. Répartition temporelle : polices vs exposition acquise (2021-2024)")
-    ax.legend(loc="upper right", fontsize=8.5)
+    ax.set_ylim(0, max(float(pol_shares.max()), float(exp_shares.max())) * 1.24)
+    ax.set_ylabel("Part (%)")
+    ax.set_title("A. Répartition temporelle (2021–2024)")
+    ax.legend(loc="upper right", fontsize=8.0)
     sns.despine(ax=ax)
 
+    # B. Constructeurs : affichage exact du nombre de constructeurs (pas de barre "Autres" si 0 %)
     ax = axes[0, 1]
-    make_exp = (
+    all_makes = (
         df.groupby(df["veh_make"].fillna("Missing"))["admi_risk_exposure"].sum()
-        / df["admi_risk_exposure"].sum() * 100
-    ).nlargest(12).sort_values(ascending=True)
-    y_pos = np.arange(len(make_exp))
-    ax.barh(y_pos, make_exp.values, color=OKABE_ITO["blue"], height=0.68, edgecolor="#222222", alpha=0.85)
-    for i, v in enumerate(make_exp.values):
-        ax.text(v + 0.3, i, f"{v:.2f} %", va="center", fontsize=8.5, fontweight="bold")
-    ax.set_yticks(y_pos)
-    ax.set_yticklabels([str(m).capitalize() for m in make_exp.index])
-    ax.set_xlim(0, make_exp.max() * 1.18)
-    ax.set_xlabel("Part de l'exposition acquise (%)")
-    ax.set_title("B. Parts d'exposition par constructeur (veh_make)")
+        / df["admi_risk_exposure"].sum() * 100.0
+    ).sort_values(ascending=False)
+    n_makes = len(all_makes)
+    if n_makes > 12:
+        top_makes = all_makes.iloc[:12]
+        top_cov = float(top_makes.sum())
+        autres_val = max(0.0, 100.0 - top_cov)
+        plot_makes = pd.concat([top_makes, pd.Series({f"Autres ({n_makes - 12})": autres_val})]).iloc[::-1]
+        make_title = f"B. Constructeurs (Top 12 = {top_cov:.1f} % + Autres)"
+    else:
+        plot_makes = all_makes.iloc[::-1]
+        make_title = f"B. Constructeurs ({n_makes} constructeurs = 100 %)"
+    y_m = np.arange(len(plot_makes))
+    cols_m = [PALETTE["grey"] if str(idx).startswith("Autres") else PALETTE["blue"] for idx in plot_makes.index]
+    ax.barh(y_m, plot_makes.values, color=cols_m, height=0.70, edgecolor="#222222", alpha=0.88)
+    for i, v in enumerate(plot_makes.values):
+        ax.text(v + 0.25, i, f"{v:.1f} %", va="center", fontsize=7.8, fontweight="bold")
+    ax.set_yticks(y_m)
+    ax.set_yticklabels([str(m).capitalize() for m in plot_makes.index], fontsize=8.2)
+    ax.set_xlim(0, float(plot_makes.max()) * 1.22)
+    ax.set_xlabel("Part de l'exposition (%)")
+    ax.set_title(make_title)
     sns.despine(ax=ax)
 
-    ax = axes[1, 0]
-    fuel_yr = pd.crosstab(df["veh_fuel"], yr_s, normalize="columns") * 100
+    # C. Carburant x année : rampe monotone + hachures redondantes
+    ax = axes[0, 2]
+    fuel_yr = pd.crosstab(df["veh_fuel"], yr_s, normalize="columns") * 100.0
     fuel_order = fuel_yr.mean(axis=1).sort_values(ascending=False).index
     fuel_yr = fuel_yr.loc[fuel_order]
-    x = np.arange(len(fuel_order))
+    x_f = np.arange(len(fuel_order))
     years = sorted(fuel_yr.columns)
     width = 0.8 / max(len(years), 1)
     for idx, yr in enumerate(years):
+        st = YEAR_STYLES.get(yr, {"color": PALETTE["grey"], "hatch": ""})
         offset = (idx - (len(years) - 1) / 2) * width
         ax.bar(
-            x + offset, fuel_yr[yr], width=width, label=str(yr),
-            color=YEAR_PALETTE.get(yr, OKABE_ITO["grey"]), edgecolor="#222222", linewidth=0.6,
+            x_f + offset, fuel_yr[yr], width=width, label=str(yr),
+            color=st["color"], hatch=st["hatch"], edgecolor="#222222", linewidth=0.6,
         )
-    ax.set_xticks(x)
-    ax.set_xticklabels([str(f).capitalize() for f in fuel_order])
+    ax.set_xticks(x_f)
+    ax.set_xticklabels([str(f).capitalize() for f in fuel_order], rotation=20, ha="right")
     ax.set_ylabel("Part intra-annuelle (%)")
-    ax.set_title("C. Évolution du type de carburant (veh_fuel) de 2021 à 2024")
-    ax.legend(title="Année")
+    ax.set_title("C. Évolution carburant (2021–2024)")
+    ax.legend(title="Année", fontsize=8.0)
     sns.despine(ax=ax)
 
-    ax = axes[1, 1]
-    use_type = pd.crosstab(df["veh_use"].fillna("Missing"), df["veh_type"].fillna("Missing"), normalize="all") * 100
+    # D. Usage x carrosserie
+    ax = axes[1, 0]
+    use_type = pd.crosstab(df["veh_use"].fillna("Missing"), df["veh_type"].fillna("Missing"), normalize="all") * 100.0
     use_type = use_type.loc[use_type.sum(axis=1).sort_values(ascending=True).index]
     use_type.plot(
         kind="barh", stacked=False,
-        color=[OKABE_ITO["blue"], OKABE_ITO["orange"], OKABE_ITO["green"]][: use_type.shape[1]],
+        color=[PALETTE["blue"], PALETTE["orange"], PALETTE["green"]][: use_type.shape[1]],
         edgecolor="#222222", ax=ax, width=0.68,
     )
-    if "veh_seats" in df.columns:
-        seats = df["veh_seats"].dropna()
-        s5_pct = (df["veh_seats"] == 5).mean() * 100.0
-        s23_van_pct = (df.loc[df["veh_type"] == "van", "veh_seats"].isin([2, 3])).mean() * 100.0
-        ax.text(
-            0.97, 0.18,
-            f"Audit veh_seats ({int(seats.min())}-{int(seats.max())} places) :\n"
-            f"- 5 places : {s5_pct:.1f}% des polices\n- Vans en 2-3 places : {s23_van_pct:.1f}%",
-            transform=ax.transAxes, ha="right", va="bottom", fontsize=8,
-            bbox=dict(boxstyle="round,pad=0.3", facecolor="#F8F9FA", edgecolor="#CCCCCC"),
-        )
     ax.set_xlabel("Part du portefeuille (%)")
-    ax.set_ylabel("Usage déclaré (veh_use)")
-    ax.set_title("D. Croisement usage (veh_use), carrosserie (veh_type) & places (veh_seats)")
-    ax.legend(title="veh_type")
+    ax.set_ylabel("Usage (veh_use)")
+    ax.set_title("D. Croisement usage x carrosserie")
+    ax.legend(title="veh_type", fontsize=8.0)
     sns.despine(ax=ax)
 
-    save_figure(fig, os.path.join(out_dir, "fig2_eda_categories_et_temps.png"))
+    # E. Panneau dédié veh_seats x veh_type
+    ax = axes[1, 1]
+    seats_grp = df["veh_seats"].fillna(-1).astype(int).astype(str)
+    seats_ct = pd.crosstab(seats_grp, df["veh_type"].fillna("Missing"), normalize="all") * 100.0
+    seats_ct = seats_ct.loc[seats_ct.sum(axis=1).sort_values(ascending=False).index]
+    seats_ct.plot(
+        kind="bar", stacked=True,
+        color=[PALETTE["blue"], PALETTE["orange"], PALETTE["green"]][: seats_ct.shape[1]],
+        edgecolor="#222222", ax=ax, width=0.62,
+    )
+    ax.set_xlabel("Nombre de places (veh_seats)")
+    ax.set_ylabel("Part du portefeuille (%)")
+    ax.set_title("E. Répartition des places (veh_seats x veh_type)")
+    ax.tick_params(axis="x", rotation=0)
+    ax.legend(title="veh_type", fontsize=8.0)
+    sns.despine(ax=ax)
+
+    # F. Régions géographiques (si disponibles)
+    ax = axes[1, 2]
+    if geo_df is not None and "geo_region_fr" in geo_df.columns:
+        reg_exp = (
+            df.assign(reg=geo_df["geo_region_fr"].fillna("Missing").to_numpy())
+            .groupby("reg")["admi_risk_exposure"].sum()
+            / df["admi_risk_exposure"].sum() * 100.0
+        ).sort_values(ascending=True)
+        yr_pos = np.arange(len(reg_exp))
+        ax.barh(yr_pos, reg_exp.values, color=PALETTE["sky"], edgecolor="#222222", height=0.55)
+        for i, v in enumerate(reg_exp.values):
+            ax.text(v + 0.6, i, f"{v:.1f} %", va="center", fontsize=8.2, fontweight="bold")
+        ax.set_yticks(yr_pos)
+        ax.set_yticklabels(reg_exp.index.tolist(), fontsize=8.5)
+        ax.set_xlim(0, float(reg_exp.max()) * 1.22)
+        ax.set_xlabel("Part de l'exposition (%)")
+        ax.set_title("F. Répartition régionale de l'exposition")
+    else:
+        ax.text(0.5, 0.5, "Colonnes régionales absentes", ha="center", va="center")
+    sns.despine(ax=ax)
+
+    out_p = Path(out_dir) / "fig02_eda_categories_et_temps.png"
+    save_figure(fig, str(out_p))
+    return out_p
 
 
-def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str) -> None:
-    """Trace la fréquence empirique (IC exact de Garwood à 95 %) et l'exposition par tranche d'âge."""
+def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str | Path) -> Path:
+    """Profil âge x année aligné avec encodage redondant (luminance + marqueur + style) et IC Garwood 95 %."""
     age_bins = [17, 21, 25, 30, 35, 40, 45, 50, 55, 60, 65, 75, 120]
     age_labels = [
         "[18,21)", "[21,25)", "[25,30)", "[30,35)", "[35,40)", "[40,45)",
-        "[45,50)", "[50,55)", "[55,60)", "[60,65)", "[65,75)", "[75,80+]",
+        "[45,50)", "[50,55)", "[55,60)", "[60,65)", "[65,75)", "75+",
     ]
     df_age = df.dropna(subset=["driv_m_age", "admi_risk_year", "admi_risk_exposure"]).copy()
     df_age["admi_risk_year"] = df_age["admi_risk_year"].astype(int)
@@ -249,10 +295,9 @@ def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str) -> None:
     clm_arr = agg["claims_tot"].to_numpy(dtype=np.float64)
     agg["freq_tot"] = np.where(exp_arr > 0, (clm_arr / exp_arr) * 100.0, np.nan)
     ci_lo, ci_hi = _garwood_interval(clm_arr, exp_arr)
-    agg["ci_low_pct"] = ci_lo * 100.0
-    agg["ci_high_pct"] = ci_hi * 100.0
+    agg["ci_low_pct"], agg["ci_high_pct"] = ci_lo * 100.0, ci_hi * 100.0
 
-    fig = plt.figure(figsize=(14, 8.8))
+    fig = plt.figure(figsize=(14.2, 8.8))
     gs = gridspec.GridSpec(2, 1, height_ratios=[1.55, 1], hspace=0.14)
     ax_freq = fig.add_subplot(gs[0])
     ax_exp = fig.add_subplot(gs[1], sharex=ax_freq)
@@ -265,87 +310,108 @@ def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str) -> None:
 
     for idx, yr in enumerate(years):
         sub = agg[agg["admi_risk_year"] == yr].set_index("age_band").reindex(age_labels)
-        color = YEAR_PALETTE.get(yr, OKABE_ITO["blue"])
+        st = YEAR_STYLES.get(yr, {"color": PALETTE["blue"], "marker": "o", "ls": "-", "hatch": ""})
         offset = (idx - (len(years) - 1) / 2) * bar_w
         f_vals = sub["freq_tot"].to_numpy(dtype=np.float64)
         lo_vals = sub["ci_low_pct"].to_numpy(dtype=np.float64)
         hi_vals = np.minimum(sub["ci_high_pct"].to_numpy(dtype=np.float64), y_cap - 0.25)
 
         ax_freq.errorbar(
-            x + offset * 0.45, f_vals,
+            x + offset, f_vals,
             yerr=[np.maximum(0.0, f_vals - lo_vals), np.maximum(0.0, hi_vals - f_vals)],
-            fmt="-o", color=color, label=f"{yr}", capsize=2.5, markersize=5.5, linewidth=1.6, alpha=0.9,
+            fmt=st["marker"], linestyle=st["ls"], color=st["color"], label=f"{yr}",
+            capsize=2.5, markersize=5.2, linewidth=1.6, alpha=0.95,
         )
         ax_exp.bar(
-            x + offset, sub["exposure_sum"], width=bar_w, color=color,
-            edgecolor="#222222", linewidth=0.5, alpha=0.85, label=f"{yr}",
+            x + offset, sub["exposure_sum"], width=bar_w, color=st["color"],
+            hatch=st["hatch"], edgecolor="#222222", linewidth=0.5, alpha=0.88, label=f"{yr}",
         )
 
     ax_freq.set_ylim(0.0, y_cap)
     if np.isfinite(max_ci_young) and max_ci_young > y_cap:
         ax_freq.annotate(
-            f"IC Garwood [18,21) tronqué\n(borne sup. max = {max_ci_young:.1f} %)",
-            xy=(0.0, y_cap - 0.3), xytext=(0.85, y_cap - 2.3),
-            fontsize=8.0, fontweight="bold", color=OKABE_ITO["black"],
-            arrowprops=dict(arrowstyle="->", color=OKABE_ITO["grey"], lw=1.0),
+            f"IC Garwood [18,21) tronqué (max = {max_ci_young:.1f} %)",
+            xy=(0.0, y_cap - 0.3), xytext=(0.9, y_cap - 2.1),
+            fontsize=8.0, fontweight="bold", color=PALETTE["black"],
+            arrowprops=dict(arrowstyle="->", color=PALETTE["grey"], lw=1.0),
             bbox=dict(boxstyle="round,pad=0.25", fc="#F8F9FA", ec="#CCCCCC"),
         )
-    ax_freq.set_ylabel("Fréquence annualisée (%)\n[Sinistres / Exposition]")
-    ax_freq.set_title("A. Fréquence empirique par tranche d'âge et par année (IC exact de Poisson Garwood à 95 %)")
+    ax_freq.set_ylabel("Fréquence annualisée (%)")
+    ax_freq.set_title("A. Fréquence empirique par tranche d'âge et année (encodage redondant couleur/marqueur/trait)")
     ax_freq.legend(title="admi_risk_year", loc="upper right", ncol=len(years))
     plt.setp(ax_freq.get_xticklabels(), visible=False)
     sns.despine(ax=ax_freq)
 
     ax_exp.set_xticks(x)
-    ax_exp.set_xticklabels(age_labels, rotation=0)
+    ax_exp.set_xticklabels(age_labels)
     ax_exp.set_xlabel("Tranche d'âge du conducteur principal (driv_m_age, années)")
-    ax_exp.set_ylabel("Exposition acquise\n(Années-Police)")
-    ax_exp.set_title("B. Volume d'exposition au risque (poids d'offset) par tranche d'âge et année")
+    ax_exp.set_ylabel("Exposition acquise (AP)")
+    ax_exp.set_title("B. Volume d'exposition au risque aligné par année")
     sns.despine(ax=ax_exp)
 
-    save_figure(fig, os.path.join(out_dir, "fig3_eda_profil_age_exposition.png"))
+    out_p = Path(out_dir) / "fig03_eda_profil_age_exposition.png"
+    save_figure(fig, str(out_p))
+    return out_p
 
 
-def plot_fig4_correlations(train_ds: PolicyDataset, df: pd.DataFrame, out_dir: str) -> None:
-    """Grille 1x2 de colinéarité pondérée par l'exposition sur données écrêtées : Spearman et V de Cramér."""
-    fig, (ax_spear, ax_cat) = plt.subplots(1, 2, figsize=(16.0, 7.2))
-    plt.subplots_adjust(wspace=0.34)
+def _cluster_order(sim_mat: pd.DataFrame) -> list[str]:
+    vals = np.nan_to_num(sim_mat.to_numpy(dtype=np.float64), nan=0.0)
+    dist = np.clip(1.0 - np.abs(vals), 0.0, 1.0)
+    np.fill_diagonal(dist, 0.0)
+    dist = 0.5 * (dist + dist.T)
+    if dist.shape[0] <= 2:
+        return list(sim_mat.index)
+    link = sch.linkage(ssd.squareform(dist, checks=False), method="average")
+    return [list(sim_mat.index)[i] for i in sch.leaves_list(link)]
 
-    # Prétraitement homogène (écrêtement quantiles véhicule) avant les deux matrices d'association
-    clipped_ds = QuantileClipper().fit(train_ds).transform_dataset(train_ds)
+
+def plot_fig4_correlations(
+    train_ds: PolicyDataset,
+    df: pd.DataFrame,
+    out_dir: str | Path,
+    clipped_ds: PolicyDataset | None = None,
+) -> Path:
+    """Grille 1x2 de colinéarité pondérée par l'exposition, réordonnée par clustering hiérarchique."""
+    fig, (ax_spear, ax_cat) = plt.subplots(1, 2, figsize=(16.2, 7.2))
+    plt.subplots_adjust(wspace=0.36)
+
+    ds_use = clipped_ds if clipped_ds is not None else QuantileClipper().fit(train_ds).transform_dataset(train_ds)
 
     num_cols = [c for c in DEFAULT_NUMERICAL_FEATURES if c != "veh_years_claim_free" and c in df.columns]
-    spearman_res = compute_spearman_matrix(clipped_ds, columns=num_cols, weights="exposure")
-    spearman_corr = pd.DataFrame(spearman_res.matrix, index=spearman_res.feature_names, columns=spearman_res.feature_names)
-    mask_num = np.triu(np.ones_like(spearman_corr, dtype=bool), k=1)
+    sp_res = compute_spearman_matrix(ds_use, columns=num_cols, weights="exposure")
+    sp_df = pd.DataFrame(sp_res.matrix, index=sp_res.feature_names, columns=sp_res.feature_names)
+    sp_ord = _cluster_order(sp_df)
+    sp_df = sp_df.loc[sp_ord, sp_ord]
+    mask_sp = np.triu(np.ones_like(sp_df, dtype=bool), k=1)
 
     sns.heatmap(
-        spearman_corr, mask=mask_num, cmap="RdBu_r", vmin=-1.0, vmax=1.0, center=0.0,
+        sp_df, mask=mask_sp, cmap="RdBu_r", vmin=-1.0, vmax=1.0, center=0.0,
         annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 8.5},
         cbar_kws={"label": "rho de Spearman", "shrink": 0.80}, ax=ax_spear,
     )
-    ax_spear.set_title("A. Spearman (rho_S), pondéré par l'exposition\n[Variables numériques écrêtées — colinéarité monotone]")
+    ax_spear.set_title("A. Spearman pondéré (clustering hiérarchique)\n[hors veh_years_claim_free : 71,2 % NA]")
     ax_spear.set_xticklabels(ax_spear.get_xticklabels(), rotation=35, ha="right")
     ax_spear.set_yticklabels(ax_spear.get_yticklabels(), rotation=0)
 
     flag_cols = [c for c in ("flg_missing_ycf", "flg_driv_m_age", "flg_veh_age") if c in df.columns]
-    cramer_res = compute_cramers_v_matrix(
-        clipped_ds,
-        n_bins=5,
-        extra_arrays={c: df[c].to_numpy() for c in flag_cols},
-        weights="exposure",
+    cr_res = compute_cramers_v_matrix(
+        ds_use, n_bins=5, extra_arrays={c: df[c].to_numpy() for c in flag_cols}, weights="exposure",
     )
-    cramer_labels = [f"{name}_bin" if name in DEFAULT_CRAMERS_NUMERIC_FEATURES else name for name in cramer_res.feature_names]
-    cramer_mat = pd.DataFrame(cramer_res.matrix, index=cramer_labels, columns=cramer_labels)
-    mask_cat = np.triu(np.ones_like(cramer_mat, dtype=bool), k=1)
+    cr_labels = [f"{name}_bin" if name in DEFAULT_CRAMERS_NUMERIC_FEATURES else name for name in cr_res.feature_names]
+    cr_df = pd.DataFrame(cr_res.matrix, index=cr_labels, columns=cr_labels)
+    cr_ord = _cluster_order(cr_df)
+    cr_df = cr_df.loc[cr_ord, cr_ord]
+    mask_cr = np.triu(np.ones_like(cr_df, dtype=bool), k=1)
 
     sns.heatmap(
-        cramer_mat, mask=mask_cat, cmap="YlGnBu", vmin=0.0, vmax=1.0,
+        cr_df, mask=mask_cr, cmap="YlGnBu", vmin=0.0, vmax=1.0,
         annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 7.5},
         cbar_kws={"label": "V de Cramér pondéré", "shrink": 0.80}, ax=ax_cat,
     )
-    ax_cat.set_title("B. V de Cramér, pondéré par l'exposition\n[Catégorielles, année, indicatrices + continues en 5 quantiles]")
+    ax_cat.set_title("B. V de Cramér pondéré (regroupé par blocs de dépendance)\n[Catégorielles, année, indicatrices + continues en 5 quantiles]")
     ax_cat.set_xticklabels(ax_cat.get_xticklabels(), rotation=35, ha="right")
     ax_cat.set_yticklabels(ax_cat.get_yticklabels(), rotation=0)
 
-    save_figure(fig, os.path.join(out_dir, "fig4_eda_colinearite_spearman_cramer.png"))
+    out_p = Path(out_dir) / "fig04_eda_colinearite_spearman_cramer.png"
+    save_figure(fig, str(out_p))
+    return out_p
