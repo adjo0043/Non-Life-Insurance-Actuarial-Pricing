@@ -1,4 +1,4 @@
-"""Assemblage tarifaire final MD + BI, validation hors pli (Gini, Lift, périls séparés vs fusionnés) et export game.
+"""Assemblage tarifaire final MD + BI, validation hors pli (équilibre, périls séparés vs fusionnés) et export game.
 
 Conserve par défaut les deux périls ``MD`` et ``BI`` selon la formule de la Slide 25 :
     pi(X_i) = E[N_{i,MD} | X_i] * E[S_{i,MD} | X_i] + E[N_{i,BI} | X_i] * E[S_{i,BI} | X_i],
@@ -15,12 +15,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
@@ -47,7 +42,6 @@ from _common import _transformers, apply_transformers, outputs_root, save_table 
 PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
 N_SPLITS = 5
 CV_SEED = 42
-BLUE, ORANGE, GREEN, GREY, GRID = "#1b365d", "#d55e00", "#009e73", "#8c8c8c", "#e6e6e6"
 
 
 def _default_freq_spec(peril: str) -> GLMSpec:
@@ -142,69 +136,6 @@ def _oof_pure_premium(
     return oof_freq, oof_sev, oof_freq * oof_sev
 
 
-def normalized_gini(observed_loss: np.ndarray, predicted_loss: np.ndarray, exposure: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
-    """Calcule l'indice de Gini normalisé et la courbe de Lorenz ordonnée selon le taux annuel prédit."""
-    loss = np.asarray(observed_loss, dtype=np.float64)
-    pred = np.asarray(predicted_loss, dtype=np.float64)
-    expo = np.maximum(np.asarray(exposure, dtype=np.float64), 1e-12)
-    rate = pred / expo
-
-    def _raw_gini(score: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
-        order = np.argsort(score, kind="mergesort")
-        cum_e = np.concatenate([[0.0], np.cumsum(expo[order]) / float(np.sum(expo))])
-        tot_l = max(float(np.sum(loss)), 1e-12)
-        cum_l = np.concatenate([[0.0], np.cumsum(loss[order]) / tot_l])
-        area = float(np.trapezoid(cum_l, cum_e)) if hasattr(np, "trapezoid") else float(np.trapz(cum_l, cum_e))
-        return 1.0 - 2.0 * area, cum_e, cum_l
-
-    g_model, cx, cy = _raw_gini(rate)
-    g_oracle, _, _ = _raw_gini(loss / expo)
-    norm_g = g_model / max(g_oracle, 1e-12)
-    return float(norm_g), cx, cy
-
-
-def pure_premium_lift_table(
-    observed_loss: np.ndarray,
-    predicted_loss: np.ndarray,
-    exposure: np.ndarray,
-    *,
-    n_bins: int = 10,
-) -> pd.DataFrame:
-    """Construit la table de lift en déciles d'exposition selon le taux annuel prédit."""
-    loss = np.asarray(observed_loss, dtype=np.float64)
-    pred = np.asarray(predicted_loss, dtype=np.float64)
-    expo = np.maximum(np.asarray(exposure, dtype=np.float64), 1e-12)
-    rate = pred / expo
-
-    order = np.argsort(rate, kind="mergesort")
-    cum_e = np.cumsum(expo[order]) / float(np.sum(expo))
-    bins_sorted = np.clip(np.floor(cum_e * n_bins).astype(np.int64), 0, n_bins - 1)
-    bins = np.empty_like(bins_sorted)
-    bins[order] = bins_sorted
-
-    rows: list[dict[str, Any]] = []
-    for b in range(n_bins):
-        m = bins == b
-        if not bool(np.any(m)):
-            continue
-        e_sum = float(np.sum(expo[m]))
-        obs_sum = float(np.sum(loss[m]))
-        prd_sum = float(np.sum(pred[m]))
-        rows.append(
-            {
-                "decile": b + 1,
-                "n_polices": int(np.sum(m)),
-                "exposition": e_sum,
-                "charge_observee": obs_sum,
-                "charge_predite": prd_sum,
-                "prime_pure_obs_annuelle": obs_sum / e_sum,
-                "prime_pure_pred_annuelle": prd_sum / e_sum,
-                "oe_ratio": obs_sum / max(prd_sum, 1e-12),
-            }
-        )
-    return pd.DataFrame(rows)
-
-
 def _pooled_perils_dataset(ds: PolicyDataset) -> PolicyDataset:
     """Construit une vue où les sinistres MD et BI sont fusionnés en une seule cible (benchmark PDF Q2)."""
     n_tot = np.asarray(ds.column_array("claim_number_md"), dtype=np.float64) + np.asarray(
@@ -216,44 +147,6 @@ def _pooled_perils_dataset(ds: PolicyDataset) -> PolicyDataset:
     out = ds._with_col_overrides({"claim_number": n_tot, "claim_amount": c_tot})
     out._positive_claim_indices = None
     return out
-
-
-def plot_lorenz_and_lift(
-    cx_sep: np.ndarray,
-    cy_sep: np.ndarray,
-    gini_sep: float,
-    cx_pool: np.ndarray,
-    cy_pool: np.ndarray,
-    gini_pool: float,
-    lift_df: pd.DataFrame,
-    outdir: Path,
-) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.4))
-    ax1.plot([0, 1], [0, 1], "--", color=GREY, lw=1.0, label="Tarif uniforme")
-    ax1.plot(cx_sep, cy_sep, color=BLUE, lw=2.0, label=f"MD + BI séparés (Gini norm. = {gini_sep:.3f})")
-    ax1.plot(cx_pool, cy_pool, color=ORANGE, ls=":", lw=1.8, label=f"Périls fusionnés (Gini norm. = {gini_pool:.3f})")
-    ax1.set_xlabel("Part cumulée de l'exposition (triée par prime pure prédite croissante)")
-    ax1.set_ylabel("Part cumulée de la charge totale observée (MD + BI)")
-    ax1.set_title("(a) Courbe de Lorenz ordonnée hors pli", loc="left", fontsize=10)
-    ax1.legend(frameon=False, fontsize=8.5, loc="upper left")
-    ax1.grid(color=GRID, lw=0.8)
-    ax1.spines[["top", "right"]].set_visible(False)
-
-    x = lift_df["decile"].to_numpy()
-    ax2.plot(x, lift_df["prime_pure_obs_annuelle"], "o-", color=BLUE, lw=1.9, label="Observé (OOF)")
-    ax2.plot(x, lift_df["prime_pure_pred_annuelle"], "s--", color=ORANGE, lw=1.7, label="Prédit MD + BI (OOF)")
-    ax2.set_xticks(x)
-    ax2.set_xlabel("Décile d'exposition (risque prédit croissant)")
-    ax2.set_ylabel("Prime pure annuelle moyenne (€ / AP)")
-    ax2.set_title("(b) Courbe de lift par décile (MD + BI)", loc="left", fontsize=10)
-    ax2.legend(frameon=False, fontsize=8.5, loc="upper left")
-    ax2.grid(color=GRID, lw=0.8)
-    ax2.spines[["top", "right"]].set_visible(False)
-
-    fig.suptitle("Validation économique hors pli (5-CV) du tarif technique complet (MD + BI)", x=0.01, ha="left", fontsize=11)
-    fig.tight_layout()
-    fig.savefig(outdir / "fig_tariff_lorenz_and_lift.png", dpi=150)
-    plt.close(fig)
 
 
 def _fit_single_peril_engine(
@@ -294,7 +187,7 @@ def main() -> None:
         default="total",
         help="Périmètre de la colonne technical_premium exportée (défaut : total = MD + BI)",
     )
-    parser.add_argument("--no-plots", action="store_true")
+    parser.add_argument("--no-plots", action="store_true", help="sans effet (conservé pour compatibilité : le script ne trace plus de figure)")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -310,7 +203,6 @@ def main() -> None:
 
     train_raw, game_raw = PolicyDataset.from_csv_file(csv_path).split_by_purpose()
     n_train = train_raw.size()
-    expo_train = np.asarray(train_raw.column_array("admi_risk_exposure"), dtype=np.float64)
     loss_md_obs = np.asarray(train_raw.column_array("claim_amount_md"), dtype=np.float64)
     loss_bi_obs = np.asarray(train_raw.column_array("claim_amount_bi"), dtype=np.float64)
     loss_tot_obs = loss_md_obs + loss_bi_obs
@@ -339,9 +231,6 @@ def main() -> None:
 
     assert game_prepared_md is not None
     oof_tot_sep = peril_oof["md"][2] + peril_oof["bi"][2]
-    gini_sep, cx_sep, cy_sep = normalized_gini(loss_tot_obs, oof_tot_sep, expo_train)
-    gini_md, _, _ = normalized_gini(loss_md_obs, peril_oof["md"][2], expo_train)
-    gini_bi, _, _ = normalized_gini(loss_bi_obs, peril_oof["bi"][2], expo_train)
 
     # 2. Benchmark PDF Q2 : modèle unique sur périls fusionnés dès l'entrée (N_MD+N_BI, C_MD+C_BI)
     ds_pool = _pooled_perils_dataset(train_raw)
@@ -350,7 +239,6 @@ def main() -> None:
     s_pool, _ = _resolve_severity_model("md", root, "glm")
     _, _, oof_pp_pool = _oof_pure_premium(f_pool, s_pool, folds_pool, n_train)
     oof_pp_pool *= float(np.sum(loss_tot_obs) / max(float(np.sum(oof_pp_pool)), 1e-12))
-    gini_pool, cx_pool, cy_pool = normalized_gini(loss_tot_obs, oof_pp_pool, expo_train)
 
     split_vs_pool = pd.DataFrame(
         [
@@ -360,9 +248,6 @@ def main() -> None:
                 "charge_totale_pred_oof_eur": float(np.sum(oof_tot_sep)),
                 "calibration_md": peril_oof["md"][3],
                 "calibration_bi": peril_oof["bi"][3],
-                "gini_normalise_total": gini_sep,
-                "gini_normalise_md": gini_md,
-                "gini_normalise_bi": gini_bi,
                 "rmse_contrat_eur": float(np.sqrt(np.mean((loss_tot_obs - oof_tot_sep) ** 2))),
             },
             {
@@ -371,24 +256,11 @@ def main() -> None:
                 "charge_totale_pred_oof_eur": float(np.sum(oof_pp_pool)),
                 "calibration_md": float("nan"),
                 "calibration_bi": float("nan"),
-                "gini_normalise_total": gini_pool,
-                "gini_normalise_md": float("nan"),
-                "gini_normalise_bi": float("nan"),
                 "rmse_contrat_eur": float(np.sqrt(np.mean((loss_tot_obs - oof_pp_pool) ** 2))),
             },
         ]
     )
     save_table(outdir, "tariff_peril_split_vs_pooled", split_vs_pool, show=True)
-
-    lift_tot = pure_premium_lift_table(loss_tot_obs, oof_tot_sep, expo_train, n_bins=10)
-    lift_md = pure_premium_lift_table(loss_md_obs, peril_oof["md"][2], expo_train, n_bins=10)
-    lift_bi = pure_premium_lift_table(loss_bi_obs, peril_oof["bi"][2], expo_train, n_bins=10)
-    save_table(outdir, "tariff_oof_lift_total", lift_tot, show=True)
-    save_table(outdir, "tariff_oof_lift_md", lift_md)
-    save_table(outdir, "tariff_oof_lift_bi", lift_bi)
-
-    if not args.no_plots:
-        plot_lorenz_and_lift(cx_sep, cy_sep, gini_sep, cx_pool, cy_pool, gini_pool, lift_tot, outdir)
 
     # 3. Assemblage final MultiPerilTariffEngine (MD + BI conservés) et export sur les 42 573 polices de game
     multi_engine = MultiPerilTariffEngine(

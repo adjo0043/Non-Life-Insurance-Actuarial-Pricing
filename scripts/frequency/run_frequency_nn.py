@@ -10,7 +10,7 @@ centrées-réduites. Modèle retenu selon la règle de parcimonie à un écart-t
 comparaison appariée au GLM sélectionné, trajectoires d'apprentissage, dépendances partielles et
 prédictions game. Chaque réglage est mis en cache : une exécution interrompue reprend où elle s'est arrêtée.
 
-Sorties par péril : nn_<péril>_grid_cv.csv, nn_<péril>_calibration_oof.csv,
+Sorties par péril : nn_<péril>_grid_cv.csv,
 game_predictions_nn_<péril>.csv et figures fig_nn_<péril>_*.png ; summary_nn.csv pour l'ensemble des périls.
 """
 
@@ -208,7 +208,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     glm, glm_cv = glm_benchmark(data, outdir)
     nn = model.fit(data.prepared)
     diag = nn.diagnostics_summary()
-    row, calibration = assess(f"NN_{peril}", cv, oof, data, glm_cv)
+    row = assess(f"NN_{peril}", cv, oof, data, glm_cv)
     row |= {
         "layers": best["layers"],
         "l2": l2,
@@ -224,7 +224,6 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
         "bic": diag["bic"],
         "median_best_epoch": float(np.median(diag["best_epochs"])),
     }
-    save_table(outdir, f"nn_{peril}_calibration_oof", calibration, show=True)
     write_game_predictions(nn, data, outdir, "nn")
     plot_paths(data, nn, outdir)
     plot_partial_dependence(nn, glm, data, outdir / f"fig_nn_{peril}_partial_dependence.png", "Réseau de neurones")

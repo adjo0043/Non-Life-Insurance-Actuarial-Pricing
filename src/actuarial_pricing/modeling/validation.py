@@ -23,7 +23,6 @@ __all__ = [
     "cross_validate_frequency_with_oof",
     "cross_validate_model",
     "fold_deviance_totals",
-    "oof_calibration_table",
     "oof_deviance_by_year",
     "oof_exposure_table",
     "out_of_fold_predictions",
@@ -515,87 +514,6 @@ def oof_deviance_by_year(dataset: PolicyDataset, oof_predictions: np.ndarray) ->
         mask = years == yr
         out[yr] = float(_poisson_deviance(y[mask], preds[mask]))
     return out
-
-
-def oof_calibration_table(
-    dataset: PolicyDataset,
-    oof_predictions: np.ndarray,
-    n_bins: int = 10,
-) -> pd.DataFrame:
-    """Construit la table d'équilibre hors pli globale et par tranches de fréquence annuelle prédite.
-
-    Args:
-        dataset: Jeu de données d'entraînement non vide.
-        oof_predictions: Prédictions hors pli du nombre de sinistres alignées sur ``dataset``.
-        n_bins: Nombre de tranches quantiles de fréquence annuelle prédite (>= 1).
-
-    Returns:
-        DataFrame contenant par tranche et au total : ``bin``, ``n_policies``, ``exposure``,
-        ``observed_claims``, ``expected_claims``, ``observed_frequency``, ``expected_frequency``
-        et ``oe_ratio``.
-
-    Raises:
-        TypeError: Si ``dataset`` ou ``n_bins`` n'a pas le type attendu.
-        EmptyDatasetError: Si ``dataset`` est vide.
-        ValueError: Si ``n_bins < 1`` ou si ``oof_predictions`` est invalide.
-    """
-    if not isinstance(dataset, PolicyDataset):
-        raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
-    if dataset.size() == 0:
-        raise EmptyDatasetError("Cannot build OOF calibration table on an empty PolicyDataset.")
-    if not _is_int(n_bins) or n_bins < 1:
-        raise ValueError(f"n_bins must be an int >= 1, got {n_bins!r}")
-    preds = np.asarray(oof_predictions, dtype=np.float64)
-    if preds.shape != (dataset.size(),):
-        raise ValueError(f"oof_predictions must have shape ({dataset.size()},), got {preds.shape}")
-    if not bool(np.all(np.isfinite(preds)) and np.all(preds > 0.0)):
-        raise ValueError("oof_predictions must contain finite strictly positive values")
-
-    y = np.asarray(dataset.column_array("claim_number"), dtype=np.float64)
-    expo = np.asarray(dataset.column_array("admi_risk_exposure"), dtype=np.float64)
-    annual_freq = preds / np.maximum(expo, 1e-12)
-    q_bins = min(int(n_bins), dataset.size())
-    if q_bins <= 1 or float(np.ptp(annual_freq)) == 0.0:
-        bin_codes = np.zeros(dataset.size(), dtype=np.int64)
-    else:
-        codes = pd.qcut(annual_freq, q=q_bins, labels=False, duplicates="drop")
-        bin_codes = np.asarray(codes, dtype=np.int64)
-
-    rows: list[dict[str, object]] = []
-    for b in sorted(set(int(v) for v in bin_codes.tolist())):
-        m = bin_codes == b
-        n_pol = int(np.sum(m))
-        e_sum = float(np.sum(expo[m]))
-        obs_sum = float(np.sum(y[m]))
-        exp_sum = float(np.sum(preds[m]))
-        rows.append(
-            {
-                "bin": str(b + 1),
-                "n_policies": n_pol,
-                "exposure": e_sum,
-                "observed_claims": obs_sum,
-                "expected_claims": exp_sum,
-                "observed_frequency": obs_sum / max(e_sum, 1e-12),
-                "expected_frequency": exp_sum / max(e_sum, 1e-12),
-                "oe_ratio": obs_sum / max(exp_sum, 1e-12),
-            }
-        )
-    tot_expo = float(np.sum(expo))
-    tot_obs = float(np.sum(y))
-    tot_exp = float(np.sum(preds))
-    rows.append(
-        {
-            "bin": "Total",
-            "n_policies": int(dataset.size()),
-            "exposure": tot_expo,
-            "observed_claims": tot_obs,
-            "expected_claims": tot_exp,
-            "observed_frequency": tot_obs / max(tot_expo, 1e-12),
-            "expected_frequency": tot_exp / max(tot_expo, 1e-12),
-            "oe_ratio": tot_obs / max(tot_exp, 1e-12),
-        }
-    )
-    return pd.DataFrame(rows)
 
 
 def _poisson_deviance_terms(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:

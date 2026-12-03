@@ -4,21 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Mapping, Sequence
-from types import MappingProxyType
+from collections.abc import Sequence
 from typing import Any, Final, Optional
 
 import numpy as np
 import pandas as pd
 
 from actuarial_pricing.domain.dataset import PolicyDataset
-from actuarial_pricing.modeling.base import CATEGORICAL_FEATURES
 
 YEAR_COLUMN: Final[str] = "admi_risk_year"
 _MISSING_LEVEL: Final[str] = "Missing"
-# Paramètre de la loi a priori Gamma(gamma, gamma) qui rapproche la fréquence d'une modalité peu
-# exposée de la fréquence du portefeuille (une seule étape, valeur 1).
-_CATEGORY_PRIOR_GAMMA: Final[float] = 1.0
+# Valeur manquante structurelle : l'âge du conducteur secondaire n'existe pas sans conducteur secondaire
+# (driv_y_add_flg = 0). Une sentinelle hors du domaine laisse l'arbre isoler ces polices en une coupure,
+# au lieu de les confondre avec les conducteurs de l'âge médian.
+STRUCTURAL_MISSING: Final[frozenset[str]] = frozenset({"driv_y_age"})
+MISSING_SENTINEL: Final[float] = 999.0
 
 
 class _PoissonDevianceScorer:
@@ -116,14 +116,15 @@ def category_labels(dataset: PolicyDataset, col: str) -> np.ndarray:
     return labels_uniq[inv]
 
 
-def category_frequencies(labels: np.ndarray, counts: np.ndarray, volumes: np.ndarray) -> tuple[dict[str, float], float]:
-    """Calcule la fréquence lissée de chaque modalité et la fréquence du portefeuille."""
-    c0 = float(counts.sum() / volumes.sum())
-    codes, inverse = np.unique(labels, return_inverse=True)
-    n_lvl = np.bincount(inverse, weights=counts, minlength=codes.size)
-    w_lvl = np.bincount(inverse, weights=volumes, minlength=codes.size)
-    smoothed = (_CATEGORY_PRIOR_GAMMA + n_lvl) / (_CATEGORY_PRIOR_GAMMA / c0 + w_lvl)
-    return {str(k): float(v) for k, v in zip(codes.tolist(), smoothed.tolist())}, c0
+def level_label(value: Any) -> str:
+    """Libellé d'une modalité passée en valeur (1.0 -> "1", NaN -> "Missing")."""
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+        v = float(value)
+        if math.isnan(v):
+            return _MISSING_LEVEL
+        if v.is_integer():
+            return str(int(v))
+    return str(value)
 
 
 def ids_digest(dataset: PolicyDataset) -> str:
@@ -133,9 +134,11 @@ def ids_digest(dataset: PolicyDataset) -> str:
 
 
 class TreeFeatureMixin:
-    """Encodage des variables et dépendance partielle partagés par les modèles d'arbres de fréquence.
+    """Volume et dépendance partielle partagés par les modèles d'arbres de fréquence.
 
-    La classe qui l'utilise doit fournir _require_fitted() et _unit_frequency(x).
+    La classe qui l'utilise doit fournir _require_fitted(), _encode(dataset, schema, fitting=...) et
+    _unit_frequency(x) ; son schéma appris contient columns, category_codes (modalité -> valeur encodée)
+    et category_defaults (valeur d'une modalité rare ou inconnue).
     """
 
     @property
@@ -147,60 +150,14 @@ class TreeFeatureMixin:
         """Renvoie le volume de chaque police : exposition fois prédiction du modèle de base."""
         return np.exp(np.asarray(self._total_log_offset(dataset), dtype=np.float64))
 
-    def _learn_schema(self, dataset: PolicyDataset, counts: np.ndarray, volumes: np.ndarray) -> dict[str, Any]:
-        """Fige sur l'échantillon d'ajustement l'encodage de chaque colonne."""
-        columns = [f for f in self._features if f != YEAR_COLUMN]
-        years = np.unique(dataset.column_array(YEAR_COLUMN))
-        if (self._include_risk_year or YEAR_COLUMN in self._features) and years.size > 1:
-            columns.append(YEAR_COLUMN)
-        codes: dict[str, Mapping[str, float]] = {}
-        defaults: dict[str, float] = {}
-        medians: dict[str, float] = {}
-        for col in columns:
-            if col in CATEGORICAL_FEATURES:
-                freq, c0 = category_frequencies(category_labels(dataset, col), counts, volumes)
-                codes[col], defaults[col] = MappingProxyType(freq), c0
-            elif col != YEAR_COLUMN:
-                arr = np.asarray(dataset.column_array(col), dtype=np.float64)
-                medians[col] = float(np.nanmedian(arr)) if np.isfinite(arr).any() else 0.0
-        return {"columns": tuple(columns), "category_codes": MappingProxyType(codes), "category_defaults": MappingProxyType(defaults), "medians": MappingProxyType(medians)}
-
-    def _encode(self, dataset: PolicyDataset, schema: Mapping[str, Any], *, fitting: bool) -> np.ndarray:
-        """Construit la matrice des variables selon le schéma appris."""
-        out = np.empty((dataset.size(), len(schema["columns"])), dtype=np.float32)
-        for j, col in enumerate(schema["columns"]):
-            if col == YEAR_COLUMN:
-                out[:, j] = self._effective_risk_years(dataset, fitting=fitting)
-            elif col in schema["category_codes"]:
-                code, default = schema["category_codes"][col], schema["category_defaults"][col]
-                arr = dataset.column_array(col)
-                uniq, inv = np.unique(arr, return_inverse=True)
-                if col == "driv_y_add_flg":
-                    labels_u = [
-                        _MISSING_LEVEL if math.isnan(float(v)) else ("1" if float(v) == 1.0 else "0")
-                        for v in uniq.tolist()
-                    ]
-                elif arr.dtype.kind == "U":
-                    labels_u = [str(v) for v in uniq.tolist()]
-                else:
-                    labels_u = [
-                        _MISSING_LEVEL if math.isnan(float(v)) else str(int(v))
-                        for v in uniq.tolist()
-                    ]
-                lut = np.array([code.get(lbl, default) for lbl in labels_u], dtype=np.float32)
-                out[:, j] = lut[inv]
-            else:
-                arr = np.asarray(dataset.column_array(col), dtype=np.float64)
-                out[:, j] = np.where(np.isfinite(arr), arr, schema["medians"][col])
-        return out
-
     def partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, *, max_rows: int = 20000, random_state: int = 0) -> pd.DataFrame:
         """Calcule la dépendance partielle de la fréquence annuelle à une variable.
 
         Args:
             dataset: Polices sur lesquelles on moyenne les autres variables.
             feature: Variable étudiée.
-            grid: Valeurs (ou modalités) à évaluer ; toutes les valeurs observées par défaut.
+            grid: Valeurs (ou modalités) à évaluer ; toutes les valeurs observées par défaut (sans la
+                sentinelle d'une valeur manquante structurelle ; NaN la désigne).
             max_rows: Nombre maximal de polices tirées pour la moyenne.
             random_state: Graine du tirage des polices.
 
@@ -219,11 +176,20 @@ class TreeFeatureMixin:
         if x.shape[0] > max_rows:
             x = x[np.random.default_rng(random_state).choice(x.shape[0], size=max_rows, replace=False)]
         code = be["category_codes"].get(feature)
+        structural = feature in STRUCTURAL_MISSING
         if grid is None:
-            grid = sorted(code) if code is not None else np.unique(x[:, j]).tolist()
+            if code is not None:
+                grid = sorted(code)
+            else:
+                observed = np.unique(x[:, j])
+                grid = (observed[observed != MISSING_SENTINEL] if structural else observed).tolist()
         rows = []
         for value in grid:
             xg = x.copy()
-            xg[:, j] = code.get(str(value), be["category_defaults"][feature]) if code is not None else float(value)
+            if code is not None:
+                xg[:, j] = code.get(level_label(value), be["category_defaults"][feature])
+            else:
+                v = float(value)
+                xg[:, j] = MISSING_SENTINEL if structural and not math.isfinite(v) else v
             rows.append({"value": value, "annual_frequency": float(self._unit_frequency(xg).mean())})
         return pd.DataFrame(rows)

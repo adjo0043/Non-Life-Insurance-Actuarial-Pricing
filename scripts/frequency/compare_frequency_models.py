@@ -1,4 +1,4 @@
-"""Comparaison uniformisée des modèles de fréquence (GLM, GAM, RF, GBM, NN) par péril.
+"""Comparaison uniformisée des modèles de fréquence (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril.
 
 Usage :
     python scripts/frequency/compare_frequency_models.py -i Data/sample_auto_ulb.csv -o outputs/frequence_comparaison
@@ -19,7 +19,9 @@ game_predictions_*.csv) et génère pour chaque péril :
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import os
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -42,6 +44,7 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.modeling.base import FrequencyModel  # noqa: E402
+from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency._tree_features import mean_poisson_deviance  # noqa: E402
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel  # noqa: E402
@@ -51,7 +54,6 @@ from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir  # noqa: 
 from actuarial_pricing.modeling.validation import (  # noqa: E402
     CrossValidationReport,
     fold_deviance_totals,
-    oof_calibration_table,
     oof_exposure_table,
     out_of_time_validation,
     paired_fold_comparison,
@@ -73,10 +75,11 @@ from _common import (  # noqa: E402
     selected_glm,
 )
 
-MODEL_ORDER: tuple[str, ...] = ("GLM", "GAM", "RF", "GBM", "NN")
+MODEL_ORDER: tuple[str, ...] = ("GLM", "GAM", "GLM+GBM", "RF", "GBM", "NN")
 MODEL_DIRS: dict[str, str] = {
     "GLM": "frequence_glm",
     "GAM": "frequence_gam",
+    "GLM+GBM": "frequence_boosted_glm",
     "RF": "frequence_rf",
     "GBM": "frequence_gbm",
     "NN": "frequence_nn",
@@ -84,14 +87,22 @@ MODEL_DIRS: dict[str, str] = {
 MODEL_STYLE: dict[str, dict[str, Any]] = {
     "GLM": {"color": "#1b365d", "ls": "-", "marker": "s", "lw": 1.8},
     "GAM": {"color": "#56b4e9", "ls": "--", "marker": "^", "lw": 1.8},
+    "GLM+GBM": {"color": "#e69f00", "ls": "--", "marker": "o", "lw": 1.8},
     "RF": {"color": "#009e73", "ls": "-.", "marker": "D", "lw": 1.6},
     "GBM": {"color": "#d55e00", "ls": ":", "marker": "v", "lw": 2.0},
     "NN": {"color": "#cc79a7", "ls": "-", "marker": "P", "lw": 1.5},
 }
+# Nom de fichier (game_predictions_<tag>_<péril>.csv) et clé du cache hors pli quand ils diffèrent du nom affiché.
+FILE_TAGS: dict[str, str] = {"GLM+GBM": "boosted_glm"}
+CACHE_NAMES: dict[str, str] = {"GLM+GBM": "BoostedGLM"}
 INK, GREY, GRID, EXPO_BAR = "#191919", "#7a7a7a", "#e6e6e6", "#d9d9d9"
 
 # Hyperparamètres constants repris des scripts individuels (pour garantir la correspondance du cache OOF).
-_GBM_DEFAULTS = dict(n_estimators=5000, subsample=0.5, validation_fraction=0.2, n_iter_no_change=400)
+# Valeurs de repli du GBM quand une colonne manque dans summary_gbm.csv (constantes de run_frequency_gbm.py).
+_GBM_DEFAULTS: dict[str, Any] = dict(learning_rate=0.02, subsample=0.5, colsample_bytree=0.75, geo_granularity="province_region",
+                                     n_jobs=max(1, os.cpu_count() or 1))
+# Le nombre de fils d'exécution ne change pas le modèle : il reste hors de la clé du cache.
+_GBM_IGNORED = frozenset({"n_jobs"})
 _NN_COMMON = dict(
     activation="tanh",
     numeric_scaling="standard",
@@ -100,7 +111,7 @@ _NN_COMMON = dict(
     patience=20,
     min_category_exposure=1000.0,
 )
-_RF_IGNORED = frozenset({"compute_oob"})
+_RF_IGNORED = frozenset({"compute_oob", "n_jobs"})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -184,7 +195,71 @@ def _read_summary_row(root: Path, subdir: str, filename: str, peril: str) -> pd.
     return None if sub.empty else sub.iloc[0]
 
 
-def _load_models(peril: str, root: Path, seed: int, gbm_backend: str) -> dict[str, tuple[FrequencyModel, dict[str, Any]]]:
+def _summary_value(row: pd.Series, column: str, cast: Any, default: Any) -> Any:
+    """Valeur d'une colonne de synthèse convertie par ``cast``, ou ``default`` si elle manque (ancien fichier)."""
+    if column in row.index and pd.notna(row[column]) and str(row[column]).strip() != "":
+        return cast(row[column])
+    return default
+
+
+def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFrequencyModel:
+    """Reconstruit le GBM retenu par ``run_frequency_gbm.py`` avec tous ses hyperparamètres (cache OOF identique).
+
+    Les colonnes absentes d'un ancien ``summary_gbm.csv`` prennent les valeurs par défaut du script actuel ;
+    la validation croisée est alors recalculée au lieu d'être relue dans le cache.
+    """
+    monotone = _summary_value(row, "monotone_constraints", lambda v: json.loads(str(v)), {})
+    engine = backend or _summary_value(row, "backend", str, "lightgbm")
+    return GBMFrequencyModel(
+        PHASE,
+        ML_FEATURES,
+        n_estimators=_summary_value(row, "n_trees", lambda v: int(float(v)), 1000),
+        learning_rate=_summary_value(row, "learning_rate", float, _GBM_DEFAULTS["learning_rate"]),
+        interaction_depth=int(row["interaction_depth"]),
+        min_child_samples=int(row["min_leaf"]),
+        subsample=_summary_value(row, "subsample", float, _GBM_DEFAULTS["subsample"]),
+        colsample_bytree=_summary_value(row, "colsample_bytree", float, _GBM_DEFAULTS["colsample_bytree"]),
+        min_sum_hessian_in_leaf=_summary_value(row, "min_sum_hessian_in_leaf", float, 5.0),
+        reg_lambda=_summary_value(row, "reg_lambda", float, 10.0),
+        validation_fraction=None,
+        monotone_constraints=monotone or None,
+        geo_granularity=_summary_value(row, "geo_granularity", str, _GBM_DEFAULTS["geo_granularity"]),
+        min_category_exposure=_summary_value(row, "min_category_exposure", float, 1000.0),
+        random_state=seed,
+        n_jobs=_GBM_DEFAULTS["n_jobs"],
+        include_risk_year=True,
+        backend=engine,  # type: ignore[arg-type]
+    )
+
+
+def _as_bool(value: Any) -> bool:
+    """Booléen relu dans un fichier de synthèse (True, "True", 1...)."""
+    return str(value).strip().lower() in ("true", "1", "1.0", "vrai")
+
+
+def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str | None) -> BoostedGLMFrequencyModel:
+    """Reconstruit le GLM boosté retenu par ``run_frequency_boosted_glm.py`` (cache OOF identique)."""
+    return BoostedGLMFrequencyModel(
+        glm,
+        ML_FEATURES,
+        n_estimators=_summary_value(row, "n_trees", lambda v: int(float(v)), 0),
+        learning_rate=_summary_value(row, "learning_rate", float, 0.02),
+        interaction_depth=int(row["interaction_depth"]),
+        min_child_samples=int(row["min_leaf"]),
+        subsample=_summary_value(row, "subsample", float, 0.5),
+        colsample_bytree=_summary_value(row, "colsample_bytree", float, 0.75),
+        min_sum_hessian_in_leaf=_summary_value(row, "min_sum_hessian_in_leaf", float, 5.0),
+        reg_lambda=_summary_value(row, "reg_lambda", float, 10.0),
+        geo_granularity=_summary_value(row, "geo_granularity", str, "province_region"),
+        min_category_exposure=_summary_value(row, "min_category_exposure", float, 1000.0),
+        random_state=seed,
+        n_jobs=_GBM_DEFAULTS["n_jobs"],
+        include_risk_year=True,
+        backend=backend or _summary_value(row, "backend", str, "lightgbm"),
+    )
+
+
+def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> dict[str, tuple[FrequencyModel, dict[str, Any]]]:
     """Reconstruit les modèles retenus par les scripts individuels pour un péril.
 
     Returns:
@@ -194,17 +269,36 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str) -> dict[st
     glm = selected_glm(peril, root)
     models["GLM"] = (glm, {})
 
-    if (root / MODEL_DIRS["GAM"] / "summary_gam.csv").exists():
-        models["GAM"] = (PoissonGAMFrequencyModel.from_glm(glm), {})
+    gam_row = _read_summary_row(root, MODEL_DIRS["GAM"], "summary_gam.csv", peril)
+    if gam_row is not None:
+        models["GAM"] = (PoissonGAMFrequencyModel.from_glm(
+            glm,
+            criterion=_summary_value(gam_row, "criterion", str, "ubre"),
+            gamma=_summary_value(gam_row, "gamma", float, 1.5),
+            n_basis=_summary_value(gam_row, "n_basis", lambda v: int(float(v)), 12),
+            knots=_summary_value(gam_row, "knots", str, "hybrid"),
+            interaction_smooths=_summary_value(gam_row, "interaction_smooths", _as_bool, False),
+        ), {})
+
+    bglm_row = _read_summary_row(root, MODEL_DIRS["GLM+GBM"], "summary_boosted_glm.csv", peril)
+    if bglm_row is not None:
+        models["GLM+GBM"] = (_boosted_glm_from_summary(glm, bglm_row, seed, gbm_backend), {"ignore_hyperparams": _GBM_IGNORED})
 
     rf_row = _read_summary_row(root, MODEL_DIRS["RF"], "summary_rf.csv", peril)
     if rf_row is not None:
+        # Tailles de feuille des plis de validation croisée (réduites par cv_leaf_scale, Slide 46).
+        scale = _summary_value(rf_row, "cv_leaf_scale", float, 1.0)
         rf = PoissonRandomForestFrequencyModel(
             PHASE,
             ML_FEATURES,
             n_estimators=int(rf_row["n_trees"]),
             max_features=int(rf_row["mtry"]),
-            min_samples_leaf=int(rf_row["nodesize"]),
+            min_samples_leaf=_summary_value(rf_row, "nodesize_cv", lambda v: int(float(v)), int(rf_row["nodesize"])),
+            min_leaf_exposure=scale * _summary_value(rf_row, "min_leaf_exposure", float, 50.0),
+            leaf_prior_gamma=_summary_value(rf_row, "leaf_prior_gamma", float, 1.0),
+            geo_granularity=_summary_value(rf_row, "geo_granularity", str, "province_region"),
+            min_category_exposure=_summary_value(rf_row, "min_category_exposure", float, 1000.0),
+            cat_smooth=_summary_value(rf_row, "cat_smooth", float, 50.0),
             compute_oob=False,
             random_state=seed,
             include_risk_year=True,
@@ -213,18 +307,7 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str) -> dict[st
 
     gbm_row = _read_summary_row(root, MODEL_DIRS["GBM"], "summary_gbm.csv", peril)
     if gbm_row is not None:
-        gbm = GBMFrequencyModel(
-            PHASE,
-            ML_FEATURES,
-            learning_rate=float(gbm_row["learning_rate"]),
-            interaction_depth=int(gbm_row["interaction_depth"]),
-            min_child_samples=int(gbm_row["min_leaf"]),
-            random_state=seed,
-            include_risk_year=True,
-            backend=gbm_backend,  # type: ignore[arg-type]
-            **_GBM_DEFAULTS,
-        )
-        models["GBM"] = (gbm, {})
+        models["GBM"] = (_gbm_from_summary(gbm_row, seed, gbm_backend), {"ignore_hyperparams": _GBM_IGNORED})
 
     nn_row = _read_summary_row(root, MODEL_DIRS["NN"], "summary_nn.csv", peril)
     if nn_row is not None:
@@ -265,7 +348,7 @@ def _load_game_predictions(peril: str, root: Path, names: Sequence[str]) -> dict
     ref_ids: np.ndarray | None = None
     col = f"frequency_{peril}"
     for name in names:
-        path = root / MODEL_DIRS[name] / f"game_predictions_{name.lower()}_{peril}.csv"
+        path = root / MODEL_DIRS[name] / f"game_predictions_{FILE_TAGS.get(name, name.lower())}_{peril}.csv"
         if not path.exists():
             continue
         df = pd.read_csv(path, sep=";", encoding="utf-8").sort_values("id")
@@ -409,72 +492,40 @@ def plot_fig1_predictive(
 
 def plot_fig2_calibration(
     tag: str,
-    calibrations: Mapping[str, pd.DataFrame],
     exposures: Mapping[str, pd.DataFrame],
     balances: Mapping[str, float],
     outdir: Path,
 ) -> None:
-    """Figure 2 : calibration hors pli par classe de risque (1xM) et par durée d'exposition."""
-    names = list(calibrations)
+    """Figure 2 : rapport observé / attendu hors pli par durée d'exposition (test de l'offset log(e)).
+
+    La légende rappelle l'équilibre global hors pli de chaque modèle (somme observée / somme prédite).
+    """
+    names = list(exposures)
     m = len(names)
-    fig = plt.figure(figsize=(max(11.5, 2.5 * m), 6.6))
-    gs = GridSpec(2, m, height_ratios=[1.25, 1.0], hspace=0.45, wspace=0.14, figure=fig)
-
-    top_axes: list[plt.Axes] = []
-    ymin_t, ymax_t = 0.85, 1.15
-    for idx, name in enumerate(names):
-        ax = fig.add_subplot(gs[0, idx], sharey=top_axes[0] if top_axes else None)
-        top_axes.append(ax)
-        cal = calibrations[name]
-        cal = cal[cal["bin"].astype(str) != "Total"]
-        e = np.maximum(cal["expected_claims"].to_numpy(dtype=float), 1e-9)
-        oe = np.maximum(cal["oe_ratio"].to_numpy(dtype=float), 1e-4)
-        half = 1.96 / np.sqrt(e)
-        low = np.maximum(oe - half, 0.25)
-        high = oe + half
-        ymin_t = min(ymin_t, float(np.min(low)) * 0.94)
-        ymax_t = max(ymax_t, float(np.max(high)) * 1.06)
-        x = np.arange(1, len(cal) + 1)
-        st = MODEL_STYLE[name]
-        ax.errorbar(x, oe, yerr=[oe - low, high - oe], fmt=st["marker"], color=st["color"], ms=5, lw=1.3, capsize=2.5)
-        ax.axhline(1.0, color=GREY, lw=0.9)
-        max_gap = 100.0 * float(np.max(np.abs(oe - 1.0)))
-        ax.set_title(f"{name}\nEq. {balances[name]:.3f} | max {max_gap:.1f} %".replace(".", ","), fontsize=9, loc="left")
-        ax.set_xticks(x)
-        ax.set_xlabel("Classe prédite", fontsize=8.5)
-        ax.grid(axis="y", color=GRID, lw=0.8)
-        ax.spines[["top", "right"]].set_visible(False)
-        if idx > 0:
-            plt.setp(ax.get_yticklabels(), visible=False)
-
-    top_axes[0].set_ylim(max(0.3, ymin_t), min(2.5, ymax_t))
-    plain_log_axis(top_axes[0])
-    top_axes[0].set_ylabel("Ratio Observé / Attendu (O/E)")
-
-    # Rangée inférieure : ratio O/E par durée d'exposition
-    ax_bot = fig.add_subplot(gs[1, :])
+    fig, ax = plt.subplots(figsize=(max(9.5, 1.6 * m + 6.0), 4.2))
     bands = list(exposures[names[0]]["band"])
     base_x = np.arange(len(bands), dtype=float)
-    offsets = np.linspace(-0.24, 0.24, m) if m > 1 else np.array([0.0])
-    ymin_b, ymax_b = 0.85, 1.15
+    offsets = np.linspace(-0.26, 0.26, m) if m > 1 else np.array([0.0])
+    ymin, ymax = 0.85, 1.15
     for off, name in zip(offsets, names):
         df = exposures[name].set_index("band").reindex(bands)
         oe = np.maximum(df["oe_ratio"].to_numpy(dtype=float), 1e-4)
-        ymin_b = min(ymin_b, float(np.nanmin(oe)) * 0.92)
-        ymax_b = max(ymax_b, float(np.nanmax(oe)) * 1.08)
+        ymin = min(ymin, float(np.nanmin(oe)) * 0.92)
+        ymax = max(ymax, float(np.nanmax(oe)) * 1.08)
         st = MODEL_STYLE[name]
-        ax_bot.plot(base_x + off, oe, marker=st["marker"], ls="none", ms=6.5, color=st["color"], label=name)
-    ax_bot.axhline(1.0, color=GREY, lw=0.9)
-    ax_bot.set_xticks(base_x, bands, fontsize=9)
-    ax_bot.set_ylim(max(0.3, ymin_b), min(2.5, ymax_b))
-    plain_log_axis(ax_bot)
-    ax_bot.set_ylabel("Ratio O/E (échelle log)")
-    ax_bot.set_title("Calibration hors pli selon la durée d'exposition (test de l'offset)", loc="left", fontsize=10)
-    ax_bot.grid(axis="y", color=GRID, lw=0.8)
-    ax_bot.spines[["top", "right"]].set_visible(False)
-    ax_bot.legend(ncol=m, frameon=False, fontsize=8.5, loc="upper right")
-
-    fig.suptitle(f"{tag} — Calibration hors pli (OOF) : classes de risque et durée d'exposition", x=0.01, ha="left", fontsize=11.5)
+        ax.plot(base_x + off, oe, marker=st["marker"], ls="none", ms=6.5, color=st["color"],
+                label=f"{name} (équilibre {balances[name]:.3f})".replace(".", ","))
+    ax.axhline(1.0, color=GREY, lw=0.9)
+    ax.set_xticks(base_x, bands, fontsize=9)
+    ax.set_ylim(max(0.3, ymin), min(2.5, ymax))
+    plain_log_axis(ax)
+    ax.set_ylabel("Ratio O/E (échelle log)")
+    ax.set_xlabel("Durée d'exposition")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(ncol=min(m, 3), frameon=False, fontsize=8.5, loc="upper right")
+    ax.set_title(f"{tag} — Observé / attendu hors pli (OOF) selon la durée d'exposition (test de l'offset)", loc="left", fontsize=11)
+    fig.tight_layout()
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_02_calibration.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -655,23 +706,22 @@ def plot_fig5_game(
     game_preds: Mapping[str, np.ndarray],
     outdir: Path,
 ) -> None:
-    """Figure 5 : distribution des fréquences prédites sur ``game`` et écarts relatifs vs GLM."""
+    """Figure 5 : distribution des fréquences annuelles prédites sur ``game`` (moyenne, écart-type, P99)."""
     if not game_preds:
         return
     names = [n for n in MODEL_ORDER if n in game_preds]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.5))
-
-    # (a) Densités des fréquences annuelles prédites sur game
+    fig, ax1 = plt.subplots(figsize=(8.4, 4.5))
     upper = max(float(np.quantile(arr, 0.995)) for arr in game_preds.values())
     grid = np.linspace(0.0, upper * 1.05, 300)
-    stats_lines: list[str] = ["Modèle | moy. | σ | P99"]
+    width = max(len(n) for n in names)
+    stats_lines: list[str] = [f"{'Modèle':<{width}} | moy. | σ | P99"]
     for name in names:
         arr = game_preds[name]
         st = MODEL_STYLE[name]
         if float(np.std(arr)) > 1e-12:
             kde = scipy.stats.gaussian_kde(arr)
             ax1.plot(grid, kde(grid), color=st["color"], ls=st["ls"], lw=st["lw"], label=name)
-        stats_lines.append(f"{name:3s} | {np.mean(arr):.4f} | {np.std(arr):.4f} | {np.quantile(arr, 0.99):.4f}".replace(".", ","))
+        stats_lines.append(f"{name:<{width}} | {np.mean(arr):.4f} | {np.std(arr):.4f} | {np.quantile(arr, 0.99):.4f}".replace(".", ","))
     if "GLM" in game_preds:
         ax1.axvline(float(np.mean(game_preds["GLM"])), color=INK, lw=1.0, ls="--", label="Moyenne GLM")
     ax1.text(0.98, 0.96, "\n".join(stats_lines), transform=ax1.transAxes, ha="right", va="top", fontsize=7.6,
@@ -680,38 +730,10 @@ def plot_fig5_game(
     ax1.set_ylim(0.0, None)
     ax1.set_xlabel("Fréquence annuelle prédite (exposition = 1)")
     ax1.set_ylabel("Densité")
-    ax1.set_title("(a) Distribution des prédictions sur game", loc="left", fontsize=10)
     ax1.grid(color=GRID, lw=0.8)
     ax1.spines[["top", "right"]].set_visible(False)
     ax1.legend(frameon=False, fontsize=8, loc="center right")
-
-    # (b) Écart relatif vs GLM
-    if "GLM" in game_preds:
-        glm_rate = np.maximum(game_preds["GLM"], 1e-12)
-        bins = np.linspace(-35.0, 35.0, 43)
-        for name in names:
-            if name == "GLM":
-                continue
-            rel = 100.0 * (game_preds[name] / glm_rate - 1.0)
-            share_gt20 = 100.0 * float(np.mean(np.abs(rel) > 20.0))
-            clipped = np.clip(rel, -35.0, 35.0)
-            weights = np.full(clipped.size, 100.0 / clipped.size)
-            st = MODEL_STYLE[name]
-            ax2.hist(clipped, bins=bins, weights=weights, histtype="step", color=st["color"], ls=st["ls"], lw=st["lw"],
-                     label=f"{name} (|Δ|>20 % : {share_gt20:.1f} %)".replace(".", ","))
-        ax2.axvline(0.0, color=INK, lw=1.0, ls="--")
-        ax2.axvline(-20.0, color=GREY, lw=0.8, ls=":")
-        ax2.axvline(20.0, color=GREY, lw=0.8, ls=":")
-        ax2.set_xlim(-35.0, 35.0)
-        ax2.set_ylim(0.0, None)
-        ax2.set_xlabel("Variation relative par rapport au GLM (%) — bornée à ±35 %")
-        ax2.set_ylabel("Part des polices (%)")
-        ax2.set_title("(b) Transferts relatifs face au GLM sur game", loc="left", fontsize=10)
-        ax2.grid(color=GRID, lw=0.8)
-        ax2.spines[["top", "right"]].set_visible(False)
-        ax2.legend(frameon=False, fontsize=8, loc="upper right")
-
-    fig.suptitle(f"{tag} — Prédictions de fréquence annuelle sur game (exercices observés 2021–2024) et transferts", x=0.01, ha="left", fontsize=11.5)
+    ax1.set_title(f"{tag} — Fréquences annuelles prédites sur game (exercices observés 2021–2024)", loc="left", fontsize=11)
     fig.tight_layout()
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_05_game.png", dpi=150)
     plt.close(fig)
@@ -739,23 +761,19 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
     cvs: dict[str, CrossValidationReport] = {}
     oofs: dict[str, np.ndarray] = {}
     fold_totals: dict[str, np.ndarray] = {}
-    calibrations: dict[str, pd.DataFrame] = {}
     exposures: dict[str, pd.DataFrame] = {}
     balances: dict[str, float] = {}
-    n_bins = 10 if peril == "md" else 5
 
     for name, (model, cache_kwargs) in models.items():
-        cv, oof, _ = cross_validate(model, data, cache_dir, cache_key(name, peril), **cache_kwargs)
+        cv, oof, _ = cross_validate(model, data, cache_dir, cache_key(CACHE_NAMES.get(name, name), peril), **cache_kwargs)
         cvs[name] = cv
         oofs[name] = oof
         fold_totals[name] = np.asarray(cv.fold_scores, dtype=np.float64) * n_valid
-        calibrations[name] = oof_calibration_table(data.train, oof, n_bins=n_bins)
         exposures[name] = oof_exposure_table(data.train, oof)
         balances[name] = float(y.sum() / oof.sum())
 
     best_name = min(names, key=lambda n: float(fold_totals[n].sum()))
     game_preds = _load_game_predictions(peril, root, names)
-    glm_game = np.maximum(game_preds["GLM"], 1e-12) if "GLM" in game_preds else None
 
     rows: list[dict[str, Any]] = []
     fold_deltas_vs_glm: dict[str, np.ndarray] = {}
@@ -763,8 +781,6 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
         vs_glm = paired_fold_comparison(fold_totals[name], fold_totals["GLM"])
         vs_best = paired_fold_comparison(fold_totals[name], fold_totals[best_name])
         fold_deltas_vs_glm[name] = fold_totals[name] - fold_totals["GLM"]
-        cal = calibrations[name]
-        gaps = cal.loc[cal["bin"].astype(str) != "Total", "oe_ratio"].to_numpy(dtype=float) - 1.0
         oof_total = float(fold_totals[name].sum())
         row: dict[str, Any] = {
             "peril": peril,
@@ -782,13 +798,10 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
             "et_vs_meilleur": vs_best.std_error,
             "dans_1_et_meilleur": bool(vs_best.delta <= vs_best.tolerance),
             "equilibre_oof": balances[name],
-            "ecart_calibration_max": float(np.max(np.abs(gaps))),
         }
         if name in game_preds:
             g = game_preds[name]
             row |= {"game_mean": float(np.mean(g)), "game_std": float(np.std(g)), "game_p99": float(np.quantile(g, 0.99))}
-            if glm_game is not None:
-                row["game_pct_gt_20pct_vs_glm"] = 100.0 * float(np.mean(np.abs(g / glm_game - 1.0) > 0.20))
         if args.with_oot:
             oot = out_of_time_validation(models[name][0], data.train, _transformers())
             row |= {f"oot_{k}": v for k, v in oot.items()}
@@ -799,7 +812,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
 
     # Figures 1, 2, 3 et 5 (sans réentraînement)
     plot_fig1_predictive(data.tag, summary, fold_deltas_vs_glm, outdir)
-    plot_fig2_calibration(data.tag, calibrations, exposures, balances, outdir)
+    plot_fig2_calibration(data.tag, exposures, balances, outdir)
     plot_fig3_local_oof(data, oofs, outdir)
     plot_fig5_game(data.tag, game_preds, outdir)
 
@@ -827,7 +840,8 @@ def main() -> None:
     parser.add_argument("--outdir", "-o", default="outputs/frequence_comparaison", help="dossier des figures et tableaux comparatifs")
     parser.add_argument("--perils", nargs="+", choices=PERILS, default=list(PERILS))
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--gbm-backend", choices=("sklearn", "lightgbm"), default="sklearn")
+    parser.add_argument("--gbm-backend", choices=("sklearn", "lightgbm"), default=None,
+                        help="moteur du GBM (défaut : celui de summary_gbm.csv)")
     parser.add_argument("--perm-repeats", type=int, default=3, help="répétitions de la permutation par variable")
     parser.add_argument("--fast", action="store_true", help="génère les figures 1, 2, 3 et 5 depuis le cache sans réajuster les modèles")
     parser.add_argument("--with-oot", action="store_true", help="ajoute la validation hors temps (out-of-time) pour tous les modèles")

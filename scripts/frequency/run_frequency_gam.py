@@ -2,14 +2,19 @@
 
 Usage :
     python scripts/frequency/run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam [--perils md bi]
+        [--gamma 1.5] [--no-interaction-smooths]
 
 Le GAM reprend la spécification ``glm_<péril>_spec.json`` écrite par run_frequency_glm.py (facteurs,
-géographie, fusions de modalités, interactions) et remplace chaque forme continue par une pente plus une
-spline pénalisée dont le lissage est choisi par GCV. L'écart apparié au GLM mesure donc l'apport du seul
-lissage.
+géographie, fusions de modalités, interactions) et remplace chaque forme continue par sa pente (en ``u =
+log(x + shift)`` si le GLM l'a retenue en ``log``) plus une spline pénalisée sur des nœuds hybrides
+(quantiles d'exposition et équidistants, bornés aux quantiles 1 % et 99 %) dont le lissage est choisi par
+UBRE (gamma = 1,5). À lissage infini, le GAM retombe sur le GLM : l'écart apparié au GLM mesure donc
+l'apport du seul lissage. Si la spécification contient une interaction continue x continue, un lissage
+produit tensoriel ti(x_a, x_b) n'est retenu que s'il améliore le GAM additif de plus d'une erreur-type
+appariée sur les 5 plis.
 
 Sorties par péril : gam_<péril>_smooths.csv, gam_<péril>_coefficients.csv, gam_<péril>_effects.csv,
-gam_<péril>_calibration_oof.csv, game_predictions_gam_<péril>.csv, fig_gam_<péril>_effects.png ;
+game_predictions_gam_<péril>.csv, fig_gam_<péril>_effects.png ;
 summary_gam.csv pour l'ensemble des périls.
 """
 
@@ -35,6 +40,7 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir  # noqa: E402
+from actuarial_pricing.modeling.validation import paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     BLUE,
     GREY,
@@ -45,6 +51,7 @@ from _common import (  # noqa: E402
     assess,
     cache_key,
     cross_validate,
+    exposure_hist_bins,
     glm_benchmark,
     load_perils,
     plain_log_axis,
@@ -56,7 +63,8 @@ from _common import (  # noqa: E402
 def effects(gam: PoissonGAMFrequencyModel, glm: PoissonGLMFrequencyModel) -> pd.DataFrame:
     """Effet de chaque variable lissée dans le GAM et dans le GLM, à la même référence (médiane)."""
     frames = []
-    for v in gam.smooth_summary()["variable"]:
+    summary = gam.smooth_summary()
+    for v in summary.loc[summary["kind"] == "s", "variable"]:
         eff = gam.smooth_effect(v)
         glm_eff = glm.continuous_effect(v, eff["x"].to_numpy())
         frames.append(eff.assign(variable=v, glm_relativity=glm_eff["relativity"].to_numpy(), glm_form=glm.spec.term(v).form))
@@ -88,7 +96,7 @@ def plot_effects(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
         ax.spines[["top", "right"]].set_visible(False)
         x = np.asarray(data.prepared.column_array(var), dtype=np.float64)
         ok = np.isfinite(x)
-        axh.hist(x[ok], bins=40, weights=expo[ok], color=GREY)
+        axh.hist(x[ok], bins=exposure_hist_bins(x[ok]), weights=expo[ok], color=GREY)
         axh.set_yticks([])
         axh.spines[["top", "right", "left"]].set_visible(False)
     axes[0, 0].set_ylabel("Relativité (échelle log)")
@@ -99,22 +107,45 @@ def plot_effects(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
     plt.close(fig)
 
 
-def run_peril(data: PerilData, outdir: Path) -> dict:
-    """Validation croisée, ajustement, diagnostics et prédictions game du GAM d'un péril."""
+def has_interaction_smooth(gam: PoissonGAMFrequencyModel) -> bool:
+    """Vrai si la spécification contient une interaction entre deux variables lissées."""
+    smooth = set(gam.smooth_variables)
+    return any(a in smooth and b in smooth for a, b in gam.spec.interactions)
+
+
+def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
+    """Validation croisée, choix du lissage d'interaction, ajustement, diagnostics et prédictions game du GAM d'un péril."""
     start, peril = time.time(), data.peril
+    cache_dir = resolve_oof_cache_dir(outdir)
     glm, glm_cv = glm_benchmark(data, outdir)
-    gam = PoissonGAMFrequencyModel.from_glm(glm)
+    gam = PoissonGAMFrequencyModel.from_glm(glm, gamma=args.gamma)
     print(f"[{data.tag}] GAM : {glm.spec.describe()} ; variables lissées : {', '.join(gam.smooth_variables) or 'aucune'}", flush=True)
-    cv, oof, _ = cross_validate(gam, data, resolve_oof_cache_dir(outdir), cache_key("GAM", peril))
+    cv, oof, _ = cross_validate(gam, data, cache_dir, cache_key("GAM", peril))
+    n_valid = np.array([len(idx) for _, _, idx in data.folds], dtype=np.float64)
+    ti_row: dict = {"ti_ecart_vs_additif": float("nan"), "ti_et_vs_additif": float("nan"), "ti_plis_gagnes": float("nan")}
+    if not args.no_interaction_smooths and has_interaction_smooth(gam):
+        gam_ti = PoissonGAMFrequencyModel.from_glm(glm, gamma=args.gamma, interaction_smooths=True)
+        cv_ti, oof_ti, _ = cross_validate(gam_ti, data, cache_dir, cache_key("GAM", peril))
+        pair = paired_fold_comparison(np.asarray(cv_ti.fold_scores) * n_valid, np.asarray(cv.fold_scores) * n_valid,
+                                      min_tolerance=0.0, n_std_errors=1.0)
+        ti_row = {"ti_ecart_vs_additif": pair.delta, "ti_et_vs_additif": pair.std_error, "ti_plis_gagnes": pair.folds_won}
+        # Le lissage d'interaction ajoute des paramètres : il doit améliorer le GAM additif de plus d'une erreur-type.
+        keep = pair.delta < -pair.tolerance
+        print(f"[{data.tag}] ti(x_a, x_b) : écart apparié {pair.delta:+.2f} (ET {pair.std_error:.2f}, {pair.folds_won}/5 plis) -> "
+              f"{'retenu' if keep else 'écarté'}", flush=True)
+        if keep:
+            gam, cv, oof = gam_ti, cv_ti, oof_ti
     fitted = gam.fit(data.prepared)
-    row, calibration = assess(gam.name, cv, oof, data, glm_cv)
+    row = assess(gam.name, cv, oof, data, glm_cv)
     stats = fitted.diagnostics_summary()
     row |= {k: stats[k] for k in ("edf_total", "deviance", "aic", "bic", "phi_pearson", "converged")}
+    hp = gam.hyperparameters
+    row |= {"criterion": hp["criterion"], "gamma": hp["gamma"], "n_basis": hp["n_basis"], "knots": hp["knots"],
+            "interaction_smooths": bool(hp["interaction_smooths"]), **ti_row}
     save_table(outdir, f"gam_{peril}_smooths", fitted.smooth_summary(), show=True)
     save_table(outdir, f"gam_{peril}_coefficients", fitted.coefficient_table())
     table = effects(fitted, glm)
     save_table(outdir, f"gam_{peril}_effects", table)
-    save_table(outdir, f"gam_{peril}_calibration_oof", calibration, show=True)
     write_game_predictions(fitted, data, outdir, "gam")
     plot_effects(data, table, outdir)
     print(f"[{data.tag}] terminé en {time.time() - start:.0f} s.", flush=True)
@@ -129,11 +160,13 @@ def main() -> None:
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/frequence_gam")
     parser.add_argument("--perils", nargs="+", choices=PERILS, default=list(PERILS))
+    parser.add_argument("--gamma", type=float, default=1.5, help="facteur de parcimonie du critère UBRE (>= 1)")
+    parser.add_argument("--no-interaction-smooths", action="store_true", help="n'essaie pas les lissages ti(x_a, x_b)")
     args = parser.parse_args()
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     data = load_perils(args.input, args.perils)
-    rows = [run_peril(data[p], outdir) for p in args.perils]
+    rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_gam", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
 

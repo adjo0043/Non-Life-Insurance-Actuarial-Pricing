@@ -23,7 +23,7 @@ Le pipeline de tarification suit cinq étapes successives :
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
    - **Étudiant 1 (Fréquence MD et BI)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (ou en régresseur libre pour le GLM avec `exposure_treatment="free"`) : Baseline, GLM, GAM, Forêt aléatoire, GBM et Réseau de neurones.
    - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number` (Baseline fonctionnel ; cinq familles à compléter).
-   - Évaluation hors échantillon par validation croisée (`prepare_cv_folds`, `cross_validate_model`, `cross_validate_frequency_with_oof`, `oof_deviance_by_year`, `oof_calibration_table`) avec mise en cache disque des scores et prédictions hors pli dans `.cache_oof/` (`modeling/oof_cache.py`).
+   - Évaluation hors échantillon par validation croisée (`prepare_cv_folds`, `cross_validate_model`, `cross_validate_frequency_with_oof`, `oof_deviance_by_year`, `oof_exposure_table`, `paired_fold_comparison`) avec mise en cache disque des scores et prédictions hors pli dans `.cache_oof/` (`modeling/oof_cache.py`).
 5. **Calcul de la prime pure et de la prime technique (`pricing/tariff.py`)** :
    - Assemblage des prédictions de fréquence et de sévérité dans `TechnicalTariffEngine` selon la formule `prime_pure = frequence * severite` (avec prise en charge optionnelle d'une couche de grands sinistres et d'un facteur de calibration global).
 
@@ -48,16 +48,17 @@ src/actuarial_pricing/
 ├── modeling/                     # Modélisation de la fréquence et de la sévérité
 │   ├── __init__.py
 │   ├── base.py                   # ActuarialModel, FrequencyModel, SeverityModel et phases
-│   ├── validation.py             # Validation croisée étanche, OOF et métriques par année/décile
+│   ├── validation.py             # Validation croisée étanche, OOF, comparaison appariée et équilibre par durée d'exposition
 │   ├── oof_cache.py              # Cache disque SHA-256 des scores CV et prédictions OOF (.cache_oof/)
 │   ├── frequency/                # Dossier Étudiant 1 : Modèles de fréquence
 │   │   ├── __init__.py
 │   │   ├── _glm_design.py        # Matrice de design GLM, groupes de modalités et tranches numériques
 │   │   ├── _glm_fitting.py       # Estimation IRLS/L-BFGS-B, AICc, tests emboîtés et résidus
-│   │   ├── _tree_features.py     # Encodage et dépendance partielle communs aux modèles d'arbres
+│   │   ├── _tree_features.py     # Volume, sentinelle d'absence structurelle et dépendance partielle des modèles d'arbres
 │   │   ├── baseline.py           # BaselineExposureFrequencyModel (fonctionnel)
 │   │   ├── glm.py                # PoissonGLMFrequencyModel (fonctionnel)
 │   │   ├── gam.py                # PoissonGAMFrequencyModel / GAMFrequencyModel (fonctionnel)
+│   │   ├── boosted_glm.py        # BoostedGLMFrequencyModel : GLM en offset + GBM (fonctionnel)
 │   │   ├── random_forest.py      # PoissonRandomForestFrequencyModel / RandomForestFrequencyModel (fonctionnel)
 │   │   ├── gbm.py                # GBMFrequencyModel (fonctionnel)
 │   │   └── neural_network.py     # PoissonNeuralNetworkFrequencyModel / NeuralNetworkFrequencyModel / NeuralNetFrequencyModel (fonctionnel)
@@ -189,6 +190,7 @@ Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement 
 | **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **GAM** | `gam.py` (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **GLM boosté** | `boosted_glm.py` (`BoostedGLMFrequencyModel`) | — | Fonctionnel (Fréquence) |
 | **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Réseau de neurones** | `neural_network.py` (`PoissonNeuralNetworkFrequencyModel` / `NeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 
@@ -210,21 +212,27 @@ Implémente un modèle linéaire généralisé de Poisson / Quasi-Poisson à lie
 #### 4.4.2 GAM de Fréquence (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`, `gam.py`)
 Sous-classe de `PoissonGLMFrequencyModel` (avec `_SUPPORTS_FREE_EXPOSURE = False`) combinant une partie paramétrique GLM et des splines cubiques B-splines pénalisées :
 - **Termes lisses (`SmoothTerm`)** : par défaut `DEFAULT_SMOOTH_TERMS` (`driv_m_age`, `veh_age`, `cont_seniority`), avec degré et ordre des différences configurables et interaction conditionnelle optionnelle `by=` ; contrainte d'orthogonalité par espace nul (`_constraint_null_space`) afin de séparer la pente linéaire de la composante non linéaire.
-- **Estimation et lissage** : ajustement PIRLS par décomposition de Cholesky et sélection des paramètres de lissage `log10_lambdas` par validation croisée généralisée (`GCV`), suivie d'un recalibrage par `balance_factor`.
+- **Estimation et lissage** : ajustement PIRLS par décomposition de Cholesky et sélection des paramètres de lissage `log10_lambdas` par le critère UBRE `RSS + 2 gamma edf` (`gamma = 1,5` ; `criterion="gcv"` reste possible), suivie d'un recalibrage par `balance_factor`.
 - **Diagnostics** : `smooth_summary()`, `smooth_effect(term, grid, reference, use_quasipoisson)`, `relativity_table()`, `diagnostics_summary()` (`edf_total`, `aic`, `aicc`, `bic`, `gcv`, `phi_pearson`), et refus explicite de `compare_nested()` (les modèles à splines pénalisées se comparent par AIC/CV).
 
 #### 4.4.3 Forêt Aléatoire de Fréquence (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`, `random_forest.py`, `_tree_features.py`)
-Ensemble d'arbres `DecisionTreeRegressor(criterion="poisson")` sur des tirages bootstrap uniformes des polices d'entraînement :
-- **Encodage et volume (`_tree_features.py`)** : chaque arbre est ajusté sur les fréquences observées `claim_number / volume` pondérées par `volume = exp(total_log_offset)`, avec un encodage cible catégoriel lissé Gamma (`_CATEGORY_PRIOR_GAMMA = 1.0`) recalculé indépendamment sur chaque tirage bootstrap afin d'éviter toute fuite entre arbres.
-- **Équilibre et parallélisation** : multiplication par un `balance_factor` global, parallélisation `joblib` par threads, et calcul optionnel de l'erreur hors sac (`compute_oob`).
-- **Interprétation et diagnostics** : `oob_deviance_path(dataset)`, `permutation_importance(dataset)` (sur les observations hors sac de chaque arbre) et `partial_dependence(dataset, feature)` (hérité de `TreeFeatureMixin`).
+Ensemble d'arbres `DecisionTreeRegressor(criterion="poisson")` sur des tirages bootstrap uniformes des polices d'entraînement, ajustés sur `claim_number / volume` pondéré par `volume = exp(total_log_offset)` :
+- **Encodage sans fuite, une colonne par variable** : géographie ramenée à la région et à la province (`geo_granularity="province_region"`), modalités exposées moins de `min_category_exposure` regroupées dans `_RARE_OR_UNSEEN_`, puis chaque modalité remplacée par sa fréquence de crédibilité Poisson-Gamma (`cat_smooth`). Sur les polices d'ajustement, les variables d'au moins trois modalités reçoivent un encodage hors pli (5 plis) : l'ordre des modalités ne dépend jamais du sinistre de la police elle-même ; `predict()` utilise les tables de tout l'échantillon. L'absence structurelle de `driv_y_age` est codée par la sentinelle 999 (et non par l'âge médian).
+- **Feuilles** : volume minimal `min_leaf_exposure` (via `min_weight_fraction_leaf`) et fréquence a posteriori Poisson-Gamma de chaque feuille `(gamma + somme c y) / (gamma / lambda_b + somme c v)` avec `gamma = leaf_prior_gamma`.
+- **Équilibre et trajectoire** : `balance_factor` global calculé sur l'encodage de `predict()` et appliqué aussi à l'erreur hors sac ; `fit_tree_checkpoints(dataset, tree_counts)` et `predict_checkpoints(models, dataset)` figent et prédisent toute la trajectoire du nombre d'arbres en un seul ajustement.
+- **Interprétation et diagnostics** : `oob_deviance_path(dataset)`, `permutation_importance(dataset)` (sur les observations hors sac de chaque arbre) et `partial_dependence(dataset, feature)` (hérité de `TreeFeatureMixin`, sans la sentinelle dans la grille par défaut).
 
-#### 4.4.4 Gradient Boosting de Fréquence (`GBMFrequencyModel`, `gbm.py`, `_tree_features.py`)
-Boosting de Poisson à lien logarithmique sur arbres à profondeur contrôlée (`interaction_depth + 1` feuilles max, `min_child_samples`) :
-- **Apprentissage** : chaque arbre est ajusté sur les résidus bruts `y - mu` d'un sous-échantillon aléatoire (`subsample`) suivi de corrections de feuilles lissées Gamma (`_LEAF_PRIOR_GAMMA = 1.0`, pondérées par `learning_rate`), avec encodage catégoriel appris hors part de validation (`_stratified_holdout`) et arrêt anticipé (`validation_fraction`, `n_iter_no_change`).
+#### 4.4.4 Gradient Boosting de Fréquence (`GBMFrequencyModel`, `gbm.py`)
+Boosting de Poisson à lien logarithmique sur arbres à profondeur contrôlée (`interaction_depth + 1` feuilles max), deux moteurs (`backend="sklearn"` ou `"lightgbm"`) partageant le même schéma de variables :
+- **Schéma sans fuite** : géographie ramenée à la région (3 modalités) et à la province (11) belges (`geo_granularity="province_region"` par défaut ; `"region"`, `"all"` ou `"raw"` possibles), modalités peu exposées regroupées dans `_RARE_OR_UNSEEN_` (`min_category_exposure`, exposition seule) ; catégorielles natives régularisées (`cat_smooth`, `cat_l2`, `max_cat_to_onehot`) sous `lightgbm`, indicatrices sous `sklearn`, et encodage de crédibilité hors pli au-delà de 12 modalités sur les deux moteurs. Aucune modalité n'est remplacée par sa fréquence observée sur les polices qui font pousser les arbres. L'absence structurelle de `driv_y_age` reste distincte de tout âge (NaN natif ou sentinelle hors plage).
+- **Apprentissage** : `sklearn` ajuste chaque arbre au critère de Newton (réponse `(y - mu) / mu` pondérée par la hessienne `mu`) puis estime chaque feuille par a posteriori Poisson-Gamma (`reg_lambda`) ; `lightgbm` utilise `min_sum_hessian_in_leaf` et `lambda_l2` exprimés en sinistres attendus. Sous-échantillonnage des polices (`subsample`) et des variables (`colsample_bytree`), contraintes de monotonie (`monotone_constraints`, `var.monotone`) appliquées par bornes propagées sur les deux moteurs.
+- **Nombre d'arbres** : par défaut toutes les polices servent à l'apprentissage (`validation_fraction=None`) et `fit_tree_checkpoints(dataset, tree_counts)` fige la trajectoire à chaque point (modèles strictement équivalents à des `fit()` séparés) ; `predict_checkpoints(models, dataset)` prédit toute la trajectoire en un passage, ce qui permet de choisir `T` sur la courbe de déviance 5-CV avec la règle de parcimonie à une erreur-type. Une part tenue à l'écart avec arrêt anticipé (`validation_fraction`, `n_iter_no_change`) reste disponible.
 - **Équilibre et diagnostics** : multiplication par `balance_factor`, `deviance_path()`, `relative_influence()` et `partial_dependence(dataset, feature)`.
 
-#### 4.4.5 Réseau de Neurones de Fréquence (`PoissonNeuralNetworkFrequencyModel` / `NeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel`, `neural_network.py`)
+#### 4.4.5 GLM Boosté de Fréquence (`BoostedGLMFrequencyModel`, `boosted_glm.py`)
+`log mu = log e + eta_GLM(x) + f_GBM(x)` : le GLM sélectionné sert d'offset à un `GBMFrequencyModel` (`base_model`). Le GLM est passé non ajusté et réestimé à chaque `fit()`, donc dans chaque pli de validation croisée sur les seules polices d'apprentissage du pli. `n_estimators = 0` donne le GLM seul ; `fit_tree_checkpoints` / `predict_checkpoints` couvrent toute la trajectoire, 0 arbre compris. Les hyperparamètres (clé du cache hors pli) contiennent la spécification du GLM.
+
+#### 4.4.6 Réseau de Neurones de Fréquence (`PoissonNeuralNetworkFrequencyModel` / `NeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel`, `neural_network.py`)
 Perceptron multicouche de Poisson à lien logarithmique et offset `log(volume)` :
 - **Architecture et optimisation** : couches cachées configurables (`hidden_layers`), activations `"tanh"` ou `"sigmoid"`, optimiseurs `"adam"` ou `"momentum"` par mini-lots, pénalité `l2_penalty`, regroupement des modalités rares (`min_category_exposure`), initialisation de la couche de sortie `"random"` ou `"zero"` (départ exact depuis `base_model`), et moyennage d'un ensemble de `n_networks` réseaux (exécutés séquentiellement afin d'éviter les contentions OpenBLAS sous Windows).
 - **Optimisation et diagnostics** : méthode `fit_epoch_checkpoints(dataset, epochs_list)` produisant en une seule passe les modèles figés à plusieurs nombres d'époques (strictement équivalents à des `fit()` séparés), `diagnostics_summary()` (`n_weights`, `best_epochs`, `validation_mean_deviances`) et `partial_dependence(dataset, feature)`.
@@ -261,7 +269,7 @@ Le module `validation.py` formalise l'évaluation hors échantillon des modèles
   - `out_of_fold_predictions(...)` et `cross_validate_frequency_with_oof(...)` calculent en une seule passe par pli le rapport de validation croisée, les prédictions hors pli alignées sur le portefeuille et le vecteur `fold_id`.
 - **Contrôles de calibration et stabilité OOF** :
   - `oof_deviance_by_year(dataset, oof_predictions)` calcule la déviance de Poisson hors pli par exercice `admi_risk_year`.
-  - `oof_calibration_table(dataset, oof_predictions, n_bins=10)` construit la table d'équilibre hors pli (`observed_claims`, `expected_claims`, fréquences et ratio `oe_ratio`) par quantiles de fréquence annuelle prédite et au total.
+  - `oof_exposure_table(dataset, oof_predictions)` construit la table observé / attendu hors pli par classe de durée d'exposition (test de l'offset `log(exposition)`).
 
 ### 6.2 Cache Disque des Prédictions Hors Pli (`modeling/oof_cache.py`)
 
@@ -286,19 +294,14 @@ Pour accélérer la réexécution des scripts et partager les vecteurs OOF avec 
   - `run_severity_threshold.py` : analyse EVT complète du péril `TPL_MD` (excès moyen empirique, estimateur de Hill, stabilité des paramètres GPD et QQ-plot au seuil retenu).
 - **Scripts de fréquence (`scripts/frequency/`)** :
   - `_common.py` : constantes tarifaires partagées (`M_FINAL_FEATURES`, `RF_FEATURES`, `PDP_TERMS`), chaîne standard de transformateurs (`_transformers`) et lecture uniforme des grilles (`best_from_grid_csv`).
-  - `run_all_frequency.py` : orchestrateur exécutant séquentiellement les étapes du pipeline de fréquence (avec `--jobs`, `--skip-interpretation` et `--continue-on-error`) :
-    1. `run_frequency_glm_phases.py` : spécifications GLM par phases (`M1` à `M_final`), tests emboîtés, comparaison exposition offset vs libre, surdispersion et VIF.
-    2. `run_frequency_glm_diagnostics.py` : sélection séquentielle, relativités, résidus, calibration OOF et diagnostics de `M_final`.
-    3. `run_frequency_gam.py` : comparaison `M_final (GLM)` vs `GAM_final` et tracé des effets lissés.
-    4. `run_frequency_rf.py` : calibration hors sac, validation croisée top-5 et importance/dépendances partielles de la forêt aléatoire.
+  - `run_all_frequency.py` : orchestrateur exécutant séquentiellement les étapes du pipeline de fréquence (avec `--jobs`, `--skip-comparison` et `--continue-on-error`) :
+    1. `run_frequency_glm.py` : sélection par phases du GLM (blocs parent-enfant atomiques, réentrée et facteurs pré-fusionnés, interactions à 1 ddl en log ou charnière, exercice exclu des interactions), effets, équilibre par durée d'exposition et prédictions `game`.
+    2. `run_frequency_gam.py` : GAM emboîtant le GLM (espace nul sur l'échelle log, nœuds hybrides, critère UBRE `gamma = 1,5`), interactions `ti` retenues seulement sous la règle 1-ET appariée.
+    3. `run_frequency_boosted_glm.py` : GLM boosté, profondeur 1 à 3 et trajectoire du nombre d'arbres avec 0 arbre (GLM seul) sous la règle 1-ET ; écrit seulement `summary_boosted_glm.csv` et `game_predictions_boosted_glm_<péril>.csv`.
+    4. `run_frequency_rf.py` : grille hors sac (`mtry = 1` compris), confirmation 5-CV des cinq meilleurs couples avec feuilles réduites à 80 % dans les plis (Slide 46), règle 1-ET, importance par permutation et dépendances partielles.
     5. `run_frequency_gbm.py` : grille en validation croisée, trajectoire d'apprentissage et influence relative du GBM.
     6. `run_frequency_nn.py` : grille en validation croisée (accélérée par `fit_epoch_checkpoints`) et trajectoires du réseau de neurones.
-    7. `run_frequency_ycf_check.py` : comparaison des 5 familles (GLM, GAM, Forêt, GBM, Réseau) avec et sans `veh_years_claim_free`.
-    8. `run_frequency_gam2_checks.py` : vérifications pas à pas de `GAM_2` (retrait de `veh_years_claim_free`, interaction `flg_missing_ycf` x exercice et plafonnement de `cont_seniority` à 20 ans).
-    9. `run_frequency_bi.py` : modélisation de la fréquence corporelle (**BI**) via `for_peril("bi")` : GLM hiérarchiques (`BI_0` à `BI_4`, `BI_2_year`), `GAM_bi` avec criblage forward encadré (`GAM_bi_ext`) et challengers ML régularisés (`RF_bi`, `GBM_bi`, `NN_bi`), sélection du champion BI et sauvegarde du cache `BI_champion`.
-    10. `run_frequency_summary.py` : synthèse consolidée du tournoi MD depuis `.cache_oof/` (`benchmark_frequence_md.csv`, `stabilite_annuelle_oof.csv`, `calibration_deciles_oof.csv`).
-    11. `run_frequency_interpretation.py` : dépendances partielles, importance par permutation en validation croisée (`--jobs`) et courbes réel/attendu des modèles MD conservés.
-    12. `run_game_audit.py` : prédiction sur `game` et contrôles de cohérence multi-critères pour `--peril md` (choix du `--model`) et `--peril bi` (résolution automatique du champion BI).
+    7. `compare_frequency_models.py` : comparaison uniformisée (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril depuis `.cache_oof/` : déviance 5-CV appariée au GLM, équilibre par durée d'exposition, calibration locale hors pli, importance et distribution des fréquences prédites sur `game`.
 - **Vérification de bout en bout** :
   - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
 - **Suite de tests automatisés (`tests/`)** :

@@ -8,6 +8,7 @@ diagnostics hors pli et prédictions de fréquence annuelle sur ``game``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,6 @@ from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel, l
 from actuarial_pricing.modeling.oof_cache import cached_cross_validate_with_oof, resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import (  # noqa: E402
     CrossValidationReport,
-    oof_calibration_table,
     paired_fold_comparison,
     prepare_cv_folds,
 )
@@ -52,6 +52,7 @@ __all__ = [
     "assess",
     "cache_key",
     "cross_validate",
+    "exposure_hist_bins",
     "glm_benchmark",
     "load_perils",
     "outputs_root",
@@ -180,27 +181,49 @@ def glm_benchmark(data: PerilData, outdir: str | Path) -> tuple[PoissonGLMFreque
     return glm.fit(data.prepared), cv
 
 
-def assess(name: str, cv: CrossValidationReport, oof: np.ndarray, data: PerilData, glm_cv: CrossValidationReport,
-           n_bins: int | None = None) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Ligne de synthèse d'un modèle et sa table de calibration hors pli.
+def assess(name: str, cv: CrossValidationReport, oof: np.ndarray, data: PerilData, glm_cv: CrossValidationReport) -> dict[str, Any]:
+    """Ligne de synthèse d'un modèle.
 
     La ligne contient la déviance moyenne 5-CV, les déviances par pli, l'écart apparié au GLM du même
-    péril (somme des écarts par pli, erreur-type, plis gagnés, verdict), l'équilibre global et le plus
-    grand écart relatif de calibration hors pli.
+    péril (somme des écarts par pli, erreur-type, plis gagnés, verdict) et l'équilibre global hors pli
+    (somme des sinistres observés sur somme des sinistres prédits hors pli).
     """
     y = data.claims
     n_valid = np.array([len(idx) for _, _, idx in data.folds], dtype=np.float64)
     pair = paired_fold_comparison(np.asarray(cv.fold_scores) * n_valid, np.asarray(glm_cv.fold_scores) * n_valid)
-    calibration = oof_calibration_table(data.train, oof, n_bins=n_bins or (10 if data.peril == "md" else 5))
-    gaps = calibration.loc[calibration["bin"].astype(str) != "Total", "oe_ratio"].to_numpy(dtype=float) - 1.0
-    row = {
+    return {
         "peril": data.peril, "modele": name, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score,
         **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)},
         "ecart_vs_glm": pair.delta, "et_vs_glm": pair.std_error, "plis_gagnes_vs_glm": pair.folds_won, "verdict_vs_glm": pair.verdict,
         "equilibre_oof": float(y.sum() / oof.sum()),
-        "ecart_calibration_max": float(np.max(np.abs(gaps))),
     }
-    return row, calibration
+
+
+def exposure_hist_bins(values: np.ndarray, max_bins: int = 40, *, max_unit_span: int = 80) -> np.ndarray | int:
+    """Bornes d'histogramme adaptées à une variable entière (âges, puissance, poids), sinon ``max_bins``.
+
+    Sur une variable à valeurs entières, ``bins=40`` répartit les entiers inégalement entre les classes
+    (repliement) : certaines classes en reçoivent deux, d'autres un seul ou aucun, ce qui dessine des dents
+    de scie ou des trous. Les bornes sont donc placées à mi-chemin entre entiers : une classe par entier
+    tant que l'étendue compte au plus ``max_unit_span`` valeurs (``driv_m_age``, ``veh_age``), sinon un pas
+    entier ``ceil(étendue / max_bins)`` (``veh_power``, ``veh_weight``).
+
+    Args:
+        values: Valeurs finies de la variable.
+        max_bins: Nombre maximal de classes au-delà de ``max_unit_span`` valeurs.
+        max_unit_span: Nombre maximal de valeurs entières tracées une par une.
+
+    Returns:
+        Bornes des classes (variable entière) ou ``max_bins`` (variable continue).
+    """
+    x = np.asarray(values, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    if x.size == 0 or not bool(np.all(np.isclose(x, np.round(x)))):
+        return max_bins
+    lo, hi = float(np.min(x)), float(np.max(x))
+    span = hi - lo + 1.0
+    step = 1 if span <= max_unit_span else max(1, math.ceil(span / max_bins))
+    return np.arange(lo - 0.5, hi + step + 0.5, step, dtype=np.float64)
 
 
 def save_table(outdir: str | Path, name: str, table: pd.DataFrame, show: bool = False) -> None:

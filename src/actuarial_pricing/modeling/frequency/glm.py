@@ -9,10 +9,14 @@ logarithmique avec ``log(e_i)`` en offset (IRLS) ; l'inférence est quasi-Poisso
 La sélection suit la modélisation par phases : à partir d'une base qui contient l'exercice, la phase I
 (conducteur et véhicule), puis la phase II (contrat et historique), puis la phase III (géographie)
 ajoutent une variable à la fois, chaque variable restante de la phase étant essayée sous toutes ses
-formes. Un retrait pas à pas, la fusion des modalités et les interactions d'ordre deux suivent.
-Chaque décision applique la règle d'un écart-type sur les mêmes plis de validation croisée : parmi
-le modèle courant et ses candidats, on retient le plus simple dont la déviance hors pli totale reste
-à moins d'une erreur-type appariée de la meilleure.
+formes ; une variable définie sur un sous-ensemble (âge du conducteur additionnel) entre au besoin en
+bloc avec son indicatrice parente. Un retrait pas à pas, la révision des formes et la fusion des
+modalités suivent, puis une réentrée des variables écartées (facteurs aussi essayés pré-fusionnés) et
+enfin les interactions d'ordre deux : pente standardisée, logarithme si l'effet principal est ``log``
+ou charnière des jeunes conducteurs, sans l'exercice par défaut (les pentes tarifaires mettent en
+commun tous les exercices). Chaque décision applique la règle d'un écart-type sur les mêmes plis de
+validation croisée : parmi le modèle courant et ses candidats, on retient le plus simple dont la
+déviance hors pli totale reste à moins d'une erreur-type appariée de la meilleure.
 """
 
 from __future__ import annotations
@@ -118,6 +122,11 @@ _WALLONIA: Final[frozenset[str]] = frozenset({"Brabant wallon", "Liège", "Namur
 _Z95: Final[float] = 1.959963984540054
 # Nombre maximal de décisions par étape de la sélection (garde-fou).
 _MAX_ROUNDS: Final[int] = 100
+# Représentations à un degré de liberté d'une variable continue dans une interaction (Slides 32-33) :
+# pente standardisée (défaut), logarithme standardisé (cohérent avec un effet principal ``log``) ou
+# charnière ``max(0, h - x)`` qui concentre l'interaction sur les petites valeurs (jeunes conducteurs).
+INTERACTION_REPS: Final[tuple[str, ...]] = ("slope", "log", "hinge")
+_HINGES: Final[Mapping[str, float]] = MappingProxyType({"driv_m_age": 30.0})
 
 
 def phase_variables() -> dict[ModelingPhase, tuple[str, ...]]:
@@ -201,6 +210,15 @@ class GLMTerm:
         return dict(self.groups)
 
 
+def _rep_allowed(term: GLMTerm, rep: str) -> bool:
+    """Vrai si ``rep`` est une représentation admise de ``term`` dans une interaction."""
+    if rep == "slope":
+        return True
+    if term.form not in CONTINUOUS_FORMS:
+        return False
+    return rep == "log" or (rep == "hinge" and term.variable in _HINGES)
+
+
 @dataclass(frozen=True)
 class GLMSpec:
     """Spécification d'un GLM de fréquence : effets principaux et interactions d'ordre deux.
@@ -208,10 +226,14 @@ class GLMSpec:
     Args:
         terms: Un terme au plus par variable.
         interactions: Couples de variables présentes parmi les termes.
+        interaction_reps: Représentations non standard des variables continues d'une interaction,
+            quadruplets ``(a, b, rep_a, rep_b)`` pris dans ``INTERACTION_REPS`` ; une interaction absente
+            de la liste croise les pentes standardisées (``slope``) ou les indicatrices des facteurs.
     """
 
     terms: tuple[GLMTerm, ...]
     interactions: tuple[tuple[str, str], ...] = ()
+    interaction_reps: tuple[tuple[str, str, str, str], ...] = ()
 
     def __post_init__(self) -> None:
         terms = tuple(sorted(self.terms, key=lambda t: t.variable))
@@ -226,8 +248,30 @@ class GLMSpec:
         pairs = tuple(sorted(tuple(sorted((str(a), str(b)))) for a, b in self.interactions))
         if len(set(pairs)) != len(pairs) or any(a == b or a not in variables or b not in variables for a, b in pairs):
             raise ValueError(f"invalid interactions {pairs} for terms {variables}")
+        by_var = {t.variable: t for t in terms}
+        reps: dict[tuple[str, str], tuple[str, str]] = {}
+        for entry in self.interaction_reps:
+            a, b, ra, rb = (str(v) for v in entry)
+            if a > b:
+                a, b, ra, rb = b, a, rb, ra
+            if (a, b) not in pairs or (a, b) in reps:
+                raise ValueError(f"representation {entry!r} does not match a single interaction of {pairs}")
+            if ra not in INTERACTION_REPS or rb not in INTERACTION_REPS or not (_rep_allowed(by_var[a], ra) and _rep_allowed(by_var[b], rb)):
+                raise ValueError(f"invalid interaction representation {entry!r}")
+            if (ra, rb) != ("slope", "slope"):
+                reps[(a, b)] = (ra, rb)
         object.__setattr__(self, "terms", terms)
         object.__setattr__(self, "interactions", pairs)
+        object.__setattr__(self, "interaction_reps", tuple((a, b, *reps[(a, b)]) for a, b in pairs if (a, b) in reps))
+
+    def reps(self, a: str, b: str) -> tuple[str, str]:
+        """Représentations de ``a`` et ``b`` dans leur interaction (``slope`` par défaut)."""
+        for x, y, rx, ry in self.interaction_reps:
+            if (x, y) == (a, b):
+                return rx, ry
+            if (x, y) == (b, a):
+                return ry, rx
+        return "slope", "slope"
 
     @property
     def variables(self) -> tuple[str, ...]:
@@ -238,9 +282,19 @@ class GLMSpec:
         """Terme d'une variable."""
         return next(t for t in self.terms if t.variable == variable)
 
+    def _kept_reps(self, terms: Sequence[GLMTerm], pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, str, str, str], ...]:
+        """Représentations encore valides pour de nouveaux termes et de nouvelles interactions."""
+        by_var = {t.variable: t for t in terms}
+        kept = []
+        for a, b, ra, rb in self.interaction_reps:
+            if (a, b) in pairs and _rep_allowed(by_var[a], ra) and _rep_allowed(by_var[b], rb):
+                kept.append((a, b, ra, rb))
+        return tuple(kept)
+
     def with_term(self, term: GLMTerm) -> GLMSpec:
-        """Ajoute ou remplace le terme de ``term.variable``."""
-        return GLMSpec(tuple(t for t in self.terms if t.variable != term.variable) + (term,), self.interactions)
+        """Ajoute ou remplace le terme de ``term.variable`` (les représentations devenues invalides retombent sur la pente)."""
+        terms = tuple(t for t in self.terms if t.variable != term.variable) + (term,)
+        return GLMSpec(terms, self.interactions, self._kept_reps(terms, self.interactions))
 
     def without(self, variable: str) -> GLMSpec:
         """Retire une variable, les termes qui en dépendent et leurs interactions."""
@@ -254,27 +308,31 @@ class GLMSpec:
                     changed = True
         terms = tuple(t for t in self.terms if t.variable not in removed)
         inter = tuple(p for p in self.interactions if not set(p) & removed)
-        return GLMSpec(terms, inter)
+        return GLMSpec(terms, inter, self._kept_reps(terms, inter))
 
-    def with_interaction(self, a: str, b: str) -> GLMSpec:
-        """Ajoute l'interaction entre deux variables présentes."""
-        return GLMSpec(self.terms, self.interactions + ((a, b),))
+    def with_interaction(self, a: str, b: str, reps: tuple[str, str] = ("slope", "slope")) -> GLMSpec:
+        """Ajoute l'interaction entre deux variables présentes, avec les représentations ``reps`` de ``a`` et ``b``."""
+        return GLMSpec(self.terms, self.interactions + ((a, b),), self.interaction_reps + ((a, b, *reps),))
 
     def to_dict(self) -> dict[str, Any]:
-        """Représentation sérialisable."""
-        return {
+        """Représentation sérialisable (``interaction_reps`` n'est écrit que s'il est non vide)."""
+        out: dict[str, Any] = {
             "terms": [{"variable": t.variable, "form": t.form, "groups": [list(g) for g in t.groups]} for t in self.terms],
             "interactions": [list(p) for p in self.interactions],
         }
+        if self.interaction_reps:
+            out["interaction_reps"] = [list(r) for r in self.interaction_reps]
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> GLMSpec:
-        """Reconstruit une spécification depuis ``to_dict``."""
+        """Reconstruit une spécification depuis ``to_dict`` (les fichiers sans ``interaction_reps`` restent lisibles)."""
         terms = tuple(
             GLMTerm(str(t["variable"]), str(t["form"]), tuple((str(a), str(b)) for a, b in t.get("groups", ())))
             for t in data["terms"]
         )
-        return cls(terms, tuple((str(a), str(b)) for a, b in data.get("interactions", ())))
+        reps = tuple(tuple(str(v) for v in r) for r in data.get("interaction_reps", ()))
+        return cls(terms, tuple((str(a), str(b)) for a, b in data.get("interactions", ())), reps)  # type: ignore[arg-type]
 
     def describe(self) -> str:
         """Description en une ligne."""
@@ -282,7 +340,11 @@ class GLMSpec:
         for t in self.terms:
             groups = f" ({len({g for _, g in t.groups})} groupes fusionnés)" if t.groups else ""
             parts.append(f"{t.label}{groups}")
-        parts += [f"{a} x {b}" for a, b in self.interactions]
+        for a, b in self.interactions:
+            ra, rb = self.reps(a, b)
+            la = a if ra == "slope" else f"{ra}({a})"
+            lb = b if rb == "slope" else f"{rb}({b})"
+            parts.append(f"{la} x {lb}")
         return " + ".join(parts)
 
 
@@ -462,14 +524,31 @@ def _term_block(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, year
     return mat, tuple(f"{term.variable}:{basis['form']}{s}" for s in suffix)
 
 
-def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...]]:
-    """Représentation d'un terme dans une interaction : pente standardisée ou indicatrices."""
+def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, years: np.ndarray,
+                     rep: str = "slope") -> tuple[np.ndarray, tuple[str, ...]]:
+    """Représentation d'un terme dans une interaction : indicatrices d'un facteur ou une colonne continue.
+
+    Pour une variable continue, ``rep`` choisit la colonne (nulle hors du sous-ensemble actif) :
+    ``slope`` la pente standardisée ``(x - médiane) / écart-type`` ; ``log`` le logarithme standardisé
+    ``(log(x + shift) - log(médiane + shift)) / écart-type`` du même domaine que l'effet principal
+    ``log`` ; ``hinge`` la charnière ``max(0, h - x) / écart-type`` (``h`` = 30 ans pour ``driv_m_age``).
+    """
     if basis["kind"] == "factor":
         return _term_block(term, basis, ds, years)
     x = numeric_values(term.variable, ds)
     active = active_mask(term.variable, ds) & np.isfinite(x)
-    z = np.where(active, (x - basis["center"]) / basis["scale"], 0.0)
-    return z[:, None], (f"{term.variable}:pente",)
+    x = np.where(active, x, basis["center"])
+    if rep == "log":
+        col = (np.log(np.clip(x + basis["shift"], 1e-12, None)) - basis["log_center"]) / basis["log_scale"]
+        label = f"{term.variable}:log"
+    elif rep == "hinge":
+        h = _HINGES[term.variable]
+        col = np.clip(h - x, 0.0, None) / basis["scale"]
+        label = f"{term.variable}:charnière{h:g}"
+    else:
+        col = (x - basis["center"]) / basis["scale"]
+        label = f"{term.variable}:pente"
+    return np.where(active, col, 0.0)[:, None], (label,)
 
 
 def _interaction_block(a: tuple[np.ndarray, tuple[str, ...]], b: tuple[np.ndarray, tuple[str, ...]]) -> tuple[np.ndarray, tuple[str, ...]]:
@@ -505,7 +584,8 @@ class GLMDesign:
             names.extend(nm)
         for a, b in self.spec.interactions:
             ta, tb = self.spec.term(a), self.spec.term(b)
-            mat, nm = _interaction_block(_interaction_rep(ta, self.bases[a], ds, years), _interaction_rep(tb, self.bases[b], ds, years))
+            ra, rb = self.spec.reps(a, b)
+            mat, nm = _interaction_block(_interaction_rep(ta, self.bases[a], ds, years, ra), _interaction_rep(tb, self.bases[b], ds, years, rb))
             slices[f"{a} x {b}"] = slice(len(names), len(names) + len(nm))
             blocks.append(mat)
             names.extend(nm)
@@ -949,6 +1029,16 @@ class SelectionConfig:
             automatique en phase II (car identique à ``veh_age`` partout où elle est renseignée) et ne teste
             que l'indicatrice de modalité manquante ``flg_missing_ycf`` (ainsi que son interaction éventuelle
             avec ``veh_age``).
+        allow_year_interactions: Si False (défaut), l'exercice n'entre dans aucune interaction : les pentes
+            tarifaires mettent en commun tous les exercices au lieu de reposer, pour 2024, sur un seul.
+        transform_interactions: Si True (défaut), une interaction continue est aussi essayée sous ses
+            représentations cohérentes à un degré de liberté (logarithme si l'effet principal est ``log``,
+            charnière des jeunes conducteurs pour ``driv_m_age``) en plus de la pente standardisée.
+        reentry: Si True (défaut), une fois les retraits, formes et fusions vérifiés, les variables écartées
+            des trois phases sont réessayées (avec une version pré-fusionnée des facteurs), puis les fusions
+            sont revérifiées.
+        prefuse_level: Niveau du test de Wald quasi-Poisson sous lequel deux groupes voisins sont fusionnés
+            avant le criblage d'un facteur lors de la réentrée.
     """
 
     n_std_errors: float = 1.0
@@ -957,6 +1047,10 @@ class SelectionConfig:
     ridge: float = 1e-4
     reference_prediction_year: int = 2024
     include_redundant_ycf: bool = False
+    allow_year_interactions: bool = False
+    transform_interactions: bool = True
+    reentry: bool = True
+    prefuse_level: float = 0.05
 
     def model(self, spec: GLMSpec, name: str = "GLM") -> PoissonGLMFrequencyModel:
         """Modèle non ajusté d'une spécification avec ces réglages."""
@@ -1074,8 +1168,8 @@ class PhasedGLMSelection:
             bases[t.variable] = blk[3]
         for a, b in spec.interactions:
             ta, tb = spec.term(a), spec.term(b)
-            rep = [(_interaction_rep(t, bases[t.variable], fold.train, fold.years_train),
-                    _interaction_rep(t, bases[t.variable], fold.valid, fold.years_valid)) for t in (ta, tb)]
+            rep = [(_interaction_rep(t, bases[t.variable], fold.train, fold.years_train, r),
+                    _interaction_rep(t, bases[t.variable], fold.valid, fold.years_valid, r)) for t, r in zip((ta, tb), spec.reps(a, b))]
             m_tr, nm = _interaction_block(rep[0][0], rep[1][0])
             m_va, _ = _interaction_block(rep[0][1], rep[1][1])
             tr_blocks.append(m_tr)
@@ -1139,21 +1233,60 @@ class PhasedGLMSelection:
 
     # --- étapes ------------------------------------------------------------------------------
 
-    def _forward(self, current: _Eval, phase_name: str, variables: Sequence[str]) -> _Eval:
-        for _ in range(_MAX_ROUNDS):
-            present = set(current.spec.variables)
-            cands = []
-            for v in variables:
-                if v in present or (v in _PARENT and _PARENT[v] not in present):
+    def _forms_to_try(self, variable: str) -> tuple[str, ...]:
+        """Formes d'une variable essayées à l'entrée (facteur d'une numérique seulement si peu de valeurs)."""
+        out = []
+        for form in _allowed_forms(variable):
+            if form == "factor" and _kind(variable) == "continuous":
+                distinct = np.unique(np.asarray(self.reference.column_array(variable), dtype=np.float64))
+                if np.isfinite(distinct).sum() > _MAX_NUMERIC_FACTOR_LEVELS:
                     continue
-                for form in _allowed_forms(v):
-                    if form == "factor" and _kind(v) == "continuous":
-                        distinct = np.unique(np.asarray(self.reference.column_array(v), dtype=np.float64))
-                        if np.isfinite(distinct).sum() > _MAX_NUMERIC_FACTOR_LEVELS:
-                            continue
-                    ev = self.evaluate(current.spec.with_term(GLMTerm(v, form)), warm=current)
-                    if ev is not None:
-                        cands.append((f"+ {v}:{form}", ev))
+            out.append(form)
+        return tuple(out)
+
+    def _entry_candidates(self, spec: GLMSpec, variables: Sequence[str], prefuse: bool) -> list[tuple[str, GLMSpec]]:
+        """Spécifications candidates à l'ajout d'une variable de ``variables`` à ``spec``.
+
+        Une variable dont le terme parent est absent entre en bloc avec lui, parent en facteur (Slide 33) :
+        l'âge du conducteur additionnel n'est sinon jamais essayé quand l'indicatrice seule, qui mélange
+        conducteurs de 18 et de 30 ans, ne passe pas la règle d'un écart-type. Avec ``prefuse``, chaque
+        facteur à trois groupes ou plus est aussi essayé avec ses groupes voisins déjà fusionnés.
+        """
+        present = set(spec.variables)
+        out: list[tuple[str, GLMSpec]] = []
+        for v in variables:
+            if v in present:
+                # Si la géographie est entrée en région, la réentrée propose aussi les provinces pré-fusionnées.
+                if prefuse and _kind(v) == "geo" and spec.term(v).form == "region":
+                    fused = self._prefused(spec, GLMTerm(v, "province"))
+                    if fused is not None:
+                        n_groups = len({g for _, g in fused.groups})
+                        out.append((f"{v} : region -> province pré-fusionné ({n_groups} groupes fusionnés)", spec.with_term(fused)))
+                continue
+            parent = _PARENT.get(v)
+            base, prefix = spec, ""
+            if parent is not None and parent not in present:
+                # Bloc atomique parent + enfant, seulement pour un parent catégoriel de la même liste.
+                if parent not in variables or _allowed_forms(parent) != ("factor",) or _PARENT.get(parent) is not None:
+                    continue
+                base, prefix = spec.with_term(GLMTerm(parent, "factor")), f"+ {parent}:factor "
+            for form in self._forms_to_try(v):
+                term = GLMTerm(v, form)
+                out.append((f"{prefix}+ {v}:{form}", base.with_term(term)))
+                if prefuse and not prefix and _is_factor(term) and v != _YEAR:
+                    fused = self._prefused(base, term)
+                    if fused is not None:
+                        n_groups = len({g for _, g in fused.groups})
+                        out.append((f"+ {v}:{form} pré-fusionné ({n_groups} groupes fusionnés)", base.with_term(fused)))
+        return out
+
+    def _forward(self, current: _Eval, phase_name: str, variables: Sequence[str], *, prefuse: bool = False) -> _Eval:
+        for _ in range(_MAX_ROUNDS):
+            cands = []
+            for label, spec in self._entry_candidates(current.spec, variables, prefuse):
+                ev = self.evaluate(spec, warm=current)
+                if ev is not None:
+                    cands.append((label, ev))
             if not cands:
                 return current
             chosen = self._choose("ajout", phase_name, current, cands, adds=True)
@@ -1182,6 +1315,31 @@ class PhasedGLMSelection:
 
     def _closest_pair(self, model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[str, str]]:
         """Couple de groupes le plus proche au sens du test de Wald (adjacents si la variable est ordonnée)."""
+        found = self._closest_pair_stat(model, term)
+        return None if found is None else found[0]
+
+    def _prefused(self, spec: GLMSpec, term: GLMTerm) -> Optional[GLMTerm]:
+        """Version de ``term`` dont les groupes indiscernables sont fusionnés avant le criblage (Slides 86-88).
+
+        Le modèle ``spec + term`` est ajusté sur l'échantillon de référence ; tant que le couple de groupes
+        le plus proche n'est pas significativement différent au niveau ``prefuse_level`` (Wald
+        quasi-Poisson), il est fusionné et le modèle réajusté. Renvoie None si rien n'est fusionné.
+        """
+        threshold = float(scipy.stats.chi2.ppf(1.0 - self.config.prefuse_level, 1))
+        current, merged = term, False
+        for _ in range(_MAX_ROUNDS):
+            try:
+                model = self.config.model(spec.with_term(current)).fit(self.reference)
+            except (_FormUnavailable, ValueError, np.linalg.LinAlgError):
+                break
+            found = self._closest_pair_stat(model, current)
+            if found is None or found[1] / max(float(model.dispersion), 1.0) >= threshold:
+                break
+            current, merged = self._merge(current, model, *found[0]), True
+        return current if merged else None
+
+    def _closest_pair_stat(self, model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[tuple[str, str], float]]:
+        """Couple de groupes le plus proche et sa statistique de Wald de Poisson (avant correction de dispersion)."""
         assert model._design is not None and model._beta is not None and model._covariance is not None and model._slices is not None
         basis = model._design.bases[term.variable]
         groups = [basis["reference"], *basis["levels"]]
@@ -1212,7 +1370,7 @@ class PhasedGLMSelection:
             stat = (ba - bb) ** 2 / max(float(var), 1e-12)
             if stat < best_stat:
                 best, best_stat = (a, b), stat
-        return best
+        return None if best is None else (best, float(best_stat))
 
     def _merge(self, term: GLMTerm, model: PoissonGLMFrequencyModel, a: str, b: str) -> GLMTerm:
         """Terme où les groupes ``a`` et ``b`` (et leurs modalités) sont fusionnés."""
@@ -1275,6 +1433,22 @@ class PhasedGLMSelection:
             return None
         return len(blk[3]["levels"]) if blk[3]["kind"] == "factor" else 1
 
+    def _interaction_reps(self, spec: GLMSpec, a: str, b: str) -> list[tuple[str, str]]:
+        """Représentations essayées pour l'interaction ``a x b`` (pente, plus les formes cohérentes)."""
+
+        def options(variable: str) -> list[str]:
+            term = spec.term(variable)
+            if not self.config.transform_interactions or term.form not in CONTINUOUS_FORMS:
+                return ["slope"]
+            out = ["slope"]
+            if term.form == "log":
+                out.append("log")
+            if variable in _HINGES:
+                out.append("hinge")
+            return out
+
+        return [(ra, rb) for ra in options(a) for rb in options(b)]
+
     def _interactions(self, current: _Eval) -> _Eval:
         for _ in range(_MAX_ROUNDS):
             cands = []
@@ -1282,19 +1456,38 @@ class PhasedGLMSelection:
             for a, b in combinations(current.spec.variables, 2):
                 if (a, b) in present or (b, a) in present:
                     continue
+                if not self.config.allow_year_interactions and _YEAR in (a, b):
+                    continue
                 wa, wb = self._rep_width(current.spec, a), self._rep_width(current.spec, b)
                 if wa is None or wb is None or wa * wb > self.config.max_interaction_df:
                     continue
-                spec = current.spec.with_interaction(a, b)
-                ev = self.evaluate(spec, warm=current)
-                if ev is not None:
-                    cands.append((f"+ {a} x {b}", ev))
+                for ra, rb in self._interaction_reps(current.spec, a, b):
+                    spec = current.spec.with_interaction(a, b, (ra, rb))
+                    ev = self.evaluate(spec, warm=current)
+                    if ev is not None:
+                        la = a if ra == "slope" else f"{ra}({a})"
+                        lb = b if rb == "slope" else f"{rb}({b})"
+                        cands.append((f"+ {la} x {lb}", ev))
             if not cands:
                 return current
             chosen = self._choose("interaction", "interactions", current, cands, adds=True)
             if chosen is None:
                 return current
             current = chosen
+        return current
+
+    def _reentry(self, current: _Eval, variables: Sequence[str]) -> _Eval:
+        """Réessaie les variables écartées une fois le modèle complet, puis revérifie les fusions.
+
+        Un facteur criblé en phase I (``veh_fuel``, ``veh_make``) l'a été avant que l'ancienneté du contrat
+        et la géographie ne le déconfondent, et avant que la fusion de ses modalités ne réduise son
+        nombre de degrés de liberté (Slides 86-88) : il est réessayé tel quel et pré-fusionné.
+        """
+        before = current
+        current = self._forward(current, "réentrée", variables, prefuse=True)
+        if current is not before:
+            self._log("réentrée : fusions de modalités")
+            current = self._fuse(current)
         return current
 
     def run(self) -> SelectionResult:
@@ -1308,9 +1501,11 @@ class PhasedGLMSelection:
                            "se_vs_previous": float("nan"), "spec": base.describe()})
         labels = {ModelingPhase.PHASE_1_DRIVER_VEHICLE: "phase I", ModelingPhase.PHASE_2_CONTRACT_HISTORY: "phase II",
                   ModelingPhase.PHASE_3_GEOGRAPHIC: "phase III"}
+        all_variables: list[str] = []
         for phase, variables in phase_variables().items():
             if not self.config.include_redundant_ycf:
                 variables = tuple(v for v in variables if v != "veh_years_claim_free")
+            all_variables.extend(variables)
             self._log(f"{labels[phase]} : {', '.join(variables)}")
             current = self._forward(current, labels[phase], variables)
         self._log("vérification : retraits")
@@ -1319,6 +1514,9 @@ class PhasedGLMSelection:
         current = self._reforms(current)
         self._log("vérification : fusions de modalités")
         current = self._fuse(current)
+        if self.config.reentry:
+            self._log("réentrée des variables écartées (phases I à III)")
+            current = self._reentry(current, all_variables)
         self._log("interactions d'ordre deux")
         current = self._interactions(current)
         trace = pd.DataFrame(self._trace)

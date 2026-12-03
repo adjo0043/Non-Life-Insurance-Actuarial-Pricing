@@ -9,7 +9,6 @@ Sorties : l'ensemble des sous-dossiers de fréquence dans le dossier de sortie i
 from __future__ import annotations
 
 import argparse
-import os
 import subprocess
 import sys
 import time
@@ -19,10 +18,11 @@ FREQ_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = FREQ_DIR.parents[1]
 
 # (script, sous-dossier de sortie, accepte --jobs). Le GLM passe en premier : les autres modèles
-# relisent sa spécification et s'y comparent.
+# relisent sa spécification et s'y comparent ; le GAM et le GLM boosté partent de cette spécification.
 PIPELINE: tuple[tuple[str, str, bool], ...] = (
     ("run_frequency_glm.py", "frequence_glm", False),
     ("run_frequency_gam.py", "frequence_gam", False),
+    ("run_frequency_boosted_glm.py", "frequence_boosted_glm", True),
     ("run_frequency_rf.py", "frequence_rf", False),
     ("run_frequency_gbm.py", "frequence_gbm", True),
     ("run_frequency_nn.py", "frequence_nn", True),

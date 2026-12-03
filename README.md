@@ -33,20 +33,15 @@ Le pipeline prend en charge :
 │   │   ├── _eda_plots_claims.py     # Figures 5 à 8b et 10 (sévérité, spatial, exposition, one-way, BI)
 │   │   └── inspect_target_claims.py # Audit comparatif des 4 variables cibles (MD vs BI)
 │   ├── frequency/
-│   │   ├── _common.py                       # Constantes, transformateurs et lecture de grilles partagés
+│   │   ├── _common.py                       # Constantes, transformateurs, plis préparés et synthèse appariée au GLM
 │   │   ├── run_all_frequency.py             # Exécute séquentiellement tous les scripts de fréquence (MD & BI)
-│   │   ├── run_frequency_glm_phases.py      # Spécifications GLM par phases, tests emboîtés, offset/libre et VIF
-│   │   ├── run_frequency_glm_diagnostics.py # Sélection séquentielle, relativités, résidus et calibration OOF
-│   │   ├── run_frequency_gam.py             # Comparaison GLM M_final vs GAM_final et effets lissés
-│   │   ├── run_frequency_rf.py              # Grille hors sac, CV top-5 et effets de la forêt aléatoire
-│   │   ├── run_frequency_gbm.py             # Grille CV, trajectoire et effets du gradient boosting
+│   │   ├── run_frequency_glm.py             # Sélection GLM par phases (blocs parent-enfant, réentrée, interactions 1 ddl)
+│   │   ├── run_frequency_gam.py             # GAM emboîtant le GLM (UBRE, nœuds hybrides, interactions ti sous règle 1-ET)
+│   │   ├── run_frequency_boosted_glm.py     # GLM boosté (GLM en offset + GBM) : trajectoire 5-CV avec 0 arbre, règle 1-ET
+│   │   ├── run_frequency_rf.py              # Grille hors sac (mtry = 1 compris), CV top-5, feuilles x 0,8 en CV, règle 1-ET
+│   │   ├── run_frequency_gbm.py             # Trajectoire 5-CV, règle 1-ET et effets du GBM
 │   │   ├── run_frequency_nn.py              # Grille CV (checkpoints d'époques) et effets du réseau de neurones
-│   │   ├── run_frequency_ycf_check.py       # Comparaison des 5 familles (GLM, GAM, RF, GBM, NN) avec/sans YCF
-│   │   ├── run_frequency_gam2_checks.py     # Vérifications de spécification et fixation de GAM_2
-│   │   ├── run_frequency_bi.py              # Fréquence corporelle (BI) : GLM hiérarchiques, GAM_bi et ML régularisé
-│   │   ├── run_frequency_summary.py         # Synthèse consolidée du tournoi MD depuis .cache_oof/
-│   │   ├── run_frequency_interpretation.py  # Dépendances partielles, importance par permutation en CV et réel/attendu
-│   │   └── run_game_audit.py                # Prédiction sur game et contrôles de cohérence (--peril md|bi)
+│   │   └── compare_frequency_models.py      # Comparaison uniformisée (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril
 │   ├── severity/
 │   │   └── run_severity_threshold.py        # Seuil d'excédent TPL_MD par loi de Pareto généralisée (GPD)
 │   └── verify_architecture.py               # Script de vérification rapide de bout en bout
@@ -57,7 +52,7 @@ Le pipeline prend en charge :
 │       ├── analytics/               # Exposition, corrélations, ACP, audits et valeurs extrêmes
 │       ├── modeling/
 │       │   ├── base.py              # Classes mères ActuarialModel, FrequencyModel, SeverityModel et phases
-│       │   ├── validation.py        # Validation croisée étanche, OOF et métriques par année/décile
+│       │   ├── validation.py        # Validation croisée étanche, OOF, comparaison appariée et équilibre par durée d'exposition
 │       │   ├── oof_cache.py         # Cache disque SHA-256 des scores CV et prédictions hors pli
 │       │   ├── frequency/           # Dossier Étudiant 1 (modèles de fréquence + aides GLM/arbres)
 │       │   ├── severity/            # Dossier Étudiant 2 (modèles de sévérité)
@@ -109,6 +104,7 @@ Tous les modèles héritent de `FrequencyModel` (ajustement sur toutes les polic
 - `baseline.py` : `BaselineExposureFrequencyModel` *(fonctionnel)*
 - `glm.py` : `PoissonGLMFrequencyModel` *(implémenté et fonctionnel, avec `exposure_treatment="offset" | "free"`)*
 - `gam.py` : `PoissonGAMFrequencyModel` / `GAMFrequencyModel` *(implémenté et fonctionnel)*
+- `boosted_glm.py` : `BoostedGLMFrequencyModel` (GLM réestimé à chaque ajustement, en offset d'un GBM) *(implémenté et fonctionnel)*
 - `random_forest.py` : `PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel` *(implémenté et fonctionnel)*
 - `gbm.py` : `GBMFrequencyModel` *(implémenté et fonctionnel)*
 - `neural_network.py` : `PoissonNeuralNetworkFrequencyModel` / `NeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel` *(implémenté et fonctionnel)*
@@ -149,26 +145,20 @@ python scripts/eda/inspect_target_claims.py -i Data/sample_auto_ulb.csv -o outpu
 python scripts/severity/run_severity_threshold.py -i Data/sample_auto_ulb.csv -o outputs/severite_seuil
 ```
 
-Exécuter tous les scripts de fréquence dans l'ordre du pipeline (options utiles : `--skip-interpretation` pour ignorer l'étape d'interprétation, `--continue-on-error` pour poursuivre en cas d'échec) :
+Exécuter tous les scripts de fréquence dans l'ordre du pipeline (options utiles : `--skip-comparison` pour ignorer la comparaison finale, `--continue-on-error` pour poursuivre en cas d'échec) :
 ```bash
 python scripts/frequency/run_all_frequency.py -i Data/sample_auto_ulb.csv -o outputs --jobs 2
 ```
 
-Commandes individuelles de modélisation, de synthèse, d'interprétation et d'audit de la fréquence (dans l'ordre du pipeline) :
+Commandes individuelles de la fréquence (dans l'ordre du pipeline ; le GLM passe en premier, les autres modèles relisent sa spécification) :
 ```bash
-python scripts/frequency/run_frequency_glm_phases.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
-python scripts/frequency/run_frequency_glm_diagnostics.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
+python scripts/frequency/run_frequency_glm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
 python scripts/frequency/run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
+python scripts/frequency/run_frequency_boosted_glm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_boosted_glm --jobs 2 --backend lightgbm
 python scripts/frequency/run_frequency_rf.py -i Data/sample_auto_ulb.csv -o outputs/frequence_rf
-python scripts/frequency/run_frequency_gbm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gbm --jobs 2
+python scripts/frequency/run_frequency_gbm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gbm --jobs 2 --backend lightgbm
 python scripts/frequency/run_frequency_nn.py -i Data/sample_auto_ulb.csv -o outputs/frequence_nn --jobs 2
-python scripts/frequency/run_frequency_ycf_check.py -i Data/sample_auto_ulb.csv -o outputs/frequence_ycf
-python scripts/frequency/run_frequency_gam2_checks.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam2 --jobs 2
-python scripts/frequency/run_frequency_bi.py -i Data/sample_auto_ulb.csv -o outputs/frequence_bi
-python scripts/frequency/run_frequency_summary.py -i Data/sample_auto_ulb.csv -o outputs/frequence_synthese
-python scripts/frequency/run_frequency_interpretation.py -i Data/sample_auto_ulb.csv -o outputs/frequence_interpretation
-python scripts/frequency/run_game_audit.py -i Data/sample_auto_ulb.csv -o outputs/game_audit --peril md
-python scripts/frequency/run_game_audit.py -i Data/sample_auto_ulb.csv -o outputs/game_audit --peril bi
+python scripts/frequency/compare_frequency_models.py -i Data/sample_auto_ulb.csv -o outputs/frequence_comparaison
 ```
 
 Pour tous les détails sur les classes du projet, le nettoyage CSV, les phases de variables (`ModelingPhase`), le cache hors pli (`oof_cache.py`) et le moteur de tarification (`TechnicalTariffEngine`), consultez la documentation technique dans [`docs/Architecture.md`](docs/Architecture.md).

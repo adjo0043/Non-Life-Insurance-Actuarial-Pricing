@@ -11,7 +11,7 @@ sur les plis communs à toutes les familles.
 
 Sorties par péril : trajectoire et trace de la sélection, spécification retenue
 ``glm_<péril>_spec.json`` (lue par les autres scripts), coefficients, tests par terme, relativités,
-calibration et exposition hors pli, stabilité annuelle, validation dans le temps, prédictions game
+équilibre par durée d'exposition hors pli, stabilité annuelle, validation dans le temps, prédictions game
 et figures. Les prédictions hors pli du GLM retenu sont écrites dans le cache commun.
 """
 
@@ -47,17 +47,16 @@ from actuarial_pricing.modeling.frequency.glm import (  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import cached_cross_validate_with_oof, resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import (  # noqa: E402
     fold_deviance_totals,
-    oof_calibration_table,
     oof_exposure_table,
     out_of_time_validation,
     paired_fold_comparison,
 )
 from _common import (  # noqa: E402
-    DECIMAL_COMMA,
     PERILS,
     PerilData,
     _transformers,
     cache_key,
+    exposure_hist_bins,
     load_perils,
     plain_log_axis,
     save_table,
@@ -130,7 +129,7 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
         ax.spines[["top", "right"]].set_visible(False)
         x = np.asarray(prepared.column_array(var), dtype=np.float64)
         ok = np.isfinite(x)
-        axh.hist(x[ok], bins=40, weights=expo[ok], color=GREY)
+        axh.hist(x[ok], bins=exposure_hist_bins(x[ok]), weights=expo[ok], color=GREY)
         axh.set_yticks([])
         axh.spines[["top", "right", "left"]].set_visible(False)
     axes[0, 0].set_ylabel("Relativité (échelle log)")
@@ -140,30 +139,17 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
     plt.close(fig)
 
 
-def plot_calibration(tag: str, calibration: pd.DataFrame, exposure: pd.DataFrame, outdir: Path) -> None:
-    """Rapport observé sur attendu hors pli par classe de fréquence prédite et par durée d'exposition."""
-    cal = calibration[calibration["bin"].astype(str) != "Total"]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.0, 3.8))
-    e = cal["expected_claims"].to_numpy(dtype=float)
-    oe = cal["oe_ratio"].to_numpy(dtype=float)
-    half = 1.96 * np.sqrt(e) / e
-    x = np.arange(1, len(cal) + 1)
-    ax1.errorbar(x, oe, yerr=half, fmt="o", color=BLUE, ms=6, lw=1.5, capsize=3)
-    ax1.axhline(1.0, color=GREY, lw=0.8)
-    ax1.set_xticks(x)
-    ax1.set_xlabel("Classe de fréquence prédite hors pli")
-    ax1.set_ylabel("Observé / attendu")
-    ax1.yaxis.set_major_formatter(DECIMAL_COMMA)
-    ax1.set_title("(a) Calibration hors pli", loc="left", fontsize=10)
-    ax2.bar(np.arange(len(exposure)), exposure["oe_ratio"], color=BLUE, width=0.6)
-    ax2.axhline(1.0, color=GREY, lw=0.8)
-    ax2.set_xticks(np.arange(len(exposure)), exposure["band"], fontsize=8)
-    plain_log_axis(ax2)
-    ax2.set_title("(b) Observé / attendu par durée d'exposition", loc="left", fontsize=10)
-    for ax in (ax1, ax2):
-        ax.grid(axis="y", color=GRID, lw=0.8)
-        ax.spines[["top", "right"]].set_visible(False)
-    fig.suptitle(f"{tag} : diagnostics hors pli du GLM retenu", x=0.01, ha="left", fontsize=11)
+def plot_calibration(tag: str, exposure: pd.DataFrame, outdir: Path) -> None:
+    """Rapport observé sur attendu hors pli par durée d'exposition (test de l'offset log(e))."""
+    fig, ax = plt.subplots(figsize=(6.4, 3.8))
+    ax.bar(np.arange(len(exposure)), exposure["oe_ratio"], color=BLUE, width=0.6)
+    ax.axhline(1.0, color=GREY, lw=0.8)
+    ax.set_xticks(np.arange(len(exposure)), exposure["band"], fontsize=8)
+    plain_log_axis(ax)
+    ax.set_ylabel("Observé / attendu")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_title(f"{tag} : observé / attendu hors pli par durée d'exposition (GLM retenu)", loc="left", fontsize=10)
     fig.tight_layout()
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_calibration.png", dpi=150)
     plt.close(fig)
@@ -252,10 +238,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     save_table(outdir, f"glm_{peril}_effects", effects)
     annual, stability = annual_stability(fitted, prepared)
     save_table(outdir, f"glm_{peril}_annual_coefficients", annual)
-    calibration = oof_calibration_table(ds, oof, n_bins=10 if peril == "md" else 5)
     exposure = oof_exposure_table(ds, oof)
-    save_table(outdir, f"glm_{peril}_calibration_oof", calibration, show=True)
-    save_table(outdir, f"glm_{peril}_exposure_oof", exposure)
+    save_table(outdir, f"glm_{peril}_exposure_oof", exposure, show=True)
     ablation_ycf = _ablation_claim_free(model.spec, folds, prepared, ds, config, skip_oot=args.skip_oot)
     save_table(outdir, f"glm_{peril}_ycf_ablation", ablation_ycf, show=True)
     stats = fitted.diagnostics_summary()
@@ -265,7 +249,6 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
         "phi_pearson": stats["phi_pearson"], "cv_mean_deviance": report.mean_score, "cv_sd": report.std_score,
         "oof_deviance": oof_dev, "oof_null_deviance": null_dev, "oof_gain_pct": 100.0 * (1.0 - oof_dev / null_dev),
         "oof_balance": float(y.sum() / oof.sum()),
-        "max_abs_calibration_gap": float(np.max(np.abs(calibration.loc[calibration["bin"].astype(str) != "Total", "oe_ratio"] - 1.0))),
         "annual_stat": stability["scaled_statistic"], "annual_df": stability["df"], "annual_p": stability["p_value"],
     }
     if not args.skip_oot:
@@ -275,7 +258,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     write_game_predictions(fitted, data, outdir, "glm")
     if not args.no_plots:
         plot_effects(tag, effects, prepared, outdir)
-        plot_calibration(tag, calibration, exposure, outdir)
+        plot_calibration(tag, exposure, outdir)
     print(f"[{tag}] terminé en {time.time() - start:.0f} s.", flush=True)
     return summary
 

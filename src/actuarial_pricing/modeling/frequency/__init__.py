@@ -1,6 +1,7 @@
 """Sous-package regroupant les modèles de fréquence de sinistres (Étudiant 1)."""
 
 from .baseline import BaselineExposureFrequencyModel
+from .boosted_glm import BoostedGLMFrequencyModel
 from .gam import GAMFrequencyModel, PoissonGAMFrequencyModel, smooth_variables
 from .gbm import GBMFrequencyModel
 from .glm import (
@@ -23,6 +24,7 @@ from .random_forest import PoissonRandomForestFrequencyModel, RandomForestFreque
 
 __all__ = [
     "BaselineExposureFrequencyModel",
+    "BoostedGLMFrequencyModel",
     "GAMFrequencyModel",
     "GBMFrequencyModel",
     "GLMSpec",
