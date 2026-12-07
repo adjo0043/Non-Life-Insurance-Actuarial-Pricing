@@ -22,37 +22,26 @@ from actuarial_pricing.modeling.base import (
 
 __all__ = ["MultiPerilTariffEngine", "TechnicalTariffEngine"]
 
-
 class _UnfittedTariffModelError(UnfittedModelError, ValueError):
-    """Erreur levée lorsqu'un modèle non entraîné est fourni à TechnicalTariffEngine."""
-
+    """Erreur levée lorsqu'un modèle non entraîné est fourni à `TechnicalTariffEngine`."""
 
 class _TariffTypeError(TypeError, ValueError):
     """Erreur levée lorsqu'un composant tarifaire n'a pas le type attendu."""
 
-
 def _is_positive_finite_real(x: object) -> bool:
-    """Renvoie True si x est un nombre réel fini strictement positif (hors booléen)."""
+    """Renvoie `True` si `x` est un réel fini strictement positif hors booléen."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and float(x) > 0.0
-
 
 @dataclass(frozen=True)
 class TechnicalTariffEngine:
-    """Moteur de tarification combinant un modèle de fréquence et un modèle de sévérité.
-
-    Formules appliquées pour chaque police :
-    - ``frequence = freq_model.predict(dataset)``
-    - ``severite = sev_model.predict(dataset)`` (ou ``sev_model + propensity_model * excess_sev_model``
-      lorsqu'une couche de grands sinistres est renseignée)
-    - ``prime_pure = frequence * severite``
-    - ``prime_technique = calibration_factor * prime_pure``
+    """Combine un modèle de fréquence, un modèle de sévérité et un facteur d'équilibre pour calculer la prime technique.
 
     Args:
         freq_model: Modèle de fréquence entraîné.
-        sev_model: Modèle de sévérité (de base / attritionnelle) entraîné.
+        sev_model: Modèle de sévérité de base entraîné.
         propensity_model: Modèle optionnel de propension à dépasser le seuil de grand sinistre.
         excess_sev_model: Modèle optionnel de sévérité d'excès au-delà du seuil de grand sinistre.
-        calibration_factor: Facteur multiplicatif d'équilibre global (> 0.0, par défaut 1.0).
+        calibration_factor: Facteur multiplicatif d'équilibre global strictement positif (1.0 par défaut).
     """
 
     freq_model: FrequencyModel
@@ -62,7 +51,7 @@ class TechnicalTariffEngine:
     calibration_factor: float = 1.0
 
     def __post_init__(self) -> None:
-        """Convertit ``calibration_factor`` en flottant et vérifie la validité des composants."""
+        """Convertit `calibration_factor` en flottant et vérifie la validité des composants."""
         if isinstance(self.calibration_factor, int) and not isinstance(self.calibration_factor, bool):
             object.__setattr__(self, "calibration_factor", float(self.calibration_factor))
         if not self._rep_ok():
@@ -119,7 +108,7 @@ class TechnicalTariffEngine:
             )
 
     def _rep_ok(self) -> bool:
-        """Vérifie que tous les modèles fournis sont entraînés et que le facteur de calibration est > 0."""
+        """Vérifie que les modèles fournis sont entraînés et que `calibration_factor` est strictement positif."""
         if not (
             isinstance(self.freq_model, FrequencyModel)
             and self.freq_model.is_fitted
@@ -151,7 +140,7 @@ class TechnicalTariffEngine:
 
     @staticmethod
     def _validate_dataset(dataset: PolicyDataset) -> None:
-        """Vérifie que ``dataset`` est un PolicyDataset non vide."""
+        """Vérifie que `dataset` est un `PolicyDataset` non vide."""
         if not isinstance(dataset, PolicyDataset):
             raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
         if dataset.size() == 0:
@@ -167,7 +156,7 @@ class TechnicalTariffEngine:
             Tableau NumPy 1D de fréquences prédites strictement positives.
 
         Raises:
-            TypeError: Si ``dataset`` n'est pas un PolicyDataset.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
             EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_dataset(dataset)
@@ -177,10 +166,7 @@ class TechnicalTariffEngine:
         return freq_preds
 
     def predict_severity(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le coût moyen par sinistre attendu pour chaque police du jeu de données.
-
-        Si une couche de grands sinistres est présente, renvoie
-        ``severite_base + propension * severite_exces``.
+        """Prédit le coût moyen par sinistre attendu pour chaque police, en intégrant la couche d'excès si présente.
 
         Args:
             dataset: Jeu de données non vide.
@@ -189,7 +175,7 @@ class TechnicalTariffEngine:
             Tableau NumPy 1D de sévérités prédites strictement positives.
 
         Raises:
-            TypeError: Si ``dataset`` n'est pas un PolicyDataset.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
             EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_dataset(dataset)
@@ -205,16 +191,16 @@ class TechnicalTariffEngine:
         return total_sev
 
     def predict_technical_premium(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit la prime technique calibrée ``calibration_factor * frequence * severite``.
+        """Prédit la prime technique calibrée (`calibration_factor * frequence * severite`).
 
         Args:
             dataset: Jeu de données non vide.
 
         Returns:
-            Tableau NumPy 1D des primes techniques prédites (en euros).
+            Tableau NumPy 1D des primes techniques prédites en euros.
 
         Raises:
-            TypeError: Si ``dataset`` n'est pas un PolicyDataset.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
             EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_dataset(dataset)
@@ -229,17 +215,17 @@ class TechnicalTariffEngine:
         return tech_premium
 
     def predict_annual_technical_premium(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit la prime technique annuelle, c'est-à-dire pour une exposition d'un an (``e_i = 1``).
-
-        ``predict_technical_premium`` renvoie la prime de la période observée ``e_i``. Avec un
-        coefficient d'exposition estimé (``beta_e != 1``), la prime de la période n'est pas
-        proportionnelle à ``e_i`` : ``prime(e) = prime(1) * e ** beta_e``.
+        """Prédit la prime technique annualisée en évaluant le moteur pour une exposition unitaire (`e_i = 1`).
 
         Args:
             dataset: Jeu de données non vide.
 
         Returns:
-            Tableau NumPy 1D des primes techniques annuelles (en euros).
+            Tableau NumPy 1D des primes techniques annuelles en euros.
+
+        Raises:
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_dataset(dataset)
         return self.predict_technical_premium(dataset.with_exposure(1.0))
@@ -251,37 +237,31 @@ class TechnicalTariffEngine:
             new_factor: Nouveau facteur multiplicatif strictement positif.
 
         Returns:
-            Nouvelle instance de TechnicalTariffEngine.
+            Nouvelle instance de `TechnicalTariffEngine`.
 
         Raises:
-            TypeError: Si ``new_factor`` n'est pas un nombre réel.
-            ValueError: Si ``new_factor <= 0.0`` ou est non fini.
+            TypeError: Si `new_factor` n'est pas un nombre réel.
+            ValueError: Si `new_factor` est inférieur ou égal à 0 ou non fini.
         """
         assert self._rep_ok(), "TechnicalTariffEngine rep invariant violated before with_recalibrated_factor()"
         recalibrated = dataclasses.replace(self, calibration_factor=new_factor)
         assert recalibrated._rep_ok(), "TechnicalTariffEngine rep invariant violated after with_recalibrated_factor()"
         return recalibrated
 
-
 @dataclass(frozen=True)
 class MultiPerilTariffEngine:
-    """Moteur tarifaire multi-périls assemblant les garanties RC matérielle (MD) et RC corporelle (BI).
-
-    Conserve par défaut les deux périls ``MD`` et ``BI`` :
-    ``prime_technique_totale(X_i) = prime_MD(X_i) + prime_BI(X_i)``,
-    où chaque terme combine l'espérance de fréquence ``E[N_{i,p} | X_i]`` (exposition en offset)
-    et l'espérance de sévérité ``E[S_{i,p} | X_i]`` (Slide 25).
+    """Assemble les moteurs tarifaires des garanties RC matérielle (`MD`) et RC corporelle (`BI`).
 
     Args:
-        md_engine: Moteur tarifaire entraîné pour les dommages matériels (TPL_MD).
-        bi_engine: Moteur tarifaire entraîné pour les dommages corporels (TPL_BI), optionnel uniquement
-            si l'on souhaite restreindre ultérieurement le périmètre au seul matériel.
+        md_engine: Moteur tarifaire entraîné pour les dommages matériels (`TPL_MD`).
+        bi_engine: Moteur tarifaire optionnel entraîné pour les dommages corporels (`TPL_BI`).
     """
 
     md_engine: TechnicalTariffEngine
     bi_engine: Optional[TechnicalTariffEngine] = None
 
     def __post_init__(self) -> None:
+        """Vérifie que les moteurs de périls fournis sont valides et entraînés."""
         if not self._rep_ok():
             if not isinstance(self.md_engine, TechnicalTariffEngine) or not self.md_engine._rep_ok():
                 raise _TariffTypeError(
@@ -295,6 +275,7 @@ class MultiPerilTariffEngine:
                 )
 
     def _rep_ok(self) -> bool:
+        """Vérifie la validité des moteurs tarifaires `md_engine` et `bi_engine`."""
         md_ok = isinstance(self.md_engine, TechnicalTariffEngine) and self.md_engine._rep_ok()
         bi_ok = self.bi_engine is None or (
             isinstance(self.bi_engine, TechnicalTariffEngine) and self.bi_engine._rep_ok()
@@ -302,7 +283,18 @@ class MultiPerilTariffEngine:
         return md_ok and bi_ok
 
     def predict_technical_premium_components(self, dataset: PolicyDataset) -> dict[str, np.ndarray]:
-        """Prédit ``{'md': ..., 'bi': ..., 'total': ...}`` sur la période d'exposition observée de chaque contrat."""
+        """Prédit les composantes `md`, `bi` et `total` de la prime technique sur la période observée.
+
+        Args:
+            dataset: Jeu de données non vide.
+
+        Returns:
+            Dictionnaire contenant les tableaux NumPy 1D associés aux clés `md`, `bi` et `total`.
+
+        Raises:
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
+        """
         TechnicalTariffEngine._validate_dataset(dataset)
         assert self._rep_ok(), "MultiPerilTariffEngine rep invariant violated"
         prem_md = self.md_engine.predict_technical_premium(dataset)
@@ -316,7 +308,18 @@ class MultiPerilTariffEngine:
         return {"md": prem_md, "bi": prem_bi, "total": total}
 
     def predict_technical_premium(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit la prime technique totale ``MD + BI`` sur la période d'exposition observée."""
+        """Prédit la prime technique totale (`MD + BI`) sur la période d'exposition observée.
+
+        Args:
+            dataset: Jeu de données non vide.
+
+        Returns:
+            Tableau NumPy 1D des primes techniques totales en euros.
+
+        Raises:
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
+        """
         return self.predict_technical_premium_components(dataset)["total"]
 
     def predict_annual_technical_premium_components(
@@ -325,7 +328,19 @@ class MultiPerilTariffEngine:
         *,
         risk_year: Optional[int] = None,
     ) -> dict[str, np.ndarray]:
-        """Prédit ``{'md': ..., 'bi': ..., 'total': ...}`` pour une année complète d'exposition (``e_i = 1``)."""
+        """Prédit les composantes `md`, `bi` et `total` de la prime technique pour une exposition d'un an.
+
+        Args:
+            dataset: Jeu de données non vide.
+            risk_year: Année de risque cible optionnelle appliquée avant prédiction.
+
+        Returns:
+            Dictionnaire contenant les tableaux NumPy 1D associés aux clés `md`, `bi` et `total`.
+
+        Raises:
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
+        """
         TechnicalTariffEngine._validate_dataset(dataset)
         eval_ds = dataset.with_exposure(1.0)
         if risk_year is not None:
@@ -338,7 +353,19 @@ class MultiPerilTariffEngine:
         *,
         risk_year: Optional[int] = None,
     ) -> np.ndarray:
-        """Prédit la prime technique annuelle totale ``MD + BI`` (``e_i = 1``)."""
+        """Prédit la prime technique annuelle totale (`MD + BI`) pour une exposition d'un an.
+
+        Args:
+            dataset: Jeu de données non vide.
+            risk_year: Année de risque cible optionnelle appliquée avant prédiction.
+
+        Returns:
+            Tableau NumPy 1D des primes techniques annuelles totales en euros.
+
+        Raises:
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
+        """
         return self.predict_annual_technical_premium_components(dataset, risk_year=risk_year)["total"]
 
     def with_recalibrated_factors(
@@ -347,7 +374,18 @@ class MultiPerilTariffEngine:
         md_factor: Optional[float] = None,
         bi_factor: Optional[float] = None,
     ) -> "MultiPerilTariffEngine":
-        """Renvoie une nouvelle instance avec facteurs d'équilibre MD et/ou BI mis à jour."""
+        """Renvoie une nouvelle instance avec les facteurs d'équilibre `MD` et/ou `BI` mis à jour.
+
+        Args:
+            md_factor: Nouveau facteur de calibration pour `md_engine`, ou `None` pour le conserver.
+            bi_factor: Nouveau facteur de calibration pour `bi_engine`, ou `None` pour le conserver.
+
+        Returns:
+            Nouvelle instance de `MultiPerilTariffEngine`.
+
+        Raises:
+            ValueError: Si `bi_factor` est fourni alors que `bi_engine` est `None`, ou si un facteur est invalide.
+        """
         assert self._rep_ok()
         new_md = self.md_engine if md_factor is None else self.md_engine.with_recalibrated_factor(md_factor)
         if self.bi_engine is None:

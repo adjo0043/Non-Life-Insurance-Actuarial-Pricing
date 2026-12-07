@@ -1,19 +1,10 @@
-"""Forêt aléatoire de fréquence pour les périls matériel (MD) et corporel (BI).
+"""Ajuste une forêt aléatoire de fréquence pour les périls matériel (MD) et corporel (BI).
 
-Usage :
-    python scripts/frequency/run_frequency_rf.py -i Data/sample_auto_ulb.csv -o outputs/frequence_rf [--perils md bi]
-
-Pour chaque péril : grille (mtry, taille minimale des feuilles), mtry = 1 compris (Slide 76), jugée par
-l'erreur hors sac ; confirmation des cinq meilleurs couples en validation croisée 5 plis, avec des
-feuilles réduites à 80 % de leur taille dans les plis, qui n'ont que 80 % des polices (Slide 46) ; forêt
-retenue par la règle d'une erreur-type appariée (Slides 43, 50) : le couple le plus parcimonieux
-(feuilles les plus grandes, puis mtry le plus petit) dont la déviance 5-CV reste à moins d'une
-erreur-type du minimum. Suivent la comparaison appariée au GLM sélectionné, l'importance par
-permutation hors sac, la trajectoire hors sac, les dépendances partielles et les prédictions game.
-
-Sorties par péril : rf_<péril>_grid_oob.csv, rf_<péril>_grid_cv.csv, rf_<péril>_importance.csv,
-rf_<péril>_oob_path.csv, game_predictions_rf_<péril>.csv et figures fig_rf_<péril>_*.png ;
-summary_rf.csv pour l'ensemble des périls.
+Pour chaque péril, une grille sur `mtry` et la taille minimale des feuilles est criblée par
+déviance hors sac, puis les cinq meilleurs couples sont confirmés en validation croisée 5 plis
+avec mise à l'échelle des feuilles à 80 %. Le modèle retenu applique la règle de parcimonie à une
+erreur-type appariée et produit `rf_<péril>_*.csv`, les figures `fig_rf_<péril>_*.png`,
+`game_predictions_rf_<péril>.csv` et `summary_rf.csv`.
 """
 
 from __future__ import annotations
@@ -56,8 +47,7 @@ from _common import (  # noqa: E402
     write_game_predictions,
 )
 
-# Grilles par péril : la sinistralité BI, quinze fois plus rare, appelle des feuilles plus grandes, plus
-# d'exposition par feuille, une crédibilité plus forte des feuilles et des modalités, des modalités regroupées plus tôt.
+# BI étant beaucoup moins sinistré que MD, sa grille impose des feuilles plus grandes, plus d'exposition par feuille et un lissage plus fort.
 GRIDS: dict[str, dict[str, tuple[int, ...]]] = {
     "md": {"mtry": (1, 2, 3, 4, 6, 9, 13, 18), "nodesize": (100, 250, 500, 1000, 2500, 5000)},
     "bi": {"mtry": (1, 2, 3, 4, 6, 9, 13, 18), "nodesize": (500, 1000, 2500, 5000, 10000)},
@@ -67,18 +57,14 @@ SETTINGS: dict[str, dict[str, float]] = {
     "bi": {"min_leaf_exposure": 250.0, "leaf_prior_gamma": 2.0, "min_category_exposure": 2500.0, "cat_smooth": 100.0},
 }
 GEO_GRANULARITY = "province_region"
-# Un pli 5-CV n'a que 80 % des polices : les tailles minimales de feuille y sont réduites d'autant (Slide 46).
+# Un pli 5-CV ne contenant que 80 % des polices, les tailles minimales de feuille sont réduites dans la même proportion.
 CV_LEAF_SCALE = 0.8
 N_CONFIRMED = 5
 # compute_oob et n_jobs ne changent pas les prédictions : ils restent hors de la signature du cache.
 IGNORED = frozenset({"compute_oob", "n_jobs"})
 
-
 def _rf(peril: str, mtry: int, nodesize: int, n_trees: int, seed: int, *, oob: bool, leaf_scale: float = 1.0) -> PoissonRandomForestFrequencyModel:
-    """Forêt de fréquence sur les variables communes aux modèles d'apprentissage automatique.
-
-    ``leaf_scale`` réduit la taille et l'exposition minimales des feuilles (0,8 dans les plis de validation croisée).
-    """
+    """Construit une forêt aléatoire de fréquence avec mise à l'échelle éventuelle des feuilles."""
     st = SETTINGS[peril]
     return PoissonRandomForestFrequencyModel(
         PHASE, ML_FEATURES, n_estimators=n_trees, max_features=mtry, min_samples_leaf=max(1, int(round(leaf_scale * nodesize))),
@@ -87,9 +73,17 @@ def _rf(peril: str, mtry: int, nodesize: int, n_trees: int, seed: int, *, oob: b
         compute_oob=oob, random_state=seed, include_risk_year=True,
     )
 
-
 def oob_grid(data: PerilData, n_trees: int, seed: int) -> pd.DataFrame:
-    """Erreur hors sac de chaque couple (mtry, nodesize) de la grille du péril."""
+    """Évalue la déviance hors sac de chaque couple (`mtry`, `nodesize`) de la grille du péril.
+
+    Args:
+        data: Données préparées du péril.
+        n_trees: Nombre d'arbres utilisés pour le criblage hors sac.
+        seed: Graine aléatoire pour la reproductibilité.
+
+    Returns:
+        DataFrame recensant la déviance hors sac et le temps de calcul par réglage.
+    """
     rows = []
     for nodesize in GRIDS[data.peril]["nodesize"]:
         for mtry in GRIDS[data.peril]["mtry"]:
@@ -99,12 +93,19 @@ def oob_grid(data: PerilData, n_trees: int, seed: int) -> pd.DataFrame:
             print(f"[{data.tag}] mtry={mtry:2d}  nodesize={nodesize:5d}  déviance hors sac={rows[-1]['dev_oob']:.6f}  ({rows[-1]['temps_s']:.0f} s)", flush=True)
     return pd.DataFrame(rows)
 
-
 def select_1se(cv_grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Minimum 5-CV et couple le plus parcimonieux à moins d'une erreur-type appariée de ce minimum.
+    """Sélectionne le couple le plus parcimonieux à moins d'une erreur-type appariée du minimum 5-CV.
 
-    La parcimonie s'ordonne ainsi : feuilles les plus grandes, puis mtry le plus petit (arbres plus
-    aléatoires, moins corrélés), puis déviance 5-CV.
+    L'ordre de parcimonie privilégie les feuilles les plus grandes, puis le plus petit `mtry`, puis la
+    plus faible déviance 5-CV.
+
+    Args:
+        cv_grid: Tableau des résultats de validation croisée des candidats confirmés.
+        data: Données et découpage en plis du péril évalué.
+
+    Returns:
+        Tuple contenant la grille enrichie des écarts appariés, la ligne du minimum 5-CV et la
+        ligne retenue selon la règle d'une erreur-type.
     """
     fold_cols = [f"pli_{k + 1}" for k in range(len(data.folds))]
     fold_sizes = np.array([len(idx) for _, _, idx in data.folds], dtype=np.float64)
@@ -122,9 +123,15 @@ def select_1se(cv_grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd
     out["chosen_1se"] = out.index == best_idx
     return out, out.loc[min_idx], out.loc[best_idx]
 
-
 def plot_grid(data: PerilData, grid: pd.DataFrame, best: pd.Series, outdir: Path) -> None:
-    """Déviance hors sac selon mtry, une courbe par taille minimale de feuille ; couple retenu entouré."""
+    """Trace la déviance hors sac selon `mtry` par taille minimale de feuille en marquant le couple retenu.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        grid: Grille des déviances hors sac.
+        best: Ligne du couple retenu en validation croisée.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     fig, ax = plt.subplots(figsize=(7.2, 4.4))
     for ns, sub in grid.groupby("nodesize"):
         sub = sub.sort_values("mtry")
@@ -143,9 +150,14 @@ def plot_grid(data: PerilData, grid: pd.DataFrame, best: pd.Series, outdir: Path
     fig.savefig(outdir / f"fig_rf_{data.peril}_grid.png", dpi=150)
     plt.close(fig)
 
-
 def plot_importance(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
-    """Hausse de la déviance hors sac quand chaque variable est permutée."""
+    """Trace l'importance des variables par permutation hors sac.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        table: Table d'importance contenant les colonnes `feature` et `importance`.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     t = table.iloc[::-1]
     fig, ax = plt.subplots(figsize=(6.5, 0.28 * len(t) + 1.4))
     ax.barh(t["feature"], t["importance"] * 1e4, color=BLUE)
@@ -157,9 +169,14 @@ def plot_importance(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_rf_{data.peril}_importance.png", dpi=150)
     plt.close(fig)
 
-
 def plot_oob_path(data: PerilData, path_df: pd.DataFrame, outdir: Path) -> None:
-    """Erreur hors sac selon le nombre d'arbres."""
+    """Trace l'évolution de la déviance hors sac selon le nombre d'arbres de la forêt retenue.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        path_df: Table contenant `n_trees` et `oob_mean_deviance`.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     fig, ax = plt.subplots(figsize=(7.0, 3.8))
     ax.plot(path_df["n_trees"], path_df["oob_mean_deviance"], color=BLUE, lw=1.6)
     ax.axhline(float(path_df["oob_mean_deviance"].iloc[-1]), color=GREY, lw=0.8, ls="--")
@@ -172,9 +189,17 @@ def plot_oob_path(data: PerilData, path_df: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_rf_{data.peril}_oob_path.png", dpi=150)
     plt.close(fig)
 
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Calibration, validation croisée, diagnostics et prédictions game de la forêt d'un péril."""
+    """Exécute le criblage hors sac, la validation croisée, les diagnostics et les prédictions de la forêt.
+
+    Args:
+        data: Données d'apprentissage, de jeu et plis de validation du péril.
+        args: Arguments de ligne de commande.
+        outdir: Répertoire de sortie des tables, figures et prédictions.
+
+    Returns:
+        Dictionnaire de synthèse des métriques et hyperparamètres retenus pour le péril.
+    """
     start, peril = time.time(), data.peril
     cache_dir = resolve_oof_cache_dir(outdir)
     grid = oob_grid(data, args.grid_trees, args.seed)
@@ -214,9 +239,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
           f"(minimum 5-CV : mtry={int(best_min['mtry'])}, nodesize={int(best_min['nodesize'])}) ; terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-
 def main() -> None:
-    """Exécute la forêt pour les périls demandés."""
+    """Lance l'ajustement de la forêt aléatoire pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -233,7 +257,6 @@ def main() -> None:
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_rf", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

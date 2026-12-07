@@ -32,13 +32,11 @@ DEFAULT_EXPOSURE_BAND_EDGES: Final[tuple[float, ...]] = (
 )
 _MISSING_LABEL: Final[str] = "Missing"
 
-
 def _freeze(arr: np.ndarray, dtype: type = np.float64) -> np.ndarray:
     """Renvoie une copie en lecture seule du tableau NumPy."""
     out = np.array(arr, dtype=dtype, copy=True)
     out.flags.writeable = False
     return out
-
 
 def _observed_claims(dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Renvoie (exposition, nombre, montant, année) en vérifiant que les cibles sont observées."""
@@ -56,18 +54,16 @@ def _observed_claims(dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np
         raise ValueError("admi_risk_exposure must be finite and > 0.")
     return e, n, c, yr
 
-
 def _garwood_interval(claims: np.ndarray, exposure: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Intervalle de confiance exact (Garwood) à 95 % de la fréquence de Poisson k / E."""
+    """Calcule l'intervalle de confiance exact à 95 % de la fréquence de Poisson `k / E`."""
     k = claims.astype(np.float64)
     lower = np.where(k > 0.0, stats.chi2.ppf(0.025, 2.0 * k) / 2.0, 0.0)
     upper = stats.chi2.ppf(0.975, 2.0 * k + 2.0) / 2.0
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(exposure > 0, lower / exposure, np.nan), np.where(exposure > 0, upper / exposure, np.nan)
 
-
 def _severity_factors(years: np.ndarray, severity_index: Optional[Mapping[int, float]]) -> np.ndarray:
-    """Facteur d'indexation de chaque police selon son exercice (1 partout sans indice)."""
+    """Calcule le facteur d'indexation de chaque police selon son exercice (1 partout sans indice)."""
     if severity_index is None:
         return np.ones(years.shape, dtype=np.float64)
     missing = sorted(set(int(y) for y in years.tolist()) - set(int(k) for k in severity_index))
@@ -78,10 +74,23 @@ def _severity_factors(years: np.ndarray, severity_index: Optional[Mapping[int, f
         raise ValueError("severity_index factors must be finite and > 0.")
     return factors
 
-
 @dataclass(frozen=True)
 class GroupedClaimsTable:
-    """Sinistralité agrégée par groupe (une ligne par modalité ou tranche)."""
+    """Sinistralité agrégée par groupe, à raison d'une ligne par modalité ou tranche.
+
+    Args:
+        variable: Nom de la variable ou du regroupement analysé.
+        labels: Libellés uniques des groupes dans l'ordre d'affichage.
+        n_policies: Nombre de polices par groupe.
+        exposure: Exposition cumulée par groupe.
+        claims: Nombre cumulé de sinistres par groupe.
+        frequency: Fréquence observée (`claims / exposure`) par groupe.
+        freq_ci_low: Borne inférieure de l'intervalle de confiance à 95 % de la fréquence.
+        freq_ci_high: Borne supérieure de l'intervalle de confiance à 95 % de la fréquence.
+        severity_mean: Coût moyen par sinistre dans chaque groupe.
+        severity_median: Médiane des coûts moyens individuels des polices sinistrées.
+        severity_se: Erreur-type estimée du coût moyen par groupe (optionnel).
+    """
 
     variable: str
     labels: tuple[str, ...]
@@ -96,6 +105,7 @@ class GroupedClaimsTable:
     severity_se: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
+        """Gèle les tableaux internes en lecture seule et vérifie les invariants."""
         if self.severity_se is None:
             object.__setattr__(self, "severity_se", np.full(len(self.labels), np.nan))
         for name in (
@@ -107,6 +117,7 @@ class GroupedClaimsTable:
         assert self._rep_ok(), "GroupedClaimsTable violated its representation invariant."
 
     def _rep_ok(self) -> bool:
+        """Vérifie la cohérence des dimensions, de l'unicité des libellés et des signes."""
         k = len(self.labels)
         if not (isinstance(self.variable, str) and self.variable and k > 0):
             return False
@@ -121,7 +132,11 @@ class GroupedClaimsTable:
         return bool(np.all(self.exposure >= 0.0) and np.all(self.claims >= 0.0) and np.all(self.n_policies >= 0))
 
     def to_records(self) -> list[dict[str, float | int | str]]:
-        """Renvoie le tableau sous forme de liste de dictionnaires (affichage, export CSV)."""
+        """Convertit le tableau en liste de dictionnaires pour l'affichage ou l'export CSV.
+
+        Returns:
+            Liste de dictionnaires contenant les statistiques agrégées de chaque groupe.
+        """
         return [
             {
                 "variable": self.variable,
@@ -139,7 +154,6 @@ class GroupedClaimsTable:
             for i in range(len(self.labels))
         ]
 
-
 def summarize_claims_by_group(
     dataset: PolicyDataset,
     group_labels: Sequence[str] | np.ndarray,
@@ -148,7 +162,23 @@ def summarize_claims_by_group(
     order: Optional[Sequence[str]] = None,
     severity_index: Optional[Mapping[int, float]] = None,
 ) -> GroupedClaimsTable:
-    """Agrège exposition, sinistres et sévérité selon un vecteur de libellés de groupe."""
+    """Agrège exposition, sinistres, fréquence et sévérité selon un vecteur de libellés de groupe.
+
+    Args:
+        dataset: Jeu de données contenant les cibles observées.
+        group_labels: Libellé de groupe associé à chaque police.
+        variable: Nom de la variable ou du regroupement analysé.
+        order: Ordre d'affichage souhaité des groupes (ordre lexicographique par défaut).
+        severity_index: Facteurs optionnels d'indexation des coûts par exercice.
+
+    Returns:
+        Tableau `GroupedClaimsTable` résumant la sinistralité par groupe.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `group_labels` n'a pas la taille du jeu de données ou si les cibles sont invalides.
+    """
     e, n, c, yr = _observed_claims(dataset)
     c = c * _severity_factors(yr, severity_index)
     if isinstance(group_labels, np.ndarray) and group_labels.dtype.kind == "U":
@@ -228,9 +258,8 @@ def summarize_claims_by_group(
         severity_se=sev_se,
     )
 
-
 def _band_labels(values: np.ndarray, edges: Sequence[float], *, digits: int = 4) -> tuple[np.ndarray, list[str]]:
-    """Discrétise des valeurs en tranches [a, b) ; NaN -> ``Missing``."""
+    """Discrétise des valeurs numériques en tranches [a, b) en mappant les NaN vers `Missing`."""
     e_arr = np.asarray(edges, dtype=np.float64)
     if e_arr.ndim != 1 or e_arr.size < 2 or np.any(np.diff(e_arr) <= 0.0):
         raise ValueError("edges must be a strictly increasing sequence of at least 2 values.")
@@ -244,10 +273,23 @@ def _band_labels(values: np.ndarray, edges: Sequence[float], *, digits: int = 4)
     order = names + ([_MISSING_LABEL] if nan_mask.any() else [])
     return out, order
 
-
 @dataclass(frozen=True)
 class ExposureProportionalityAudit:
-    """Test de la proportionnalité ``E[N_i] = lambda * e_i`` sous-jacente à l'offset ``log(exposition)``."""
+    """Résultat du test de proportionnalité `E[N_i] = λ · e_i` sous-jacent à l'offset `log(exposition)`.
+
+    Args:
+        table: Table de sinistralité par tranche d'exposition.
+        pearson_contribution: Contribution de chaque tranche à la statistique du chi-deux de Pearson.
+        pearson_share: Part relative de chaque tranche dans la statistique de Pearson totale.
+        lambda_hat: Fréquence moyenne globale estimée sur le portefeuille.
+        phi_pearson: Paramètre de dispersion de Pearson.
+        beta_log_exposure: Élasticité estimée de la fréquence par rapport à `log(exposition)`.
+        se_beta_log_exposure: Erreur-type de `beta_log_exposure`.
+        deviance_offset: Déviance du modèle de Poisson avec offset fixé à 1.
+        deviance_free: Déviance du modèle de Poisson avec coefficient libre sur `log(exposition)`.
+        lr_statistic: Statistique du test du rapport de vraisemblance (`deviance_offset - deviance_free`).
+        lr_p_value: p-valeur du test du rapport de vraisemblance (chi-deux à 1 degré de liberté).
+    """
 
     table: GroupedClaimsTable
     pearson_contribution: np.ndarray
@@ -262,11 +304,13 @@ class ExposureProportionalityAudit:
     lr_p_value: float
 
     def __post_init__(self) -> None:
+        """Gèle les tableaux internes en lecture seule et vérifie les invariants."""
         object.__setattr__(self, "pearson_contribution", _freeze(self.pearson_contribution))
         object.__setattr__(self, "pearson_share", _freeze(self.pearson_share))
         assert self._rep_ok(), "ExposureProportionalityAudit violated its representation invariant."
 
     def _rep_ok(self) -> bool:
+        """Vérifie la cohérence des dimensions, bornes et finitude des statistiques d'audit."""
         k = len(self.table.labels)
         finite_scalars = (
             self.lambda_hat, self.phi_pearson,
@@ -286,7 +330,6 @@ class ExposureProportionalityAudit:
             and bool(np.isclose(self.pearson_share.sum(), 1.0) or self.pearson_share.sum() == 0.0)
         )
 
-
 def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     """Calcule la déviance de Poisson totale entre observations et prédictions."""
     pos = y > 0.0
@@ -295,7 +338,6 @@ def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
         dev[pos] = y[pos] * np.log(y[pos] / np.maximum(mu[pos], 1e-300))
     return float(2.0 * np.sum(dev - (y - mu)))
 
-
 def _fit_poisson_log_exposure(
     y: np.ndarray,
     log_e: np.ndarray,
@@ -303,7 +345,7 @@ def _fit_poisson_log_exposure(
     max_iter: int = 100,
     tol: float = 1e-10,
 ) -> tuple[float, float, float]:
-    """Ajuste ``log(mu) = a + b * log(e)`` par Newton-Raphson et renvoie (b, se(b), déviance)."""
+    """Ajuste `log(mu) = a + b * log(e)` par Newton-Raphson et renvoie `(b, se(b), déviance)`."""
     y_sum = float(np.sum(y))
     if y_sum <= 0.0:
         return float("nan"), float("nan"), 0.0
@@ -337,12 +379,25 @@ def _fit_poisson_log_exposure(
         se_1 = float("nan")
     return float(beta[1]), se_1, _poisson_deviance(y, mu)
 
-
 def audit_exposure_proportionality(
     dataset: PolicyDataset,
     band_edges: Sequence[float] = DEFAULT_EXPOSURE_BAND_EDGES,
 ) -> ExposureProportionalityAudit:
-    """Teste l'hypothèse de proportionnalité de la fréquence à l'exposition."""
+    """Teste l'hypothèse de proportionnalité de la fréquence à l'exposition.
+
+    Args:
+        dataset: Jeu de données contenant les cibles observées.
+        band_edges: Bornes strictement croissantes des tranches d'exposition.
+
+    Returns:
+        Objet `ExposureProportionalityAudit` contenant la table par tranche, les contributions
+        de Pearson et les résultats du test du rapport de vraisemblance.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `band_edges` est invalide ou ne couvre pas toutes les expositions.
+    """
     e, n, _, _ = _observed_claims(dataset)
     labels, order = _band_labels(e, band_edges)
     table = summarize_claims_by_group(dataset, labels, variable="admi_risk_exposure", order=order)
@@ -372,9 +427,8 @@ def audit_exposure_proportionality(
         lr_p_value=float(stats.chi2.sf(lr, df=1)),
     )
 
-
 def _categorical_labels(arr: np.ndarray) -> np.ndarray:
-    """Libellés textuels d'une colonne catégorielle ou entière (NaN -> ``Missing``)."""
+    """Convertit une colonne catégorielle ou entière en libellés textuels (NaN mappé vers `Missing`)."""
     if arr.dtype.kind in ("U", "S"):
         uniq, inv = np.unique(arr, return_inverse=True)
         mapped = np.array(
@@ -398,7 +452,6 @@ def _categorical_labels(arr: np.ndarray) -> np.ndarray:
     )
     return mapped[inv]
 
-
 def one_way_claims_table(
     dataset: PolicyDataset,
     column: str,
@@ -407,7 +460,22 @@ def one_way_claims_table(
     values: Optional[np.ndarray] = None,
     severity_index: Optional[Mapping[int, float]] = None,
 ) -> GroupedClaimsTable:
-    """Analyse univariée de la fréquence et de la sévérité selon une variable tarifaire."""
+    """Calcule la table univariée de fréquence et de sévérité selon une variable tarifaire.
+
+    Args:
+        dataset: Jeu de données contenant les cibles observées.
+        column: Nom de la colonne à analyser.
+        bin_edges: Bornes optionnelles pour discrétiser une variable numérique.
+        values: Vecteur externe remplaçant la colonne du jeu de données (optionnel).
+        severity_index: Facteurs optionnels d'indexation des coûts par exercice.
+
+    Returns:
+        Tableau `GroupedClaimsTable` résumant la sinistralité par modalité ou tranche.
+
+    Raises:
+        ValueError: Si `values` n'a pas la taille du jeu de données ou si `bin_edges` est invalide.
+        KeyError: Si `column` est absente du jeu de données lorsque `values` vaut `None`.
+    """
     arr = np.asarray(values) if values is not None else np.asarray(dataset.column_array(column))
     if arr.shape != (dataset.size(),):
         raise ValueError(f"values for {column!r} must have length {dataset.size()}.")
@@ -422,14 +490,26 @@ def one_way_claims_table(
         order = None
     return summarize_claims_by_group(dataset, labels, variable=column, order=order, severity_index=severity_index)
 
-
 def claims_by_year_and_level(
     dataset: PolicyDataset,
     column: str,
     *,
     values: Optional[np.ndarray] = None,
 ) -> GroupedClaimsTable:
-    """Croise ``admi_risk_year`` avec une variable catégorielle ou une indicatrice."""
+    """Croise `admi_risk_year` avec une variable catégorielle ou une indicatrice.
+
+    Args:
+        dataset: Jeu de données contenant les cibles observées.
+        column: Nom de la variable croisée avec l'exercice.
+        values: Vecteur externe remplaçant la colonne du jeu de données (optionnel).
+
+    Returns:
+        Tableau `GroupedClaimsTable` contenant les statistiques pour chaque couple année-modalité.
+
+    Raises:
+        ValueError: Si `values` n'a pas la taille du jeu de données.
+        KeyError: Si `column` est absente du jeu de données lorsque `values` vaut `None`.
+    """
     _, _, _, yr = _observed_claims(dataset)
     arr = np.asarray(values) if values is not None else np.asarray(dataset.column_array(column))
     if arr.shape != yr.shape:
@@ -445,28 +525,26 @@ def claims_by_year_and_level(
     order = [f"{y} | {l}" for y in yr_strs for l in levels]
     return summarize_claims_by_group(dataset, labels, variable=f"admi_risk_year x {column}", order=order)
 
-
 def severity_inflation_index(
     dataset: PolicyDataset,
     *,
     base_year: int = 2024,
     cap_quantile: Optional[float] = None,
 ) -> Mapping[int, float]:
-    """Facteurs d'indexation des sévérités au niveau de ``base_year`` : ``S_base / S_t``.
+    """Calcule les facteurs d'indexation des sévérités au niveau de `base_year` (`S_base / S_t`).
 
     Args:
         dataset: Jeu de données à cibles observées.
         base_year: Exercice de référence ramené au facteur 1,0.
-        cap_quantile: Quantile optionnel dans ``(0, 1)`` (ex. ``0.95``) plafonnant les coûts
-            unitaires ``S_i = C_i / N_i`` avant le calcul de ``S_t`` afin d'éviter qu'un ou
-            deux sinistres extrêmes ne biaisent l'indice d'inflation d'un exercice entier.
-            ``None`` (par défaut) conserve la moyenne brute ``sum C_i / sum N_i``.
+        cap_quantile: Quantile optionnel dans `(0, 1)` (ex. `0.95`) plafonnant les coûts
+            unitaires `S_i = C_i / N_i` avant le calcul de `S_t` afin d'éviter que quelques
+            sinistres extrêmes ne biaisent l'indice d'un exercice. `None` conserve la moyenne brute.
 
     Returns:
-        Mapping en lecture seule ``{exercice: facteur}``.
+        Mapping en lecture seule `{exercice: facteur}`.
 
     Raises:
-        ValueError: Si ``base_year`` est absente, ``cap_quantile`` invalide ou une année sans sinistre.
+        ValueError: Si `base_year` est absente, `cap_quantile` invalide ou une année sans sinistre.
     """
     _, n, c, yr = _observed_claims(dataset)
     years = sorted(set(int(y) for y in yr.tolist()))

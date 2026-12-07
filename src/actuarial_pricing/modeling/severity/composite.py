@@ -24,12 +24,11 @@ __all__ = [
     "GPDExcessSeverityModel",
 ]
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
+    """Vérifie qu'une valeur est un nombre réel fini dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
-
 
 def _compute_year_thresholds(
     dataset: PolicyDataset,
@@ -38,7 +37,7 @@ def _compute_year_thresholds(
     *,
     inflation_cap_quantile: float = 0.95,
 ) -> tuple[float, Mapping[int, float]]:
-    """Apprend sans fuite le seuil de référence ``u_ref`` et les facteurs d'indexation annuels sur ``dataset``."""
+    """Apprend sans fuite le seuil de référence `u_ref` et les facteurs d'indexation annuels sur `dataset`."""
     try:
         idx_map = dict(
             severity_inflation_index(dataset, base_year=reference_year, cap_quantile=inflation_cap_quantile)
@@ -54,21 +53,20 @@ def _compute_year_thresholds(
     factors = np.array([float(idx_map.get(int(y), 1.0)) for y in years[hit]], dtype=np.float64)
     indexed = unit_sev * factors
     u_ref = float(np.quantile(indexed, threshold_quantile))
-    # Seuil nominal par année t : u_t = u_ref / factor_t (car S_t * factor_t > u_ref <=> S_t > u_ref / factor_t)
+    # Seuil nominal annuel u_t = u_ref / factor_t pour aligner le dépassement en euros constants
     thresholds_by_year = {int(y): u_ref / max(float(f), 1e-8) for y, f in idx_map.items()}
     return u_ref, MappingProxyType(thresholds_by_year)
-
 
 def _policy_thresholds(
     years: np.ndarray,
     thresholds_by_year: Mapping[int, float],
     default_u: float,
 ) -> np.ndarray:
+    """Associe à chaque police le seuil correspondant à son année de risque."""
     return np.array([float(thresholds_by_year.get(int(y), default_u)) for y in years], dtype=np.float64)
 
-
 class AttritionalSeverityModel(SeverityModel):
-    """Modèle de sévérité attritionnelle : ajuste un ``SeverityModel`` sur ``min(S_i, u_t)``."""
+    """Modèle de sévérité attritionnelle ajustant un `SeverityModel` sur les coûts plafonnés au seuil."""
 
     def __init__(
         self,
@@ -76,6 +74,16 @@ class AttritionalSeverityModel(SeverityModel):
         *,
         threshold_quantile: float = 0.95,
     ) -> None:
+        """Initialise le modèle de sévérité attritionnelle.
+
+        Args:
+            inner_model: Modèle de sévérité interne ajusté sur les coûts écrêtés.
+            threshold_quantile: Quantile définissant le seuil de plafonnement des sinistres.
+
+        Raises:
+            TypeError: Si `inner_model` n'est pas une instance de `SeverityModel`.
+            ValueError: Si les paramètres du modèle sont invalides.
+        """
         if not isinstance(inner_model, SeverityModel):
             raise TypeError(f"inner_model must be a SeverityModel, got {type(inner_model).__name__}")
         super().__init__(
@@ -96,9 +104,11 @@ class AttritionalSeverityModel(SeverityModel):
             raise ValueError("Invalid parameters for AttritionalSeverityModel")
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres du modèle attritionnel."""
         return {"threshold_quantile": self._threshold_quantile, "inner": dict(self._inner_template.hyperparameters)}
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Plafonne les sinistres au seuil annuel appris puis ajuste le modèle interne."""
         u_ref, u_by_yr = _compute_year_thresholds(
             prepared_dataset, self._threshold_quantile, self.reference_prediction_year
         )
@@ -117,20 +127,21 @@ class AttritionalSeverityModel(SeverityModel):
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit la sévérité attritionnelle via le modèle interne ajusté."""
         if self._fitted_inner is None:
             raise UnfittedModelError("AttritionalSeverityModel must be fitted before predict()")
         return self._fitted_inner.predict(dataset)
 
     def _rep_ok(self) -> bool:
+        """Vérifie la validité du modèle interne et du quantile de seuil."""
         return (
             super()._rep_ok()
             and isinstance(self._inner_template, SeverityModel)
             and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
         )
 
-
 class ExceedancePropensityModel(ActuarialModel):
-    """Modèle de propension ``P(S_i > u_t | N_i >= 1, X_i)`` (régression logistique régularisée)."""
+    """Modèle de propension au dépassement du seuil par régression logistique régularisée."""
 
     def __init__(
         self,
@@ -142,6 +153,19 @@ class ExceedancePropensityModel(ActuarialModel):
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
     ) -> None:
+        """Initialise le modèle de propension au dépassement de seuil.
+
+        Args:
+            phase: Phase de modélisation du tarif.
+            features: Liste optionnelle des variables explicatives.
+            threshold_quantile: Quantile définissant le seuil de dépassement.
+            alpha: Intensité de la pénalisation L2 de la régression logistique.
+            include_risk_year: Si `True`, inclut l'année de risque comme variable de contrôle.
+            reference_prediction_year: Année de référence utilisée en prédiction.
+
+        Raises:
+            ValueError: Si les paramètres du modèle sont invalides.
+        """
         super().__init__(
             phase,
             features,
@@ -156,12 +180,15 @@ class ExceedancePropensityModel(ActuarialModel):
             raise ValueError("Invalid parameters for ExceedancePropensityModel")
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres du modèle de propension."""
         return {"threshold_quantile": self._threshold_quantile, "alpha": self._alpha}
 
     def _prepare_training_subset(self, dataset: PolicyDataset) -> PolicyDataset:
+        """Filtre le jeu de données pour ne conserver que les polices sinistrées."""
         return dataset.filter_positive_claims()
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Estime la probabilité de dépassement du seuil par régression logistique pondérée."""
         u_ref, u_by_yr = _compute_year_thresholds(
             prepared_dataset, self._threshold_quantile, self.reference_prediction_year
         )
@@ -190,7 +217,7 @@ class ExceedancePropensityModel(ActuarialModel):
         pen = np.full(p_cols, max(self._alpha, 1e-6) * w_sum, dtype=np.float64)
         pen[0] = 0.0
 
-        # Newton-Raphson logistique pondéré
+        # Optimisation par Newton-Raphson pondéré
         for _ in range(50):
             eta = np.clip(x @ beta, -15.0, 15.0)
             prob = 1.0 / (1.0 + np.exp(-eta))
@@ -208,6 +235,7 @@ class ExceedancePropensityModel(ActuarialModel):
         return self._fitted_copy(prepared_dataset, _design=design, _beta=beta)
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit la probabilité qu'un sinistre dépasse le seuil annuel."""
         if self._design is None or self._beta is None:
             raise UnfittedModelError("ExceedancePropensityModel must be fitted before predict()")
         eff_years = self._effective_risk_years(dataset, fitting=False)
@@ -216,15 +244,15 @@ class ExceedancePropensityModel(ActuarialModel):
         return np.clip(1.0 / (1.0 + np.exp(-eta)), 1e-6, 1.0 - 1e-6)
 
     def _rep_ok(self) -> bool:
+        """Vérifie la validité du quantile de seuil et du paramètre de régularisation."""
         return (
             super()._rep_ok()
             and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
             and _is_real(self._alpha, 0.0)
         )
 
-
 class GPDExcessSeverityModel(SeverityModel):
-    """Modèle d'excès moyen au-delà du seuil ``u_t`` par loi de Pareto généralisée (EVT) indexée."""
+    """Modèle d'excès moyen au-delà du seuil `u_t` par loi de Pareto généralisée (GPD) indexée."""
 
     def __init__(
         self,
@@ -236,6 +264,19 @@ class GPDExcessSeverityModel(SeverityModel):
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
     ) -> None:
+        """Initialise le modèle d'excès de sévérité par loi de Pareto généralisée.
+
+        Args:
+            phase: Phase de modélisation du tarif.
+            features: Liste optionnelle des variables explicatives.
+            threshold_quantile: Quantile définissant le seuil de déclenchement des excès.
+            max_xi: Borne supérieure appliquée au paramètre de forme de la loi GPD.
+            include_risk_year: Si `True`, réindexe les excès prédits selon l'année de risque.
+            reference_prediction_year: Année de référence utilisée pour l'indexation.
+
+        Raises:
+            ValueError: Si les paramètres du modèle sont invalides.
+        """
         super().__init__(
             phase,
             features,
@@ -254,7 +295,14 @@ class GPDExcessSeverityModel(SeverityModel):
 
     @property
     def gpd_params(self) -> dict[str, float]:
-        """Paramètres GPD appris au niveau de référence ``(u_ref, xi, sigma, mean_excess_ref)``."""
+        """Renvoie les paramètres GPD appris au niveau de l'année de référence.
+
+        Returns:
+            Dictionnaire contenant `u_ref`, `xi`, `sigma` et `mean_excess_ref`.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'a pas encore été entraîné.
+        """
         if not self._is_fitted:
             raise UnfittedModelError("GPDExcessSeverityModel is not fitted")
         return {
@@ -265,9 +313,11 @@ class GPDExcessSeverityModel(SeverityModel):
         }
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres du modèle d'excès GPD."""
         return {"threshold_quantile": self._threshold_quantile, "max_xi": self._max_xi}
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste une loi GPD sur les excès indexés à l'année de référence."""
         u_ref, u_by_yr = _compute_year_thresholds(
             prepared_dataset, self._threshold_quantile, self.reference_prediction_year
         )
@@ -286,7 +336,7 @@ class GPDExcessSeverityModel(SeverityModel):
             xi_eff = float(np.clip(xi_hat, -0.45, self._max_xi))
             gpd_mean = float(sigma_hat / max(1.0 - xi_eff, 1e-3))
             emp_mean = float(np.mean(excess))
-            # Stabilisation : si xi_hat approche la zone de variance/moyenne infinie, ancre sur l'excès moyen empirique
+            # Stabilise l'excès moyen vers l'estimateur empirique lorsque xi approche la zone instable
             mean_excess_ref = emp_mean if xi_hat >= self._max_xi else 0.5 * (gpd_mean + emp_mean) if xi_hat > 0.5 else gpd_mean
         elif excess.size > 0:
             xi_eff, sigma_hat = 0.0, float(np.mean(excess))
@@ -305,6 +355,7 @@ class GPDExcessSeverityModel(SeverityModel):
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit l'excès moyen au-delà du seuil, réindexé sur l'année de risque si activé."""
         if self._thresholds_by_year is None:
             raise UnfittedModelError("GPDExcessSeverityModel must be fitted before predict()")
         if self.include_risk_year:
@@ -315,18 +366,18 @@ class GPDExcessSeverityModel(SeverityModel):
         return np.full(dataset.size(), max(self._mean_excess_ref, 1e-6), dtype=np.float64)
 
     def _rep_ok(self) -> bool:
+        """Vérifie la validité du quantile de seuil et de la borne `max_xi`."""
         return (
             super()._rep_ok()
             and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
             and _is_real(self._max_xi, 0.1, 0.99)
         )
 
-
 class CompositeSplicedSeverityModel(SeverityModel):
-    """Modèle de sévérité composite ``S_attr + Propension * Exces_GPD`` (Slide 14).
+    """Modèle de sévérité composite combinant couche attritionnelle, propension et excès GPD.
 
-    Peut s'évaluer directement en validation croisée comme un ``SeverityModel`` unique,
-    et fournit ses trois composantes ajustées à ``TechnicalTariffEngine``.
+    Estime `S_attr + Propension * Exces_GPD` comme un `SeverityModel` unique évaluable en
+    validation croisée et expose ses trois composantes ajustées à `TechnicalTariffEngine`.
     """
 
     def __init__(
@@ -337,6 +388,18 @@ class CompositeSplicedSeverityModel(SeverityModel):
         propensity_alpha: float = 1e-2,
         recalibrate_total_balance: bool = True,
     ) -> None:
+        """Initialise le modèle de sévérité composite à trois composantes.
+
+        Args:
+            base_severity_model: Modèle de sévérité utilisé pour la couche attritionnelle.
+            threshold_quantile: Quantile définissant le seuil de séparation attritionnel / grave.
+            propensity_alpha: Paramètre de régularisation L2 du modèle de propension.
+            recalibrate_total_balance: Si `True`, recalibre la prédiction totale pour assurer l'équilibre global.
+
+        Raises:
+            TypeError: Si `base_severity_model` n'est pas une instance de `SeverityModel`.
+            ValueError: Si les paramètres du modèle sont invalides.
+        """
         if not isinstance(base_severity_model, SeverityModel):
             raise TypeError(f"base_severity_model must be a SeverityModel, got {type(base_severity_model).__name__}")
         super().__init__(
@@ -361,17 +424,25 @@ class CompositeSplicedSeverityModel(SeverityModel):
 
     @property
     def components(self) -> tuple[AttritionalSeverityModel, ExceedancePropensityModel, GPDExcessSeverityModel]:
-        """Renvoie le triplet ``(sev_model, propensity_model, excess_sev_model)`` ajusté."""
+        """Renvoie les trois sous-modèles ajustés du modèle composite.
+
+        Returns:
+            Triplet `(attritional, propensity, excess)` des modèles entraînés.
+
+        Raises:
+            UnfittedModelError: Si le modèle composite n'a pas encore été entraîné.
+        """
         if not self._is_fitted or self._attritional is None or self._propensity is None or self._excess is None:
             raise UnfittedModelError("CompositeSplicedSeverityModel must be fitted before reading components")
         return self._attritional, self._propensity, self._excess
 
     @property
     def total_balance_factor(self) -> float:
-        """Facteur multiplicatif assurant l'équilibre exact sur la charge totale d'apprentissage."""
+        """Renvoie le facteur multiplicatif assurant l'équilibre exact sur la charge d'apprentissage."""
         return self._total_balance_factor
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres du modèle composite."""
         return {
             "threshold_quantile": self._threshold_quantile,
             "propensity_alpha": self._propensity_alpha,
@@ -380,6 +451,7 @@ class CompositeSplicedSeverityModel(SeverityModel):
         }
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste séquentiellement les trois composantes et calcule le facteur d'équilibre global."""
         attr_m = AttritionalSeverityModel(self._base_template, threshold_quantile=self._threshold_quantile).fit(prepared_dataset)
         prop_m = ExceedancePropensityModel(
             self.phase,
@@ -413,6 +485,7 @@ class CompositeSplicedSeverityModel(SeverityModel):
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Combine les prédictions des trois composantes avec le facteur d'équilibre global."""
         if self._attritional is None or self._propensity is None or self._excess is None:
             raise UnfittedModelError("CompositeSplicedSeverityModel must be fitted before predict()")
         combined = (
@@ -422,6 +495,7 @@ class CompositeSplicedSeverityModel(SeverityModel):
         return np.maximum(self._total_balance_factor * combined, 1e-6)
 
     def _rep_ok(self) -> bool:
+        """Vérifie la validité du modèle de base et des paramètres composites."""
         return (
             super()._rep_ok()
             and isinstance(self._base_template, SeverityModel)

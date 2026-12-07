@@ -19,33 +19,29 @@ __all__ = [
     "normalize_postcode_2digits",
 ]
 
-# Zones postales belges valides à 2 chiffres (de 10 à 99).
+# Zones postales belges valides à 2 chiffres.
 POSTCODE_2DIGITS_RANGE: tuple[int, int] = (10, 99)
-# Plage d'âge plausible des conducteurs (conduite accompagnée dès 16 ans).
+# La conduite accompagnée est autorisée dès 16 ans.
 DRIVER_AGE_RANGE: tuple[int, int] = (16, 110)
-# Bornes tarifaires d'écrêtement de l'âge du conducteur principal : un âge strictement
-# hors de [18, 80] (< 18 ou > 80) est plafonné et signalé par ``flg_driv_m_age``.
+# Bornes tarifaires d'écrêtement de l'âge du conducteur signalées par `flg_driv_m_age`.
 DRIVER_AGE_CAPPING_BOUNDS: tuple[int, int] = (18, 80)
-# Borne supérieure tarifaire de l'âge du véhicule : un âge strictement supérieur à 25 ans
-# (hors de [0, 25]) est signalé par ``flg_veh_age``.
+# Borne tarifaire supérieure de l'âge du véhicule signalée par `flg_veh_age`.
 VEHICLE_AGE_CAP: int = 25
 
-
 def _is_int(x: object) -> bool:
-    """Vérifie que x est un entier et non un booléen."""
+    """Vérifie que `x` est un entier et non un booléen."""
     return isinstance(x, int) and not isinstance(x, bool)
 
-
 def _is_finite_real(x: object) -> bool:
+    """Vérifie que `x` est un nombre réel fini et non un booléen."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
-
 def _is_clean_str(x: object) -> bool:
+    """Vérifie que `x` est une chaîne non vide sans espaces superflus aux extrémités."""
     return isinstance(x, str) and bool(x) and x == x.strip()
 
-
 def normalize_postcode_2digits(val: int) -> int:
-    """Normalise un code postal belge à 4 chiffres (ex. 6000) vers sa zone à 2 chiffres (60).
+    """Normalise un code postal belge à 4 chiffres vers sa zone à 2 chiffres.
 
     Args:
         val: Code postal à 2 ou 4 chiffres.
@@ -54,7 +50,7 @@ def normalize_postcode_2digits(val: int) -> int:
         Zone postale à 2 chiffres comprise entre 10 et 99.
 
     Raises:
-        DataQualityError: Si la valeur n'est pas un entier ou sort de [10, 99].
+        DataQualityError: Si `val` n'est pas un entier ou sort de `[10, 99]`.
     """
     if not _is_int(val):
         raise DataQualityError(f"geo_postcode_2digits must be an int, got {val!r}")
@@ -64,46 +60,48 @@ def normalize_postcode_2digits(val: int) -> int:
         raise DataQualityError(f"geo_postcode_2digits={val!r} (normalised {norm}) outside [{lo}, {hi}]")
     return norm
 
-
 class _ValidatedObject:
-    """Classe de base vérifiant la validité des attributs dès l'initialisation."""
+    """Classe de base vérifiant les invariants métier dès l'initialisation."""
 
     __slots__ = ()
     _rep_error: ClassVar[type[DataQualityError]] = DataQualityError
 
     def _rep_violations(self) -> list[str]:  # pragma: no cover - abstract
+        """Retourne la liste des violations d'invariants de l'objet."""
         raise NotImplementedError
 
     def _rep_ok(self) -> bool:
-        """Renvoie True si toutes les règles de validation de l'objet sont respectées."""
+        """Vérifie que toutes les règles de validation de l'objet sont respectées."""
         return not self._rep_violations()
 
     def __post_init__(self) -> None:
+        """Valide les invariants de l'objet après construction."""
         if not self._rep_ok():
             raise self._rep_error(
                 f"{type(self).__name__} validation failed: "
                 + "; ".join(self._rep_violations())
             )
 
-
 @dataclass(frozen=True, slots=True)
 class ClaimOutcome(_ValidatedObject):
     """Sinistralité observée sur une police (nombre et coût total des sinistres).
 
     Args:
-        claim_number: Nombre de sinistres observés (entier >= 0).
-        claim_amount: Coût total des sinistres en euros (flottant >= 0.0, nul si claim_number == 0).
+        claim_number: Nombre de sinistres observés (entier `>= 0`).
+        claim_amount: Coût total des sinistres en euros (flottant `>= 0.0`, nul si `claim_number == 0`).
     """
 
     claim_number: int
     claim_amount: float
 
     def __post_init__(self) -> None:
+        """Convertit un montant entier en flottant puis valide l'objet."""
         if _is_int(self.claim_amount):
             object.__setattr__(self, "claim_amount", float(self.claim_amount))
         _ValidatedObject.__post_init__(self)
 
     def _rep_violations(self) -> list[str]:
+        """Retourne les violations d'invariants de la sinistralité."""
         v: list[str] = []
         nb_ok = _is_int(self.claim_number) and self.claim_number >= 0
         amt_ok = isinstance(self.claim_amount, float) and math.isfinite(self.claim_amount) and self.claim_amount >= 0.0
@@ -117,12 +115,12 @@ class ClaimOutcome(_ValidatedObject):
 
     @property
     def has_claim(self) -> bool:
-        """Renvoie True si au moins un sinistre est survenu (claim_number >= 1)."""
+        """Indique si au moins un sinistre est survenu."""
         return self.claim_number > 0
 
     @property
     def average_severity(self) -> Optional[float]:
-        """Coût moyen par sinistre (claim_amount / claim_number) si claim_number >= 1, sinon None."""
+        """Coût moyen par sinistre, ou `None` en l'absence de sinistre."""
         return None if self.claim_number == 0 else self.claim_amount / self.claim_number
 
     def cap_and_floor(
@@ -130,14 +128,14 @@ class ClaimOutcome(_ValidatedObject):
         floor: float = 0.0,
         cap: float = math.inf,
     ) -> "ClaimOutcome":
-        """Renvoie un nouvel objet dont le coût moyen par sinistre est borné dans [floor, cap].
+        """Borne le coût moyen par sinistre dans l'intervalle `[floor, cap]`.
 
         Args:
-            floor: Borne inférieure par sinistre (>= 0).
-            cap: Plafond par sinistre (>= floor).
+            floor: Borne inférieure par sinistre (`>= 0`).
+            cap: Plafond par sinistre (`>= floor`).
 
         Returns:
-            Nouvelle instance de ClaimOutcome avec le montant écrêté.
+            Nouvelle instance de `ClaimOutcome` avec le montant écrêté.
 
         Raises:
             ValueError: Si les bornes fournies sont invalides.
@@ -158,22 +156,21 @@ class ClaimOutcome(_ValidatedObject):
             claim_amount=new_amt,
         )
 
-
 @dataclass(frozen=True, slots=True)
 class VehicleSpec(_ValidatedObject):
     """Caractéristiques techniques et d'usage du véhicule assuré.
 
     Args:
-        veh_age: Âge du véhicule en années (>= 0).
-        veh_power: Puissance du véhicule en kW (>= 0).
-        veh_value: Valeur catalogue du véhicule en euros (> 0).
-        veh_weight: Poids du véhicule en kg (>= 0).
-        veh_seats: Nombre de places assises (>= 1).
+        veh_age: Âge du véhicule en années (`>= 0`).
+        veh_power: Puissance du véhicule en kW (`>= 0`).
+        veh_value: Valeur catalogue du véhicule en euros (`> 0`).
+        veh_weight: Poids du véhicule en kg (`>= 0`).
+        veh_seats: Nombre de places assises (`>= 1`).
         veh_fuel: Type de carburant.
         veh_make: Marque du véhicule.
         veh_type: Type de carrosserie.
         veh_use: Type d'usage (personnel, professionnel, etc.).
-        veh_years_claim_free: Nombre d'années sans sinistre (ou None si manquant).
+        veh_years_claim_free: Nombre d'années sans sinistre, ou `None` si manquant.
     """
 
     veh_age: int
@@ -188,6 +185,7 @@ class VehicleSpec(_ValidatedObject):
     veh_years_claim_free: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """Convertit les attributs numériques entiers en flottants puis valide l'objet."""
         for name in ("veh_power", "veh_value", "veh_weight"):
             val = getattr(self, name)
             if _is_int(val):
@@ -195,6 +193,7 @@ class VehicleSpec(_ValidatedObject):
         _ValidatedObject.__post_init__(self)
 
     def _rep_violations(self) -> list[str]:
+        """Retourne les violations d'invariants des caractéristiques du véhicule."""
         v: list[str] = []
         if not (_is_int(self.veh_age) and self.veh_age >= 0):
             v.append(f"veh_age={self.veh_age!r} is not an int >= 0")
@@ -216,9 +215,8 @@ class VehicleSpec(_ValidatedObject):
 
     @property
     def has_claim_free_history(self) -> bool:
-        """Renvoie True si le nombre d'années sans sinistre est renseigné."""
+        """Indique si le nombre d'années sans sinistre est renseigné."""
         return self.veh_years_claim_free is not None
-
 
 @dataclass(frozen=True, slots=True)
 class DriverProfile(_ValidatedObject):
@@ -226,8 +224,8 @@ class DriverProfile(_ValidatedObject):
 
     Args:
         driv_m_age: Âge du conducteur principal.
-        driv_y_age: Âge du jeune conducteur additionnel (None si aucun).
-        driv_y_add_flg: Indicateur de présence d'un jeune conducteur (True, False ou None).
+        driv_y_age: Âge du jeune conducteur additionnel (`None` si aucun).
+        driv_y_add_flg: Indicateur de présence d'un jeune conducteur (`True`, `False` ou `None`).
     """
 
     driv_m_age: int
@@ -235,6 +233,7 @@ class DriverProfile(_ValidatedObject):
     driv_y_add_flg: Optional[bool] = None
 
     def _rep_violations(self) -> list[str]:
+        """Retourne les violations d'invariants du profil conducteur."""
         v: list[str] = []
         lo, hi = DRIVER_AGE_RANGE
         if not (_is_int(self.driv_m_age) and lo <= self.driv_m_age <= hi):
@@ -257,23 +256,24 @@ class DriverProfile(_ValidatedObject):
         return min(self.driv_m_age, self.driv_y_age)
 
     def with_capped_age(self, min_age: int = 18, max_age: int = 80) -> "DriverProfile":
-        """Renvoie un nouveau profil dont les âges sont ramenés dans l'intervalle [min_age, max_age].
+        """Plafonne les âges déclarés dans l'intervalle `[min_age, max_age]`.
 
         Args:
             min_age: Âge minimum autorisé.
             max_age: Âge maximum autorisé.
 
         Returns:
-            Nouvelle instance de DriverProfile avec les âges plafonnés.
+            Nouvelle instance de `DriverProfile` avec les âges plafonnés.
 
         Raises:
-            ValueError: Si les bornes ne sont pas des entiers avec min_age <= max_age.
+            ValueError: Si les bornes ne sont pas des entiers vérifiant `min_age <= max_age`.
             DataQualityError: Si les bornes sortent de la plage globale autorisée.
         """
         if not (_is_int(min_age) and _is_int(max_age)) or min_age > max_age:
             raise ValueError(f"require int min_age <= max_age, got [{min_age!r}, {max_age!r}]")
 
         def clip(age: int) -> int:
+            """Borne un âge dans l'intervalle `[min_age, max_age]`."""
             return min(max(age, min_age), max_age)
 
         return dataclasses.replace(

@@ -15,14 +15,13 @@ from actuarial_pricing.modeling.base import ActuarialModel, NUMERIC_FEATURES, Se
 
 __all__ = ["GBMSeverityModel"]
 
-
 def _is_int(x: object, minimum: int = 0) -> bool:
+    """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
+    """Vérifie que `x` est un réel fini compris dans l'intervalle spécifié."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and (low < x if low_open else low <= x) and x <= high
-
 
 class GBMSeverityModel(SeverityModel):
     """Modèle de Gradient Boosting (GBM) Gamma à lien logarithmique pour la sévérité."""
@@ -62,7 +61,7 @@ class GBMSeverityModel(SeverityModel):
             learning_rate: Pas d'apprentissage dans (0.0, 1.0].
             num_leaves: Nombre maximal de feuilles par arbre (>= 2).
             max_depth: Profondeur maximale des arbres (-1 pour illimitée, ou >= 1).
-            interaction_depth: Alias optionnel pour ``max_depth``.
+            interaction_depth: Alias optionnel pour `max_depth`.
             min_child_samples: Effectif minimal dans une feuille (>= 1).
             subsample: Fraction de sous-échantillonnage des lignes dans (0.0, 1.0].
             subsample_freq: Fréquence du sous-échantillonnage (>= 0).
@@ -70,10 +69,11 @@ class GBMSeverityModel(SeverityModel):
             reg_lambda: Régularisation L2 sur les feuilles (>= 0.0).
             monotone_constraints: Contraintes de monotonie (-1, 0, +1) par variable numérique.
             random_state: Graine aléatoire (>= 0 ou None).
-            include_risk_year: Inclut ``admi_risk_year`` comme contrôle temporel si True.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
+            include_risk_year: Inclut `admi_risk_year` comme contrôle temporel si True.
+            reference_prediction_year: Année de référence utilisée en prédiction sur `game`.
             base_model: Modèle d'une phase précédente utilisé en offset.
-            model_value_ratio: Si True, modélise le ratio ``severite / veh_value``.
+            model_value_ratio: Modélise le ratio `severite / veh_value` si True.
+            min_severity_floor: Plancher minimal appliqué aux prédictions de sévérité.
 
         Raises:
             ValueError: Si un hyperparamètre ou une contrainte de monotonie est invalide.
@@ -100,10 +100,11 @@ class GBMSeverityModel(SeverityModel):
         return self._max_depth
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres spécifiques au GBM."""
         return {"n_estimators": self._n_estimators, "learning_rate": self._learning_rate, "num_leaves": self._num_leaves, "max_depth": self._max_depth, "min_child_samples": self._min_child_samples, "subsample": self._subsample, "subsample_freq": self._subsample_freq, "colsample_bytree": self._colsample_bytree, "reg_lambda": self._reg_lambda, "monotone_constraints": self._monotone_constraints, "random_state": self._random_state}
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Entraîne le GBM Gamma sur les polices sinistrées (claim_number >= 1) pondérées par claim_number."""
+        """Entraîne le GBM Gamma sur les polices sinistrées (`claim_number >= 1`) pondérées par `claim_number`."""
         raise NotImplementedError("À implémenter dans la phase de modélisation")
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:

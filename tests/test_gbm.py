@@ -1,4 +1,4 @@
-"""Tests du gradient boosting de fréquence (arrêt précoce, absence de fuite, bilan, trajectoire, interprétation)."""
+"""Tests du gradient boosting de fréquence et du GLM boosté."""
 
 from __future__ import annotations
 
@@ -14,29 +14,34 @@ from _common import ML_FEATURES
 PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
 BACKENDS = ("lightgbm", "sklearn")
 
-
 @pytest.fixture(scope="module")
 def md_split(prepared_md):
-    """Deux sous-échantillons MD disjoints (apprentissage, validation) de taille réduite."""
+    """Construit deux sous-échantillons MD disjoints pour l'apprentissage et la validation.
+
+    Args:
+        prepared_md: Couple `(train, game)` préparé issu de la fixture `prepared_md`.
+
+    Returns:
+        Couple `(train, valid)` de taille réduite.
+    """
     ds = prepared_md[0].for_peril("md")
     idx = np.random.default_rng(0).permutation(ds.size())
     return ds.subset_by_indices(np.sort(idx[:30000])), ds.subset_by_indices(np.sort(idx[30000:45000]))
 
-
 def _gbm(backend: str, **kw) -> GBMFrequencyModel:
+    """Instancie un modèle GBM de fréquence préconfiguré pour les tests."""
     params = dict(n_estimators=40, learning_rate=0.1, interaction_depth=2, min_child_samples=500, subsample=0.5,
                   colsample_bytree=0.8, min_sum_hessian_in_leaf=5.0, reg_lambda=10.0, random_state=7, n_jobs=2, backend=backend)
     params.update(kw)
     return GBMFrequencyModel(PHASE, ML_FEATURES, **params)
 
-
 def _claims(ds) -> np.ndarray:
+    """Extrait le vecteur du nombre de sinistres en flottants."""
     return np.asarray(ds.column_array("claim_number"), dtype=np.float64)
-
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_early_stopping_selects_validation_minimum(md_split, backend):
-    """Avec une part tenue à l'écart, le nombre d'arbres retenu est le minimum de la déviance de validation (jamais 1 par défaut)."""
+    """Vérifie que l'arrêt précoce sélectionne l'itération minimisant la déviance de validation."""
     train, _ = md_split
     patience = 30
     m = _gbm(backend, n_estimators=600, learning_rate=0.1, validation_fraction=0.2, n_iter_no_change=patience).fit(train)
@@ -47,10 +52,9 @@ def test_early_stopping_selects_validation_minimum(md_split, backend):
     assert len(path) <= m.best_iteration + patience
     assert m._backend["validation_mean_deviance"] == pytest.approx(valid.min())
 
-
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_noise_categorical_does_not_leak(md_split, backend):
-    """Une catégorielle de pur bruit à 50 modalités n'obtient presque aucune influence ni ne dégrade la déviance hors échantillon."""
+    """Vérifie qu'une variable catégorielle purement aléatoire reste d'influence faible et ne dégrade pas la validation."""
     train, valid = md_split
     rng = np.random.default_rng(3)
     noisy_tr = train._with_col_overrides({"geo_postcode_2digits": rng.integers(10, 60, train.size())})
@@ -68,10 +72,9 @@ def test_noise_categorical_does_not_leak(md_split, backend):
     dev_clean = mean_poisson_deviance(y, without.predict(valid))
     assert (dev_noise - dev_clean) * y.size < 3.0
 
-
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_balance_offset_and_checkpoints(md_split, backend):
-    """Bilan global exact, prédictions proportionnelles à l'exposition, trajectoire identique à des ajustements séparés."""
+    """Vérifie l'équilibre global, la proportionnalité à l'exposition et la cohérence des points de contrôle."""
     train, valid = md_split
     ckpts = _gbm(backend, n_estimators=30).fit_tree_checkpoints(train, [10, 30])
     direct = _gbm(backend, n_estimators=10).fit(train)
@@ -89,10 +92,9 @@ def test_balance_offset_and_checkpoints(md_split, backend):
     with pytest.raises(ValueError):
         _gbm(backend, validation_fraction=0.2).fit_tree_checkpoints(train, [10])
 
-
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_structural_missing_and_monotone_constraints(md_split, backend):
-    """driv_y_age absent reste hors de toute plage d'âge ; la contrainte de monotonie s'applique à la dépendance partielle."""
+    """Vérifie l'encodage des valeurs manquantes structurelles de `driv_y_age` et les contraintes de monotonie."""
     train, _ = md_split
     m = _gbm(backend, interaction_depth=3, monotone_constraints={"cont_seniority": -1}).fit(train)
     be = m._backend
@@ -110,10 +112,9 @@ def test_structural_missing_and_monotone_constraints(md_split, backend):
     assert np.all(np.diff(pdp) <= 1e-12)
     assert pdp[0] > pdp[-1]
 
-
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_geography_schema_and_diagnostics(md_split, backend):
-    """Géographie dérivée (région, province), trajectoire, influence relative et dépendance partielle cohérentes."""
+    """Vérifie la géographie dérivée, la trajectoire de déviance, l'influence relative et la dépendance partielle."""
     train, _ = md_split
     additive = _gbm(backend, interaction_depth=1, n_estimators=30).fit(train)
     assert "geo_region" in additive.feature_names and "geo_province" in additive.feature_names
@@ -128,9 +129,8 @@ def test_geography_schema_and_diagnostics(md_split, backend):
     assert list(pdp.columns) == ["value", "annual_frequency"]
     assert len(pdp) == pdp["value"].nunique() > 1
 
-
 def test_hyperparameter_contract_and_immutability(md_split):
-    """Hyperparamètres invalides refusés, modèle immuable, ajustement sans effet sur l'instance d'origine."""
+    """Vérifie la validation des hyperparamètres et l'immuabilité du modèle avant et après ajustement."""
     for bad in (dict(n_iter_no_change=10), dict(monotone_constraints={"veh_make": 1}), dict(monotone_constraints={"cont_seniority": 2}),
                 dict(geo_granularity="commune"), dict(colsample_bytree=0.0), dict(reg_lambda=-1.0), dict(n_jobs=0),
                 dict(validation_fraction=1.0)):
@@ -143,9 +143,8 @@ def test_hyperparameter_contract_and_immutability(md_split):
     assert not model.is_fitted and fitted.is_fitted and fitted._rep_ok()
     assert model.hyperparameters["monotone_constraints"] is None
 
-
 def test_select_1se_prefers_parsimony():
-    """La règle 1-ET retient la profondeur la plus faible puis le moins d'arbres parmi les réglages équivalents."""
+    """Vérifie que la règle à une erreur-type privilégie la profondeur la plus faible puis le moins d'arbres."""
     from types import SimpleNamespace
 
     from run_frequency_gbm import select_1se
@@ -154,9 +153,9 @@ def test_select_1se_prefers_parsimony():
     data = SimpleNamespace(folds=folds)
     base = np.array([0.180, 0.181, 0.179, 0.182, 0.180])
     shifts = {
-        (3, 500): np.zeros(5),  # minimum 5-CV
-        (2, 800): np.array([2e-4, -1e-4, 1e-4, -2e-4, 5e-5]),  # équivalent (écart moyen faible, bruité)
-        (2, 400): np.array([3e-4, -2e-4, 1e-4, -1e-4, 0.0]),  # équivalent, moins d'arbres
+        (3, 500): np.zeros(5),  # minimum en validation croisée
+        (2, 800): np.array([2e-4, -1e-4, 1e-4, -2e-4, 5e-5]),  # équivalent (écart moyen faible et bruité)
+        (2, 400): np.array([3e-4, -2e-4, 1e-4, -1e-4, 0.0]),  # équivalent avec moins d'arbres
         (1, 900): np.full(5, 1e-2),  # nettement moins bon
     }
     rows = []
@@ -170,12 +169,8 @@ def test_select_1se_prefers_parsimony():
     assert (int(best["interaction_depth"]), int(best["n_trees"])) == (2, 400)
     assert enriched["chosen_1se"].sum() == 1 and enriched["chosen_min_cv"].sum() == 1
 
-
-# ---------------------------------------------------------------------------------------------
-# GLM boosté (GLM en offset + gradient boosting)
-# ---------------------------------------------------------------------------------------------
-
 def _boosted(n_estimators: int = 30, spec=None):
+    """Instancie un modèle GLM boosté préconfiguré pour les tests."""
     from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel
     from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel
 
@@ -185,9 +180,8 @@ def _boosted(n_estimators: int = 30, spec=None):
                                     interaction_depth=2, min_child_samples=500, subsample=0.5, colsample_bytree=0.8,
                                     min_sum_hessian_in_leaf=5.0, reg_lambda=10.0, random_state=7, n_jobs=2, backend="sklearn")
 
-
 def test_boosted_glm_refits_glm_and_checkpoints(md_split):
-    """Le GLM est réestimé à chaque ajustement ; 0 arbre donne le GLM seul ; trajectoire identique à fit()."""
+    """Vérifie le réajustement du GLM en offset, le cas à zéro arbre et la cohérence des points de contrôle."""
     train, valid = md_split
     y = _claims(train)
     model = _boosted()
@@ -204,18 +198,17 @@ def test_boosted_glm_refits_glm_and_checkpoints(md_split):
     for t, m in ckpts.items():
         np.testing.assert_allclose(staged[t], m.predict(valid), rtol=1e-10)
         assert m.predict(train).sum() == pytest.approx(y.sum(), rel=1e-6)
-    # Tarif d'un exercice de référence : fréquence annuelle à e = 1, proportionnelle à l'exposition.
+    # Vérifie la fréquence annuelle sur un exercice de référence et sa proportionnalité à l'exposition.
     ref = valid.with_risk_year(2024)
     annual = ckpts[30].predict_annual_frequency(ref)
     assert np.all(np.isfinite(annual)) and np.all(annual > 0.0)
     np.testing.assert_allclose(ckpts[30].predict(ref.with_exposure(0.5)), 0.5 * annual, rtol=1e-10)
-    # Le pli de validation ne sert jamais au GLM : un GLM réestimé sur une autre partie diffère.
+    # Le GLM doit être réestimé sur l'échantillon fourni sans réutiliser un ajustement antérieur.
     other = _boosted(n_estimators=10).fit(valid)
     assert not np.allclose(other.glm.predict(valid), direct.glm.predict(valid))
 
-
 def test_boosted_glm_contract():
-    """Signature du cache : spécification du GLM comprise ; hyperparamètres invalides refusés."""
+    """Vérifie l'inclusion de la spécification GLM dans les hyperparamètres et le rejet des réglages invalides."""
     from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel
     from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel
 
@@ -232,9 +225,8 @@ def test_boosted_glm_contract():
     with pytest.raises(TypeError):
         BoostedGLMFrequencyModel(object(), ML_FEATURES)  # type: ignore[arg-type]
 
-
 def test_boosted_glm_select_1se_falls_back_to_glm():
-    """Le GLM seul (0 arbre) l'emporte dès qu'il reste à moins d'une erreur-type du minimum ; sinon la profondeur la plus faible."""
+    """Vérifie que la règle à une erreur-type retient le GLM seul lorsqu'il reste équivalent au minimum."""
     from types import SimpleNamespace
 
     from run_frequency_boosted_glm import GRIDS, select_1se
@@ -244,6 +236,7 @@ def test_boosted_glm_select_1se_falls_back_to_glm():
     base = np.array([0.0230, 0.0228, 0.0231, 0.0229, 0.0230])
 
     def grid(glm_shift):
+        """Construit une grille synthétique de déviances par pli pour tester `select_1se`."""
         shifts = {(1, 0): glm_shift, (2, 300): np.zeros(5), (1, 500): np.array([1e-5, -1e-5, 2e-5, 0.0, -1e-5])}
         rows = []
         for (depth, trees), shift in shifts.items():

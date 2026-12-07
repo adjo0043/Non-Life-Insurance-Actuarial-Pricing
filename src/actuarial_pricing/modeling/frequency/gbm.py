@@ -1,27 +1,4 @@
-"""Gradient boosting de Poisson pour la fréquence des sinistres, avec l'exposition en offset.
-
-Deux moteurs partagent le même schéma de variables :
-
-- ``"sklearn"`` : arbres CART ajustés au critère de Newton (réponse de travail ``(y - mu) / mu``
-  pondérée par la hessienne ``mu``), feuilles estimées par maximum a posteriori Poisson-Gamma ;
-- ``"lightgbm"`` : histogrammes et variables catégorielles natives régularisées.
-
-Le schéma évite les sources de « coupures fantômes » des versions précédentes :
-
-- la géographie entre par la région (3 modalités) et la province (11) belges plutôt que par les
-  40 codes postaux (``geo_granularity``) ;
-- les modalités peu exposées sont regroupées dans ``_RARE_OR_UNSEEN_`` selon l'exposition seule ;
-- aucune modalité n'est remplacée par sa fréquence observée sur les polices qui font pousser les
-  arbres : catégorielles natives (``lightgbm``) ou indicatrices (``sklearn``) jusqu'à 12 modalités,
-  encodage de crédibilité hors pli au-delà (sur les deux moteurs, la recherche de la meilleure
-  partition de nombreuses modalités suivant sinon le bruit de Poisson) ;
-- l'absence structurelle de ``driv_y_age`` (pas de jeune conducteur déclaré) reste distincte de tout
-  âge observé (NaN natif sous ``lightgbm``, valeur sentinelle hors plage sous ``sklearn``).
-
-Le nombre d'arbres se choisit de préférence en validation croisée sur toute la trajectoire
-(``fit_tree_checkpoints`` et ``predict_checkpoints``), en apprenant sur toutes les polices du pli ;
-une part tenue à l'écart (``validation_fraction``) reste possible.
-"""
+"""Modèle de gradient boosting de Poisson à lien logarithmique pour la fréquence des sinistres."""
 
 from __future__ import annotations
 
@@ -61,7 +38,6 @@ _BACKENDS: Final[tuple[str, ...]] = ("sklearn", "lightgbm")
 _GEO_SOURCE: Final[str] = "geo_postcode_2digits"
 _GEO_REGION: Final[str] = "geo_region"
 _GEO_PROVINCE: Final[str] = "geo_province"
-# Colonnes géographiques vues par les arbres selon la granularité demandée.
 _GEO_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
         "province_region": (_GEO_REGION, _GEO_PROVINCE),
@@ -72,45 +48,41 @@ _GEO_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 )
 _DERIVED_CATEGORICAL: Final[frozenset[str]] = frozenset({_GEO_REGION, _GEO_PROVINCE})
 _RARE_LEVEL: Final[str] = "_RARE_OR_UNSEEN_"
-# Variables dont la valeur manquante est structurelle (non définie) et non une donnée perdue.
+# Variables dont l'absence est structurelle (non applicable) plutôt qu'une donnée manquante.
 _STRUCTURAL_MISSING: Final[frozenset[str]] = frozenset({"driv_y_age"})
 _MISSING_SENTINEL: Final[float] = 999.0
-# Au-delà de ce nombre de modalités, les deux moteurs passent à l'encodage de crédibilité hors pli.
+# Au-delà de ce seuil de cardinalité, les deux moteurs basculent vers l'encodage de crédibilité hors pli.
 _MAX_ONEHOT_LEVELS: Final[int] = 12
 _TARGET_ENCODING_FOLDS: Final[int] = 5
-# Hessienne de LightGBM en Poisson : mu * exp(poisson_max_delta_step) ; on la ramène en sinistres attendus.
+# En Poisson, LightGBM multiplie la hessienne par exp(poisson_max_delta_step) ; on la ramène en sinistres attendus.
 _LGB_MAX_DELTA_STEP: Final[float] = 0.7
-# Borne de sécurité de la correction logarithmique d'une feuille (avant taux d'apprentissage).
+# Borne de sécurité appliquée à la correction logarithmique d'une feuille avant le taux d'apprentissage.
 _LEAF_STEP_CLIP: Final[float] = 3.0
 _PRED_CHUNK_SIZE: Final[int] = 8192
 _PRED_BATCH_ROWS: Final[int] = 200_000
 
 GeoGranularity = Literal["province_region", "region", "all", "raw"]
 
-
 def _is_int(x: object, minimum: int = 0) -> bool:
-    """Renvoie True si x est un entier supérieur ou égal à minimum (hors booléen)."""
+    """Indique si `x` est un entier supérieur ou égal à `minimum` (hors booléen)."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
-    """Renvoie True si x est un réel fini compris dans les bornes indiquées."""
+    """Indique si `x` est un réel fini compris dans les bornes spécifiées."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
 
-
 def _freeze_constraints(constraints: object) -> object:
-    """Fige les contraintes de monotonie (triées) ; renvoie None si aucune n'est donnée."""
+    """Retourne une copie immuable et triée des contraintes de monotonie, ou `None`."""
     if constraints is None:
         return None
     if isinstance(constraints, Mapping):
         return MappingProxyType(dict(sorted(constraints.items(), key=lambda kv: str(kv[0]))))
     return constraints
 
-
 def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator) -> np.ndarray:
-    """Renvoie un masque des polices tenues à l'écart, avec la même part de polices sinistrées."""
+    """Construit un masque de validation stratifié selon la présence de sinistres."""
     held = np.zeros(y.size, dtype=bool)
     for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
         if group.size >= 2:
@@ -118,13 +90,8 @@ def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator
             held[rng.choice(group, size=k, replace=False)] = True
     return held
 
-
 def _unique_labels(dataset: PolicyDataset, column: str) -> tuple[list[str], np.ndarray]:
-    """Modalités textuelles des valeurs brutes distinctes d'une colonne et numéro de valeur de chaque police.
-
-    Le tri porte sur les valeurs brutes (rapide) ; plusieurs valeurs peuvent partager un libellé
-    (plusieurs codes postaux dans une même province).
-    """
+    """Extrait les libellés uniques d'une colonne et l'indice correspondant par police."""
     source = _GEO_SOURCE if column in _DERIVED_CATEGORICAL else column
     arr = dataset.column_array(source)
     uniq, inverse = np.unique(arr, return_inverse=True)
@@ -138,7 +105,7 @@ def _unique_labels(dataset: PolicyDataset, column: str) -> tuple[list[str], np.n
         return [str(v) for v in labels.tolist()], inverse
     if uniq.dtype.kind in "USO":
         return [str(v) for v in uniq.tolist()], inverse
-    # Mêmes libellés que category_labels (driv_y_add_flg : "1" pour 1, "0" sinon ; "Missing" pour NaN).
+    # Assure la cohérence des libellés avec category_labels.
     out: list[str] = []
     for v in uniq.tolist():
         fv = float(v)
@@ -150,14 +117,12 @@ def _unique_labels(dataset: PolicyDataset, column: str) -> tuple[list[str], np.n
             out.append(str(int(fv)))
     return out, inverse
 
-
 def _is_categorical(column: str) -> bool:
-    """Renvoie True si la colonne est traitée en modalités."""
+    """Indique si la colonne est traitée comme variable catégorielle."""
     return column in CATEGORICAL_FEATURES or column in _DERIVED_CATEGORICAL
 
-
 def _credibility_table(codes: np.ndarray, y: np.ndarray, w: np.ndarray, n_levels: int, prior: float) -> tuple[np.ndarray, float]:
-    """Fréquence de crédibilité Poisson-Gamma de chaque modalité et fréquence du portefeuille."""
+    """Calcule la fréquence de crédibilité Poisson-Gamma par modalité et celle du portefeuille."""
     c0 = float((y.sum() + 1e-9) / max(float(w.sum()), 1e-12))
     idx = np.where(codes >= 0, codes, n_levels)
     claims = np.bincount(idx, weights=y, minlength=n_levels + 1)[:n_levels]
@@ -166,9 +131,8 @@ def _credibility_table(codes: np.ndarray, y: np.ndarray, w: np.ndarray, n_levels
     safe = np.where(denom > 0.0, denom, 1.0)
     return np.where(denom > 0.0, (prior + claims) / safe, c0), c0
 
-
 def _categorical_block(codes: np.ndarray, spec: Mapping[str, Any]) -> np.ndarray:
-    """Encode les modalités (numéros, -1 pour une modalité inconnue) selon le mode du schéma."""
+    """Encode les codes de modalités selon le mode défini dans le schéma."""
     n = codes.size
     mode = spec["mode"]
     if mode == "native":
@@ -181,28 +145,21 @@ def _categorical_block(codes: np.ndarray, spec: Mapping[str, Any]) -> np.ndarray
     table = np.append(np.asarray(spec["te_values"], dtype=np.float64), spec["te_default"])
     return table[np.where(codes >= 0, codes, table.size - 1)].astype(np.float32)[:, None]
 
-
 def _node_statistics(tree_: Any, leaf: np.ndarray, y: np.ndarray, mu: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Sinistres observés et attendus de chaque nœud (feuilles agrégées vers la racine)."""
+    """Agrège les sinistres observés et attendus à chaque nœud, des feuilles vers la racine."""
     n_nodes = tree_.node_count
     claims = np.bincount(leaf, weights=y, minlength=n_nodes)
     expected = np.bincount(leaf, weights=mu, minlength=n_nodes)
     left, right = tree_.children_left, tree_.children_right
-    # Les enfants portent toujours un numéro plus grand que leur parent.
+    # Les enfants ont toujours un indice strictement supérieur à celui de leur parent.
     for node in range(n_nodes - 1, -1, -1):
         if left[node] != -1:
             claims[node] = claims[left[node]] + claims[right[node]]
             expected[node] = expected[left[node]] + expected[right[node]]
     return claims, expected
 
-
 def _leaf_steps(tree_: Any, leaf: np.ndarray, y: np.ndarray, mu: np.ndarray, prior: float, monotone: Optional[np.ndarray]) -> np.ndarray:
-    """Correction logarithmique de chaque nœud : log((prior + sinistres) / (prior + sinistres attendus)).
-
-    Si des contraintes de monotonie s'appliquent (indexées par colonne de l'arbre), les valeurs sont
-    bornées de haut en bas comme dans LightGBM (méthode « basic ») : à chaque coupure sur une variable
-    contrainte, toutes les feuilles d'un côté restent sous le point milieu et celles de l'autre au-dessus.
-    """
+    """Calcule les corrections logarithmiques des feuilles avec lissage a priori et contraintes de monotonie."""
     claims, expected = _node_statistics(tree_, leaf, y, mu)
     prior = max(prior, 1e-8)
     raw = np.clip(np.log((prior + claims) / (prior + expected)), -_LEAF_STEP_CLIP, _LEAF_STEP_CLIP)
@@ -211,6 +168,7 @@ def _leaf_steps(tree_: Any, leaf: np.ndarray, y: np.ndarray, mu: np.ndarray, pri
     n_nodes = tree_.node_count
     left, right, feature = tree_.children_left, tree_.children_right, tree_.feature
     lo, hi = np.full(n_nodes, -np.inf), np.full(n_nodes, np.inf)
+    # Borne récursivement les feuilles de haut en bas pour respecter la monotonie à chaque coupure.
     for node in range(n_nodes):
         if left[node] == -1:
             continue
@@ -231,7 +189,6 @@ def _leaf_steps(tree_: Any, leaf: np.ndarray, y: np.ndarray, mu: np.ndarray, pri
             lo[lc], hi[rc] = max(lo[node], mid), min(hi[node], mid)
     return np.clip(raw, lo, hi)
 
-
 def _boosted_score(
     initial: float,
     trees: Sequence[DecisionTreeRegressor],
@@ -239,7 +196,7 @@ def _boosted_score(
     columns: Sequence[np.ndarray],
     x: np.ndarray,
 ) -> np.ndarray:
-    """Score (logarithme de la fréquence par unité de volume) des arbres sklearn, avant équilibrage."""
+    """Calcule le score logarithmique cumulé des arbres `sklearn` avant équilibrage."""
     n = x.shape[0]
     score = np.full(n, initial, dtype=np.float64)
     for c0 in range(0, n, _PRED_CHUNK_SIZE):
@@ -250,41 +207,42 @@ def _boosted_score(
             sc += step[tree.apply(np.ascontiguousarray(xc[:, cols]), check_input=False)]
     return score
 
-
 class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
-    """Gradient boosting de Poisson à lien logarithmique pour la fréquence.
+    """Modèle de gradient boosting de Poisson à lien logarithmique pour la fréquence.
 
     Args:
         phase: Phase de modélisation.
         features: Variables explicatives (toutes celles jusqu'à la phase par défaut).
-        n_estimators: Nombre d'arbres (nombre maximal si une part est tenue à l'écart) (>= 1).
+        n_estimators: Nombre d'arbres, ou nombre maximal si `validation_fraction` est défini (>= 1).
         learning_rate: Taux d'apprentissage dans (0, 1].
         interaction_depth: Nombre de coupures par arbre (>= 1) ; 1 donne un modèle additif.
         min_child_samples: Nombre minimal de polices par feuille (>= 1).
         subsample: Part des polices tirée sans remise pour chaque arbre, dans (0, 1].
         colsample_bytree: Part des variables tirée pour chaque arbre, dans (0, 1].
         min_sum_hessian_in_leaf: Nombre minimal de sinistres attendus par feuille (>= 0).
-        reg_lambda: Régularisation des feuilles, en sinistres attendus (>= 0) : paramètre de la loi a
-            priori Gamma sous ``sklearn``, pénalité L2 sous ``lightgbm``.
-        validation_fraction: Part des polices tenue à l'écart pour choisir le nombre d'arbres, dans
-            (0, 1) ; None (défaut) pour apprendre sur toutes les polices avec ``n_estimators`` arbres.
-        n_iter_no_change: Arrêt après ce nombre d'arbres sans amélioration sur la part tenue à l'écart
-            (None : jamais) ; exige ``validation_fraction``.
-        monotone_constraints: Sens imposé (-1, 0 ou +1) à l'effet de variables numériques, par exemple
-            ``{"cont_seniority": -1}`` (``var.monotone`` du cours).
-        geo_granularity: Géographie vue par les arbres : ``"province_region"`` (défaut), ``"region"``,
-            ``"all"`` (région, province et code postal) ou ``"raw"`` (code postal seul).
-        min_category_exposure: Exposition minimale (années-polices) d'une modalité gardée à part (>= 0).
-        cat_smooth: Lissage des catégorielles natives (``lightgbm``) et poids a priori, en sinistres, de
-            l'encodage hors pli des catégorielles de plus de 12 modalités (>= 0).
-        cat_l2: Pénalité L2 des coupures catégorielles natives (``lightgbm``) (>= 0).
-        max_cat_to_onehot: Nombre de modalités jusqu'auquel ``lightgbm`` coupe une contre toutes (>= 1).
-        random_state: Graine aléatoire (>= 0 ou None).
-        n_jobs: Nombre de fils d'exécution de ``lightgbm`` (>= 1, ou -1 pour tous) ; sans effet sur le modèle.
-        include_risk_year: Si True, ajoute l'exercice comme variable.
-        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
+        reg_lambda: Régularisation des feuilles en sinistres attendus (>= 0) : paramètre a priori
+            Gamma sous `sklearn`, pénalité L2 sous `lightgbm`.
+        validation_fraction: Part des polices réservée à la validation dans (0, 1), ou `None` pour
+            entraîner sur toutes les polices avec `n_estimators` arbres.
+        n_iter_no_change: Nombre d'arbres sans amélioration avant arrêt anticipé (`None` pour
+            désactiver) ; exige `validation_fraction`.
+        monotone_constraints: Sens imposé (-1, 0 ou +1) à l'effet de variables numériques, par
+            exemple `{"cont_seniority": -1}`.
+        geo_granularity: Granularité géographique exposée aux arbres : `"province_region"` (défaut),
+            `"region"`, `"all"` (région, province et code postal) ou `"raw"` (code postal seul).
+        min_category_exposure: Exposition minimale (en années-polices) pour conserver une modalité
+            séparément (>= 0).
+        cat_smooth: Lissage des catégorielles natives (`lightgbm`) et poids a priori en sinistres
+            de l'encodage hors pli au-delà de 12 modalités (>= 0).
+        cat_l2: Pénalité L2 des coupures catégorielles natives sous `lightgbm` (>= 0).
+        max_cat_to_onehot: Nombre maximal de modalités pour le découpage une contre toutes sous
+            `lightgbm` (>= 1).
+        random_state: Graine aléatoire (>= 0 ou `None`).
+        n_jobs: Nombre de fils d'exécution de `lightgbm` (>= 1, ou -1 pour tous).
+        include_risk_year: Si `True`, inclut l'exercice comme variable explicative.
+        reference_prediction_year: Exercice de référence appliqué aux exercices absents de l'entraînement.
         base_model: Modèle d'une phase précédente utilisé en offset.
-        backend: Moteur d'entraînement (``"sklearn"`` par défaut ou ``"lightgbm"``).
+        backend: Moteur d'entraînement (`"sklearn"` par défaut ou `"lightgbm"`).
 
     Raises:
         ValueError: Si un hyperparamètre est invalide.
@@ -323,6 +281,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         base_model: Optional[ActuarialModel] = None,
         backend: Literal["sklearn", "lightgbm"] = "sklearn",
     ) -> None:
+        """Initialise le modèle de gradient boosting de Poisson."""
         if features is None and isinstance(phase, ModelingPhase):
             features = cumulative_phase_features(phase) if base_model is None else PHASE_FEATURES[phase]
         super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model)
@@ -349,10 +308,6 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         if not self._rep_ok():
             raise ValueError(f"invalid hyperparameters for {type(self).__name__}")
 
-    # ------------------------------------------------------------------------------------------
-    # Accesseurs
-    # ------------------------------------------------------------------------------------------
-
     @property
     def interaction_depth(self) -> int:
         """Nombre de coupures par arbre."""
@@ -365,7 +320,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     @property
     def backend(self) -> str:
-        """Moteur d'entraînement sélectionné (``"sklearn"`` ou ``"lightgbm"``)."""
+        """Moteur d'entraînement sélectionné (`"sklearn"` ou `"lightgbm"`)."""
         return self._engine
 
     @property
@@ -379,7 +334,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return int(self._require_fitted()["best_iteration"])
 
     def _hyperparameters(self) -> Mapping[str, Any]:
-        """Renvoie les hyperparamètres du boosting."""
+        """Retourne le dictionnaire des hyperparamètres du modèle."""
         constraints = self._monotone_constraints
         return {
             "n_estimators": self._n_estimators,
@@ -404,17 +359,13 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         }
 
     def _require_fitted(self) -> Mapping[str, Any]:
-        """Renvoie les résultats appris ou lève une erreur si le modèle n'est pas ajusté."""
+        """Retourne l'état ajusté du modèle ou lève une erreur s'il ne l'est pas."""
         if not self._is_fitted or self._backend is None:
             raise UnfittedModelError("GBMFrequencyModel must be fitted first")
         return self._backend
 
-    # ------------------------------------------------------------------------------------------
-    # Schéma des variables et matrice des arbres
-    # ------------------------------------------------------------------------------------------
-
     def _model_columns(self, dataset: PolicyDataset) -> tuple[str, ...]:
-        """Colonnes vues par les arbres : géographie dérivée à la place du code postal, exercice en dernier."""
+        """Détermine les colonnes exposées aux arbres avec la géographie dérivée et l'exercice en dernier."""
         columns: list[str] = []
         for f in self._features:
             if f == YEAR_COLUMN:
@@ -426,7 +377,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return tuple(dict.fromkeys(columns))
 
     def _learn_schema(self, dataset: PolicyDataset, counts: np.ndarray, volumes: np.ndarray) -> dict[str, Any]:
-        """Fige l'encodage de chaque colonne sur les polices d'ajustement (exposition seule, sauf encodage hors pli)."""
+        """Apprend le schéma d'encodage des variables à partir des polices d'entraînement."""
         engine = self._engine
         columns = self._model_columns(dataset)
         exposures = np.asarray(self._exposure(dataset), dtype=np.float64)
@@ -449,8 +400,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
                 kept = [lvl for lvl in lv_list if expo_map[lvl] >= self._min_category_exposure] or list(lv_list)
                 levels = tuple(sorted(kept)) + ((_RARE_LEVEL,) if len(kept) < len(lv_list) else ())
                 unseen = levels.index(_RARE_LEVEL) if _RARE_LEVEL in levels else -1
-                # Forte cardinalité : encodage hors pli quel que soit le moteur, car la recherche de la
-                # meilleure partition des modalités (Fisher) suit le bruit de Poisson (Slides 40-42).
+                # Au-delà de la limite de cardinalité, l'encodage hors pli évite le surapprentissage sur le bruit de Poisson.
                 if len(levels) > _MAX_ONEHOT_LEVELS:
                     mode = "target"
                 elif engine == "lightgbm":
@@ -490,7 +440,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     @staticmethod
     def _category_codes(dataset: PolicyDataset, column: str, spec: Mapping[str, Any]) -> np.ndarray:
-        """Numéro de modalité de chaque police (modalité rare ou inconnue selon le schéma, -1 sinon)."""
+        """Convertit les modalités d'une colonne en codes entiers selon le schéma."""
         labels_u, inverse = _unique_labels(dataset, column)
         lut = {lvl: k for k, lvl in enumerate(spec["levels"])}
         codes_u = np.array([lut.get(lvl, spec["unseen"]) for lvl in labels_u], dtype=np.int64)
@@ -498,13 +448,13 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     @staticmethod
     def _numeric_fill(schema: Mapping[str, Any], column: str) -> float:
-        """Valeur remplaçant une valeur manquante : NaN natif ou sentinelle si structurelle, médiane sinon."""
+        """Retourne la valeur de remplacement d'une donnée numérique manquante selon sa nature."""
         if column in _STRUCTURAL_MISSING:
             return math.nan if schema["schema_engine"] == "lightgbm" else _MISSING_SENTINEL
         return float(schema["medians"].get(column, 0.0))
 
     def _encode(self, dataset: PolicyDataset, schema: Mapping[str, Any], *, fitting: bool) -> np.ndarray:
-        """Construit la matrice des arbres selon le schéma appris."""
+        """Construit la matrice des caractéristiques pour les arbres selon le schéma appris."""
         out = np.empty((dataset.size(), len(schema["matrix_names"])), dtype=np.float32)
         for col, (a, b) in zip(schema["columns"], schema["slices"]):
             if col == YEAR_COLUMN:
@@ -518,7 +468,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return out
 
     def _value_block(self, schema: Mapping[str, Any], column: str, value: Any) -> np.ndarray:
-        """Encodage d'une valeur unique d'une colonne (pour les dépendances partielles)."""
+        """Encode une valeur scalaire unique pour l'évaluation des dépendances partielles."""
         if column in schema["categorical"]:
             spec = schema["categorical"][column]
             lut = {lvl: k for k, lvl in enumerate(spec["levels"])}
@@ -531,7 +481,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     def _oof_target_encode(self, x: np.ndarray, dataset: PolicyDataset, schema: Mapping[str, Any], y: np.ndarray,
                            volumes: np.ndarray, rows: np.ndarray, rng: np.random.Generator) -> None:
-        """Remplace, sur les polices d'ajustement, l'encodage des catégorielles à forte cardinalité par sa version hors pli."""
+        """Remplace en place l'encodage des catégorielles à forte cardinalité par sa version hors pli."""
         targets = [(col, ab) for col, ab in zip(schema["columns"], schema["slices"])
                    if col in schema["categorical"] and schema["categorical"][col]["mode"] == "target"]
         if not targets:
@@ -548,30 +498,22 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
                 ck = codes[in_k]
                 x[rows[in_k], a] = table[np.where(ck >= 0, ck, table.size - 1)]
 
-    # ------------------------------------------------------------------------------------------
-    # Ajustement
-    # ------------------------------------------------------------------------------------------
-
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste le boosting ; avec une part tenue à l'écart, le nombre d'arbres y est choisi."""
+        """Ajuste le modèle de boosting sur le jeu de données préparé."""
         return self._fit_trajectory(prepared_dataset, None)[0]
 
     def fit_tree_checkpoints(self, dataset: PolicyDataset, tree_counts: Sequence[int]) -> dict[int, Self]:
-        """Fait pousser la trajectoire une seule fois jusqu'à ``max(tree_counts)`` et la fige à chaque point.
-
-        Chaque modèle renvoyé est équivalent à ``fit()`` avec ``n_estimators`` égal à son nombre d'arbres
-        (même tirages aléatoires, même équilibre global sur ``dataset``) : la trajectoire de la
-        validation croisée (Slide 95) se calcule en un seul apprentissage par pli.
+        """Ajuste une trajectoire unique jusqu'au maximum de `tree_counts` et retourne un modèle par palier.
 
         Args:
             dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
             tree_counts: Nombres d'arbres demandés (>= 1).
 
         Returns:
-            Dictionnaire ``{nombre d'arbres: modèle ajusté}``.
+            Dictionnaire associant chaque nombre d'arbres au modèle ajusté correspondant.
 
         Raises:
-            ValueError: Si une part est tenue à l'écart ou si ``tree_counts`` est invalide.
+            ValueError: Si `validation_fraction` est défini ou si `tree_counts` est invalide.
         """
         if self._validation_fraction is not None:
             raise ValueError("fit_tree_checkpoints requires validation_fraction=None")
@@ -586,7 +528,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return {t: self._check_fitted_instance(m, dataset, n_before) for t, m in zip(requested, fitted)}
 
     def _fit_trajectory(self, prepared_dataset: PolicyDataset, checkpoints: Optional[tuple[int, ...]]) -> list[Self]:
-        """Fait pousser les arbres et renvoie le modèle retenu (ou un modèle par point de la trajectoire)."""
+        """Entraîne la séquence d'arbres et construit les instances ajustées aux points demandés."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         if float(y.sum()) <= 0.0:
             raise ValueError("no claim in the training sample: cannot fit GBMFrequencyModel")
@@ -597,7 +539,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         else:
             held = _stratified_holdout(y, self._validation_fraction, rng)
         fit_rows = np.flatnonzero(~held)
-        # Le schéma ne lit que les polices qui font pousser les arbres.
+        # Le schéma est appris uniquement sur les polices d'entraînement pour éviter toute fuite.
         fit_ds = prepared_dataset if fit_rows.size == y.size else prepared_dataset.subset_by_indices(fit_rows)
         schema = self._learn_schema(fit_ds, y[fit_rows], volumes[fit_rows])
         x = self._encode(prepared_dataset, schema, fitting=True)
@@ -640,13 +582,13 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     @staticmethod
     def _balance(y: np.ndarray, volumes: np.ndarray, score: np.ndarray) -> tuple[float, float]:
-        """Facteur d'équilibre global (somme des prédictions = somme des sinistres) et déviance moyenne."""
+        """Calcule le facteur d'équilibre global et la déviance de Poisson moyenne associée."""
         mu_raw = volumes * np.exp(np.clip(score, -30.0, 30.0))
         balance = float(y.sum() / mu_raw.sum())
         return balance, mean_poisson_deviance(y, balance * mu_raw)
 
     def _lgb_params(self, schema: Mapping[str, Any], seed: int) -> dict[str, Any]:
-        """Paramètres LightGBM ; hessienne et pénalité exprimées en sinistres attendus."""
+        """Construit les paramètres LightGBM avec hessienne et pénalité ramenées en sinistres attendus."""
         hessian_scale = math.exp(_LGB_MAX_DELTA_STEP)
         params: dict[str, Any] = {
             "objective": "poisson",
@@ -680,7 +622,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
     def _train_lightgbm(self, schema: Mapping[str, Any], x: np.ndarray, y: np.ndarray, volumes: np.ndarray, held: np.ndarray,
                         initial: float, rng: np.random.Generator, n_rounds: int,
                         checkpoints: Optional[tuple[int, ...]]) -> tuple[dict[str, Any], list[tuple[int, float, float]]]:
-        """Fait pousser les arbres avec ``lightgbm`` ; renvoie la trajectoire et les points retenus."""
+        """Entraîne les arbres avec `lightgbm` et retourne la trajectoire ainsi que les points retenus."""
         import lightgbm as lgb
 
         fit = ~held
@@ -703,7 +645,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         evals: dict[str, dict[str, list[float]]] = {}
         callbacks: list[Any] = [lgb.record_evaluation(evals)]
         if has_valid and self._n_iter_no_change is not None:
-            # Arrêt sur la seule part tenue à l'écart (la part d'apprentissage est ignorée par le rappel).
+            # L'arrêt anticipé ne surveille que la part de validation.
             callbacks.append(lgb.early_stopping(int(self._n_iter_no_change), first_metric_only=True, verbose=False))
         booster = lgb.train(params, dtrain, num_boost_round=int(n_rounds), valid_sets=valid_sets, valid_names=valid_names, callbacks=callbacks)
         dev_fit = 2.0 * (np.asarray(evals["fit"]["poisson"], dtype=np.float64) + const_f)
@@ -724,7 +666,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
     def _train_sklearn(self, schema: Mapping[str, Any], x: np.ndarray, y: np.ndarray, volumes: np.ndarray, held: np.ndarray,
                        initial: float, rng: np.random.Generator, n_rounds: int,
                        checkpoints: Optional[tuple[int, ...]]) -> tuple[dict[str, Any], list[tuple[int, float, float]]]:
-        """Fait pousser des arbres CART au critère de Newton, feuilles estimées par a posteriori Poisson-Gamma."""
+        """Entraîne des arbres CART au critère de Newton avec feuilles estimées a posteriori en Poisson-Gamma."""
         fit = ~held
         xf, yf, vf = x[fit], y[fit], volumes[fit]
         xv, yv, vv = x[held], y[held], volumes[held]
@@ -796,13 +738,9 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         score = _boosted_score(initial, trees[:best], steps[:best], tree_columns[:best], x)
         return core, [(best, *self._balance(y, volumes, score))]
 
-    # ------------------------------------------------------------------------------------------
-    # Prédiction
-    # ------------------------------------------------------------------------------------------
-
     @staticmethod
     def _raw_score(be: Mapping[str, Any], x: np.ndarray, start: int = 0, stop: Optional[int] = None, *, with_initial: bool = True) -> np.ndarray:
-        """Score brut (avant équilibrage) des arbres ``start`` à ``stop`` du modèle ajusté."""
+        """Calcule le score brut avant équilibrage pour les arbres compris entre `start` et `stop`."""
         stop = int(be["best_iteration"]) if stop is None else int(stop)
         initial = float(be["initial_score"]) if with_initial else 0.0
         booster = be.get("lgb_booster")
@@ -813,7 +751,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return _boosted_score(initial, be["trees"][start:stop], be["steps"][start:stop], be["tree_columns"][start:stop], x)
 
     def _link_score(self, x: np.ndarray) -> np.ndarray:
-        """Logarithme de la fréquence annuelle prédite, équilibre global compris."""
+        """Calcule le logarithme de la fréquence annuelle prédite, équilibrage global inclus."""
         be = self._require_fitted()
         if x.shape[0] <= _PRED_BATCH_ROWS:
             raw = self._raw_score(be, x)
@@ -822,11 +760,11 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return math.log(be["balance_factor"]) + np.clip(raw, -30.0, 30.0)
 
     def _unit_frequency(self, x: np.ndarray) -> np.ndarray:
-        """Renvoie la fréquence annuelle prédite, équilibre global compris."""
+        """Calcule la fréquence annuelle prédite par police, équilibrage global inclus."""
         return np.exp(self._link_score(x))
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le nombre attendu de sinistres pour chaque police."""
+        """Prédit le nombre attendu de sinistres pour chaque police du jeu de données."""
         be = self._require_fitted()
         x = self._encode(dataset, be, fitting=False)
         eta = self._raw_score(be, x) + self._total_log_offset(dataset)
@@ -834,14 +772,14 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
     @staticmethod
     def predict_checkpoints(models: Mapping[int, GBMFrequencyModel], dataset: PolicyDataset) -> dict[int, np.ndarray]:
-        """Prédit le nombre attendu de sinistres pour chaque point d'une même trajectoire en un seul passage.
+        """Prédit en un seul passage le nombre attendu de sinistres pour chaque palier d'une trajectoire.
 
         Args:
-            models: Modèles renvoyés par un même appel à ``fit_tree_checkpoints``.
-            dataset: Polices à prédire.
+            models: Modèles issus d'un même appel à `fit_tree_checkpoints`.
+            dataset: Jeu de données des polices à prédire.
 
         Returns:
-            Dictionnaire ``{nombre d'arbres: prédictions}``, identiques à ``models[t].predict(dataset)``.
+            Dictionnaire associant chaque nombre d'arbres au vecteur de prédictions correspondant.
 
         Raises:
             ValueError: Si les modèles ne proviennent pas d'une même trajectoire.
@@ -864,15 +802,11 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             out[t] = be["balance_factor"] * np.exp(np.clip(score + offset, -30.0, 30.0))
         return out
 
-    # ------------------------------------------------------------------------------------------
-    # Diagnostics et interprétation
-    # ------------------------------------------------------------------------------------------
-
     def deviance_path(self) -> pd.DataFrame:
-        """Renvoie la déviance moyenne après chaque arbre, sur la part ajustée et sur la part tenue à l'écart.
+        """Retourne la déviance moyenne après chaque arbre sur l'entraînement et la validation.
 
         Returns:
-            Tableau n_trees, fit_mean_deviance, validation_mean_deviance (NaN sans part tenue à l'écart).
+            DataFrame contenant les colonnes `n_trees`, `fit_mean_deviance` et `validation_mean_deviance`.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
@@ -881,10 +815,10 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return pd.DataFrame({"n_trees": np.arange(1, path["fit"].size + 1), "fit_mean_deviance": path["fit"], "validation_mean_deviance": path["validation"]})
 
     def relative_influence(self) -> pd.DataFrame:
-        """Mesure l'influence relative de chaque variable : gain de déviance de ses coupures, sommé sur les arbres.
+        """Calcule l'influence relative de chaque variable d'après le gain de déviance cumulé.
 
         Returns:
-            Tableau feature, relative_influence (en %), trié par influence.
+            DataFrame contenant `feature` et `relative_influence` (en %), trié par ordre décroissant.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
@@ -902,21 +836,21 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return pd.DataFrame({"feature": be["columns"], "relative_influence": share}).sort_values("relative_influence", ascending=False).reset_index(drop=True)
 
     def _column_slice(self, feature: str) -> tuple[int, int]:
-        """Position de la colonne ``feature`` dans la matrice des arbres."""
+        """Retourne la tranche d'indices occupée par `feature` dans la matrice des arbres."""
         be = self._require_fitted()
         if feature not in be["columns"]:
             raise KeyError(f"unknown feature {feature!r}; available: {list(be['columns'])}")
         return be["slices"][be["columns"].index(feature)]
 
     def _sample_matrix(self, dataset: PolicyDataset, max_rows: int, random_state: int) -> np.ndarray:
-        """Matrice des arbres sur au plus ``max_rows`` polices tirées sans remise."""
+        """Construit la matrice des arbres sur au plus `max_rows` polices tirées sans remise."""
         if dataset.size() > max_rows:
             idx = np.sort(np.random.default_rng(random_state).choice(dataset.size(), size=max_rows, replace=False))
             dataset = dataset.subset_by_indices(idx)
         return self._encode(dataset, self._require_fitted(), fitting=False)
 
     def _default_grid(self, dataset: PolicyDataset, feature: str) -> list[Any]:
-        """Valeurs évaluées par défaut : modalités du schéma ou valeurs observées."""
+        """Construit la grille d'évaluation par défaut d'une variable à partir du schéma ou des observations."""
         be = self._require_fitted()
         if feature in be["categorical"]:
             return list(be["categorical"][feature]["levels"])
@@ -928,21 +862,21 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return values.tolist()
 
     def partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, *, max_rows: int = 20000, random_state: int = 0) -> pd.DataFrame:
-        """Calcule la dépendance partielle de la fréquence annuelle à une variable.
+        """Calcule la dépendance partielle de la fréquence annuelle par rapport à une variable.
 
         Args:
-            dataset: Polices sur lesquelles on moyenne les autres variables.
-            feature: Variable étudiée (``feature_names``, géographie dérivée comprise).
-            grid: Valeurs (ou modalités) à évaluer ; modalités du schéma ou valeurs observées par défaut.
-            max_rows: Nombre maximal de polices tirées pour la moyenne.
-            random_state: Graine du tirage des polices.
+            dataset: Jeu de données sur lequel les autres variables sont moyennées.
+            feature: Nom de la variable étudiée (y compris les colonnes géographiques dérivées).
+            grid: Valeurs ou modalités à évaluer ; utilise le schéma ou les valeurs observées par défaut.
+            max_rows: Nombre maximal de polices échantillonnées pour le calcul.
+            random_state: Graine aléatoire de l'échantillonnage.
 
         Returns:
-            Tableau value, annual_frequency.
+            DataFrame contenant les colonnes `value` et `annual_frequency`.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
-            KeyError: Si la variable n'est pas utilisée par le modèle.
+            KeyError: Si `feature` ne fait pas partie des variables du modèle.
         """
         be = self._require_fitted()
         a, b = self._column_slice(feature)
@@ -956,12 +890,8 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             rows.append({"value": value, "annual_frequency": float(self._unit_frequency(xg).mean())})
         return pd.DataFrame(rows)
 
-    # ------------------------------------------------------------------------------------------
-    # Invariant de représentation
-    # ------------------------------------------------------------------------------------------
-
     def _constraints_ok(self) -> bool:
-        """Vérifie les contraintes de monotonie : variables numériques du modèle, sens dans {-1, 0, 1}."""
+        """Vérifie que les contraintes de monotonie portent sur des variables numériques avec un signe dans {-1, 0, 1}."""
         constraints = getattr(self, "_monotone_constraints", None)
         if constraints is None:
             return True
@@ -974,7 +904,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         )
 
     def _rep_ok(self) -> bool:
-        """Vérifie les hyperparamètres du boosting puis ceux de la classe parente."""
+        """Vérifie l'invariant de représentation du modèle et de ses hyperparamètres."""
         vf = getattr(self, "_validation_fraction", None)
         n_jobs = getattr(self, "_n_jobs", 1)
         if not (

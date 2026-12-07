@@ -1,16 +1,4 @@
-"""Analyse exploratoire et génération harmonisée des figures et tableaux de diagnostic du portefeuille.
-
-Point d'entrée CLI orchestrant les sous-modules spécialisés (source unique de vérité partagée
-avec ``notebook/eda_pipeline_corrigee.ipynb``) :
-- ``_eda_style`` : Charte graphique, constantes et utilitaires d'export CSV/PNG.
-- ``_eda_audits`` : Chargement via PolicyDataset, contrôles d'intégrité, audit train vs game et diagnostics.
-- ``_eda_plots_portfolio`` : Figures 01 à 04 (qualité, structure temporelle, profil d'âge, colinéarité hiérarchique).
-- ``_eda_plots_claims`` : Figures 05 à 12 (sévérité, entonnoir spatial linéaire, offset, one-way scindées, NA temporels, BI).
-- ``inspect_target_claims`` : Figures cibles MD vs BI (``targets_md_bi/target_claims_fig{1,2,3}``).
-
-Usage :
-    python scripts/eda/generate_eda_figures.py -i Data/sample_auto_ulb.csv -o outputs/figures_eda
-"""
+"""Orchestre l'analyse exploratoire et génère l'ensemble des figures et tableaux de diagnostic."""
 
 from __future__ import annotations
 
@@ -21,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-# Permet d'importer src/actuarial_pricing et les sous-modules scripts/eda/ lors d'une exécution directe.
+# Ajoute src et scripts/eda au path pour permettre l'exécution directe du script.
 _EDA_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _EDA_DIR.parents[1]
 _SRC_DIR = _PROJECT_ROOT / "src"
@@ -67,9 +55,8 @@ from inspect_target_claims import (  # noqa: E402
     plot_all_target_claim_figures,
 )
 
-
 def main() -> None:
-    """Exécute la pipeline complète et harmonisée d'analyse exploratoire."""
+    """Exécute la chaîne complète d'analyse exploratoire et exporte figures et tableaux."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -160,7 +147,6 @@ def main() -> None:
     export_tables(results, one_way_freq, args.outdir)
 
     print(f"\n[TERMINÉ] 16 figures harmonisées (fig01–fig12 + targets_md_bi) et 13 tableaux CSV générés dans '{args.outdir}'")
-
 
 if __name__ == "__main__":
     main()

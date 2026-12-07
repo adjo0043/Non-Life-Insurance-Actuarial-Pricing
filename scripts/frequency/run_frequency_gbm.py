@@ -1,21 +1,10 @@
-"""Gradient boosting de fréquence pour les périls matériel (MD) et corporel (BI).
+"""Ajuste un modèle de gradient boosting de fréquence pour les périls matériel (MD) et corporel (BI).
 
-Usage :
-    python scripts/frequency/run_frequency_gbm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gbm
-        [--perils md bi] [--jobs 2] [--threads 2] [--backend lightgbm] [--monotone cont_seniority=-1]
-
-Pour chaque péril : grille (profondeur d'interaction, taille minimale des feuilles, nombre minimal de
-sinistres attendus par feuille) jugée en validation croisée 5 plis sur toute la trajectoire du nombre
-d'arbres (Slide 95) : chaque réglage fait pousser ses arbres une seule fois par pli, sur toutes les
-polices du pli, et la déviance hors pli est relevée tous les 50 arbres. Le modèle retenu est le plus
-parcimonieux à moins d'une erreur-type appariée du minimum 5-CV (Slides 43, 50) ; le minimum est aussi
-rapporté. Suivent la comparaison appariée au GLM sélectionné, l'influence relative, la trajectoire de
-déviance, les dépendances partielles face au GLM et les prédictions game.
-Chaque point de la trajectoire est mis en cache : une exécution interrompue reprend où elle s'est arrêtée.
-
-Sorties par péril : gbm_<péril>_grid_cv.csv, gbm_<péril>_influence.csv, gbm_<péril>_path.csv,
-game_predictions_gbm_<péril>.csv et figures fig_gbm_<péril>_*.png ;
-summary_gbm.csv pour l'ensemble des périls.
+Pour chaque péril, une grille sur la profondeur d'interaction, la taille minimale des feuilles
+et la somme minimale des hessiennes est évaluée en validation croisée 5 plis sur toute la
+trajectoire du nombre d'arbres, avec mise en cache par point. Le modèle retenu applique la règle
+de parcimonie à une erreur-type appariée et produit les tables `gbm_<péril>_*.csv`, les figures
+`fig_gbm_<péril>_*.png`, les prédictions `game_predictions_gbm_<péril>.csv` et `summary_gbm.csv`.
 """
 
 from __future__ import annotations
@@ -68,8 +57,7 @@ from _common import (  # noqa: E402
     write_game_predictions,
 )
 
-# Grilles par péril : la sinistralité BI, quinze fois plus rare, appelle des arbres plus courts, des feuilles
-# plus grandes, une pénalité plus forte et des modalités regroupées plus tôt.
+# BI étant beaucoup moins sinistré que MD, sa grille impose des arbres plus courts, des feuilles plus grandes et une régularisation plus forte.
 GRIDS: dict[str, dict[str, Any]] = {
     "md": {"depth": (1, 2, 3, 4), "min_leaf": (500, 1000, 2000), "min_hessian": (5.0, 15.0),
            "reg_lambda": 10.0, "min_category_exposure": 1000.0, "trees": tuple(range(50, 3001, 50))},
@@ -83,19 +71,17 @@ GEO_GRANULARITY = "province_region"
 # Le nombre de fils d'exécution ne change pas le modèle : il reste hors de la clé du cache.
 IGNORED_HYPERPARAMS = frozenset({"n_jobs"})
 
-
 @dataclass(frozen=True)
 class Setting:
-    """Réglage de la grille (hors nombre d'arbres)."""
+    """Combinaison d'hyperparamètres de la grille hors nombre d'arbres."""
 
     depth: int
     min_leaf: int
     min_hessian: float
 
-
 @dataclass(frozen=True)
 class RunOptions:
-    """Options communes à tous les modèles d'un péril (transmises telles quelles aux processus parallèles)."""
+    """Options d'exécution communes aux modèles évalués pour un péril."""
 
     peril: str
     seed: int
@@ -106,9 +92,8 @@ class RunOptions:
     min_category_exposure: float
     trees: tuple[int, ...]
 
-
 def _gbm(s: Setting, n_trees: int, opt: RunOptions) -> GBMFrequencyModel:
-    """Gradient boosting de fréquence sur les variables communes aux modèles d'apprentissage automatique."""
+    """Construit un modèle GBM de fréquence pour un réglage et un nombre d'arbres donnés."""
     return GBMFrequencyModel(
         PHASE, ML_FEATURES, n_estimators=n_trees, learning_rate=LEARNING_RATE, interaction_depth=s.depth,
         min_child_samples=s.min_leaf, subsample=BAG_FRACTION, colsample_bytree=COLSAMPLE,
@@ -118,15 +103,14 @@ def _gbm(s: Setting, n_trees: int, opt: RunOptions) -> GBMFrequencyModel:
         include_risk_year=True, backend=opt.backend,  # type: ignore[arg-type]
     )
 
-
 def _row(s: Setting, n_trees: int, fold_scores: tuple[float, ...]) -> dict:
+    """Formate une ligne de résultats de validation croisée pour un réglage et un nombre d'arbres."""
     return {"interaction_depth": s.depth, "min_leaf": s.min_leaf, "min_hessian": s.min_hessian, "n_trees": n_trees,
             "dev_cv": float(np.mean(fold_scores)), "dev_cv_sd": float(np.std(fold_scores, ddof=1)),
             **{f"pli_{k + 1}": v for k, v in enumerate(fold_scores)}}
 
-
 def _evaluate_trajectory(s: Setting, data: PerilData, cache_dir: Path, opt: RunOptions) -> list[dict]:
-    """Déviances 5-CV de tous les nombres d'arbres d'un réglage, en un seul apprentissage par pli (cache par point)."""
+    """Évalue en validation croisée 5 plis toute la trajectoire d'arbres d'un réglage."""
     start = time.time()
     trees = opt.trees
     key = cache_key("GBM", data.peril)
@@ -155,12 +139,19 @@ def _evaluate_trajectory(s: Setting, data: PerilData, cache_dir: Path, opt: RunO
           f"meilleur T={best['n_trees']:4d}  déviance 5-CV={best['dev_cv']:.6f}  ({time.time() - start:.0f} s)", flush=True)
     return rows
 
-
 def select_1se(grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Minimum 5-CV et réglage le plus parcimonieux à moins d'une erreur-type appariée de ce minimum.
+    """Sélectionne le réglage le plus parcimonieux à moins d'une erreur-type appariée du minimum 5-CV.
 
-    La parcimonie s'ordonne ainsi : profondeur d'interaction, puis nombre d'arbres, puis feuilles les plus
-    grandes et nombre minimal de sinistres attendus le plus élevé, puis déviance 5-CV.
+    L'ordre de parcimonie privilégie la plus faible profondeur d'interaction, puis le moins d'arbres,
+    puis des feuilles plus grandes et une somme minimale de hessiennes plus élevée.
+
+    Args:
+        grid: Tableau des résultats de validation croisée sur la grille.
+        data: Données et découpage en plis du péril évalué.
+
+    Returns:
+        Tuple contenant la grille enrichie des écarts appariés, la ligne du minimum 5-CV et la
+        ligne retenue selon la règle d'une erreur-type.
     """
     fold_cols = [f"pli_{k + 1}" for k in range(len(data.folds))]
     fold_sizes = np.array([len(idx) for _, _, idx in data.folds], dtype=np.float64)
@@ -179,29 +170,30 @@ def select_1se(grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Se
     out["chosen_1se"] = out.index == best_idx
     return out, out.loc[min_idx], out.loc[best_idx]
 
-
 def _setting(row: pd.Series) -> Setting:
+    """Extrait un objet `Setting` depuis une ligne de grille."""
     return Setting(int(row["interaction_depth"]), int(row["min_leaf"]), float(row["min_hessian"]))
 
-
 def _curve(grid: pd.DataFrame, s: Setting) -> pd.DataFrame:
-    """Trajectoire 5-CV d'un réglage."""
+    """Extrait la trajectoire de déviance 5-CV triée par nombre d'arbres pour un réglage."""
     m = (grid["interaction_depth"] == s.depth) & (grid["min_leaf"] == s.min_leaf) & np.isclose(grid["min_hessian"], s.min_hessian)
     return grid.loc[m].sort_values("n_trees")
 
-
-# ---------------------------------------------------------------------------------------------
-# Figures
-# ---------------------------------------------------------------------------------------------
-
-
 def _style(ax: plt.Axes) -> None:
+    """Applique la mise en forme graphique standard à un axe matplotlib."""
     ax.grid(color=GRID, lw=0.8)
     ax.spines[["top", "right"]].set_visible(False)
 
-
 def plot_grid(data: PerilData, grid: pd.DataFrame, best_min: pd.Series, best_1se: pd.Series, outdir: Path) -> None:
-    """Meilleure déviance 5-CV de chaque réglage selon la profondeur ; minimum et réglage retenu marqués."""
+    """Trace la meilleure déviance 5-CV par profondeur d'interaction en marquant le minimum et le choix 1-ET.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        grid: Grille complète des déviances de validation croisée.
+        best_min: Ligne correspondant au minimum 5-CV.
+        best_1se: Ligne retenue selon la règle d'une erreur-type.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     best_per = grid.loc[grid.groupby(["interaction_depth", "min_leaf", "min_hessian"])["dev_cv"].idxmin()]
     fig, ax = plt.subplots(figsize=(7.4, 4.4))
     for (ml, mh), sub in best_per.groupby(["min_leaf", "min_hessian"]):
@@ -222,9 +214,16 @@ def plot_grid(data: PerilData, grid: pd.DataFrame, best_min: pd.Series, best_1se
     fig.savefig(outdir / f"fig_gbm_{data.peril}_grid.png", dpi=150)
     plt.close(fig)
 
-
 def plot_path(data: PerilData, path_df: pd.DataFrame, t_min: int, t_1se: int, outdir: Path) -> None:
-    """(a) Déviance 5-CV selon le nombre d'arbres (Slide 95) ; (b) déviance d'apprentissage sur tout train."""
+    """Trace la trajectoire de déviance en validation croisée et en apprentissage selon le nombre d'arbres.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        path_df: Table des déviances par nombre d'arbres.
+        t_min: Nombre d'arbres au minimum de déviance 5-CV.
+        t_1se: Nombre d'arbres retenu par la règle d'une erreur-type.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 4.0))
     ax1.plot(path_df["n_trees"], path_df["dev_cv_retenu"], color=BLUE, lw=2.0, label="réglage retenu")
     if "dev_cv_minimum" in path_df and not np.allclose(path_df["dev_cv_minimum"], path_df["dev_cv_retenu"]):
@@ -247,9 +246,14 @@ def plot_path(data: PerilData, path_df: pd.DataFrame, t_min: int, t_1se: int, ou
     fig.savefig(outdir / f"fig_gbm_{data.peril}_path.png", dpi=150)
     plt.close(fig)
 
-
 def plot_influence(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
-    """Influence relative des variables."""
+    """Trace l'influence relative des variables explicatives du GBM.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        table: Table d'influence relative contenant les colonnes `feature` et `relative_influence`.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     t = table.iloc[::-1]
     fig, ax = plt.subplots(figsize=(6.5, 0.28 * len(t) + 1.4))
     ax.barh(t["feature"], t["relative_influence"], color=BLUE)
@@ -260,14 +264,17 @@ def plot_influence(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_gbm_{data.peril}_influence.png", dpi=150)
     plt.close(fig)
 
-
-# ---------------------------------------------------------------------------------------------
-# Orchestration
-# ---------------------------------------------------------------------------------------------
-
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Réglage, validation croisée, diagnostics et prédictions game du GBM d'un péril."""
+    """Exécute le réglage, la validation croisée, les diagnostics et les prédictions du GBM pour un péril.
+
+    Args:
+        data: Données d'apprentissage, de jeu et plis de validation du péril.
+        args: Arguments de ligne de commande.
+        outdir: Répertoire de sortie des tables, figures et prédictions.
+
+    Returns:
+        Dictionnaire de synthèse des métriques et hyperparamètres retenus pour le péril.
+    """
     start, peril = time.time(), data.peril
     cache_dir = resolve_oof_cache_dir(outdir)
     g = GRIDS[peril]
@@ -332,14 +339,12 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
           f"terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-
 def _default_backend() -> str:
-    """``lightgbm`` s'il est installé, ``sklearn`` sinon."""
+    """Retourne `lightgbm` s'il est disponible, sinon `sklearn`."""
     return "lightgbm" if importlib.util.find_spec("lightgbm") is not None else "sklearn"
 
-
 def _parse_monotone(items: list[str]) -> dict[str, int]:
-    """Lit des contraintes ``variable=signe`` (signe -1, 0 ou 1)."""
+    """Analyse les contraintes de monotonie au format `variable=signe` (-1, 0 ou 1)."""
     out: dict[str, int] = {}
     for item in items:
         name, _, sign = item.partition("=")
@@ -348,9 +353,8 @@ def _parse_monotone(items: list[str]) -> dict[str, int]:
         out[name] = int(sign)
     return out
 
-
 def main() -> None:
-    """Exécute le GBM pour les périls demandés."""
+    """Lance l'ajustement du GBM de fréquence pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -372,7 +376,6 @@ def main() -> None:
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_gbm", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

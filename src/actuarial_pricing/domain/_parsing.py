@@ -26,27 +26,30 @@ __all__ = [
 
 NA_TOKENS: Final[frozenset[str]] = frozenset({"", "NA", "NaN", "NULL", "N/A", "nan", "null"})
 
-# Format d'export observé sur les 16 montants MD corrompus : la chaîne sans points
-# compte exactement (chiffres de la partie entière + 12 décimales). Exemple :
-# "6.803.009.999.999.990" -> 6803009999999990 / 10**12 = 6803.00999999999 -> 6803.01 €.
+# Les montants corrompus à l'export comportent des points séparateurs parasites et 12 décimales fixes.
 AMOUNT_EXPORT_DECIMALS: Final[int] = 12
 _MAX_AMOUNT_INTEGER_DIGITS: Final[int] = 6
 
-
 def is_na(raw: Optional[str]) -> bool:
-    """Renvoie True si la chaîne est None ou représente une valeur manquante."""
-    return raw is None or raw.strip() in NA_TOKENS
-
-
-def to_num(val: Optional[str]) -> Optional[float]:
-    """Convertit une chaîne en flottant (équivalent de ``as.numeric`` en R).
+    """Indique si une chaîne est absente ou représente une valeur manquante.
 
     Args:
-        val: Chaîne de caractères brute lue dans le CSV.
+        raw: Chaîne brute à tester.
 
     Returns:
-        Le flottant correspondant, ou None si la chaîne est manquante, non numérique,
-        non finie ou contient plusieurs points (ex. ``"444.860.264"``).
+        `True` si `raw` est `None` ou correspond à un marqueur de valeur manquante.
+    """
+    return raw is None or raw.strip() in NA_TOKENS
+
+def to_num(val: Optional[str]) -> Optional[float]:
+    """Convertit une chaîne en nombre flottant fini.
+
+    Args:
+        val: Chaîne brute lue dans le CSV.
+
+    Returns:
+        Le flottant correspondant, ou `None` si la valeur est manquante, non numérique,
+        non finie ou comporte plusieurs points décimaux (par ex. `"444.860.264"`).
     """
     if is_na(val):
         return None
@@ -57,7 +60,6 @@ def to_num(val: Optional[str]) -> Optional[float]:
         return None
     return res if math.isfinite(res) else None
 
-
 def no_dots(val: Optional[str]) -> Optional[float]:
     """Supprime tous les points d'une chaîne puis la convertit en flottant.
 
@@ -65,31 +67,25 @@ def no_dots(val: Optional[str]) -> Optional[float]:
         val: Chaîne de caractères brute.
 
     Returns:
-        Le flottant obtenu après suppression des points, ou None si la conversion échoue.
+        Le flottant obtenu après suppression des points, ou `None` si la conversion échoue.
     """
     if val is None:
         return None
     return to_num(val.replace(".", ""))
 
-
 def reduce_to(val: Optional[str], limit: float) -> Optional[float]:
-    """Ramène un nombre altéré par des points sous une borne supérieure plausible.
-
-    Après suppression des points via ``no_dots``, divise la valeur par la plus petite
-    puissance de 10 permettant d'obtenir un résultat inférieur ou égal à ``limit``
-    (transposition exacte de ``reduce_to`` du script R).
+    """Ramène un nombre altéré par des points sous une borne supérieure en le divisant par une puissance de 10.
 
     Args:
-        val: Chaîne numérique brute (potentiellement corrompue par plusieurs points).
-        limit: Valeur maximale plausible (> 0), ex. 2.0 pour l'exposition.
+        val: Chaîne numérique brute potentiellement corrompue par plusieurs points.
+        limit: Valeur maximale plausible strictement positive.
 
     Returns:
-        Le nombre ramené sous la borne (0.0 si la chaîne vaut zéro), ou None si la chaîne ne contient
-        pas de nombre valide.
+        La valeur ramenée sous `limit` (`0.0` si elle est nulle), ou `None` si la chaîne est invalide.
 
     Raises:
-        ValueError: Si ``limit <= 0``.
-        DataQualityError: Si la valeur lue est négative (R renverrait NaN).
+        ValueError: Si `limit` n'est pas un flottant fini strictement positif.
+        DataQualityError: Si la valeur numérique extraite est négative.
     """
     if not (math.isfinite(limit) and limit > 0.0):
         raise ValueError(f"limit must be a finite float > 0, got {limit!r}")
@@ -103,22 +99,18 @@ def reduce_to(val: Optional[str], limit: float) -> Optional[float]:
     exp = max(math.ceil(math.log10(y / limit)), 0)
     return y / (10**exp)
 
-
 def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> float:
-    """Lit et répare la durée d'exposition ``admi_risk_exposure``.
-
-    Tente d'abord ``to_num`` ; si la chaîne contient plusieurs points, applique
-    ``reduce_to(raw, limit=1.01)`` pour respecter la borne supérieure ``EXPOSURE_UPPER_BOUND = 1.01``.
+    """Lit et corrige au besoin la durée d'exposition en années-police.
 
     Args:
         raw: Valeur texte brute de l'exposition.
-        field: Nom de la colonne pour les messages d'erreur.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
 
     Returns:
-        Durée d'exposition en années-police (> 0).
+        Durée d'exposition strictement positive en années-police.
 
     Raises:
-        DataQualityError: Si la valeur est manquante, impossible à convertir ou non positive.
+        DataQualityError: Si la valeur est manquante, inconvertible ou non positive.
     """
     if is_na(raw):
         raise DataQualityError(f"{field}: mandatory number is missing ({raw!r})")
@@ -129,25 +121,24 @@ def parse_exposure(raw: Optional[str], field: str = "admi_risk_exposure") -> flo
         raise DataQualityError(f"{field}: invalid exposure value ({raw!r})")
     return exp_val
 
-
 def parse_amount(
     raw: Optional[str],
     field: str,
     *,
     repair_export: bool = True,
 ) -> Optional[float]:
-    """Lit un montant de sinistre et répare, si demandé, l'export à 12 décimales fixes.
+    """Lit un montant de sinistre et répare au besoin le format d'export à 12 décimales fixes.
 
     Args:
         raw: Valeur texte brute du montant.
-        field: Nom de la colonne pour les messages d'erreur.
-        repair_export: Si False, renvoie None lorsqu'une chaîne contient plusieurs points.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+        repair_export: Indique s'il faut tenter de réparer une chaîne contenant plusieurs points.
 
     Returns:
-        Montant en euros (>= 0.0), ou None si la valeur est manquante.
+        Montant positif ou nul en euros, ou `None` si la valeur est manquante ou non réparée.
 
     Raises:
-        DataQualityError: Si la chaîne est négative, non numérique ou de format invalide.
+        DataQualityError: Si la valeur est négative, non numérique ou de format incompatible.
     """
     if is_na(raw):
         return None
@@ -170,9 +161,15 @@ def parse_amount(
         )
     return round(int(digits) / 10**AMOUNT_EXPORT_DECIMALS, 2)
 
-
 def parse_int(raw: Optional[str], field: str) -> int:
-    """Convertit une chaîne obligatoire en entier via ``to_num``.
+    """Convertit une chaîne obligatoire en entier.
+
+    Args:
+        raw: Valeur texte brute.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+
+    Returns:
+        Entier converti.
 
     Raises:
         DataQualityError: Si la valeur est manquante ou ne représente pas un entier.
@@ -184,14 +181,34 @@ def parse_int(raw: Optional[str], field: str) -> int:
         raise DataQualityError(f"{field}: not an integer ({raw!r})")
     return int(num)
 
-
 def parse_optional_int(raw: Optional[str], field: str) -> Optional[int]:
-    """Convertit une chaîne en entier ou renvoie None si la valeur est manquante."""
+    """Convertit une chaîne optionnelle en entier.
+
+    Args:
+        raw: Valeur texte brute.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+
+    Returns:
+        Entier converti, ou `None` si la valeur est manquante.
+
+    Raises:
+        DataQualityError: Si une valeur présente ne représente pas un entier.
+    """
     return None if is_na(raw) else parse_int(raw, field)
 
-
 def parse_optional_flag(raw: Optional[str], field: str) -> Optional[bool]:
-    """Convertit un indicateur ("1", "0" ou "NA") en booléen ou None via ``to_num``."""
+    """Convertit un indicateur binaire optionnel (`"0"`, `"1"` ou manquant) en booléen.
+
+    Args:
+        raw: Valeur texte brute.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+
+    Returns:
+        `True`, `False` ou `None` si la valeur est manquante.
+
+    Raises:
+        DataQualityError: Si la valeur ne correspond ni à `0`, ni à `1`, ni à un marqueur manquant.
+    """
     if is_na(raw):
         return None
     num = to_num(raw)
@@ -201,16 +218,21 @@ def parse_optional_flag(raw: Optional[str], field: str) -> Optional[bool]:
         return False
     raise DataQualityError(f"{field}: expected '0', '1' or 'NA' ({raw!r})")
 
-
 def parse_float(
     raw: Optional[str],
     field: str,
     *,
     limit: Optional[float] = None,
 ) -> float:
-    """Convertit une chaîne obligatoire en flottant via ``to_num`` (et ``reduce_to`` si besoin).
+    """Convertit une chaîne obligatoire en flottant, avec recalage optionnel sous une borne.
 
-    Ne pas utiliser pour les montants de sinistres : voir ``parse_amount``.
+    Args:
+        raw: Valeur texte brute.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+        limit: Borne supérieure facultative utilisée par `reduce_to` en cas de points multiples.
+
+    Returns:
+        Flottant converti.
 
     Raises:
         DataQualityError: Si la valeur est manquante ou invalide.
@@ -224,16 +246,36 @@ def parse_float(
         raise DataQualityError(f"{field}: not a valid number ({raw!r})")
     return val
 
-
 def parse_str(raw: Optional[str], field: str) -> str:
-    """Lit une chaîne de caractères obligatoire en supprimant les espaces aux extrémités."""
+    """Lit une chaîne obligatoire débarrassée des espaces en début et fin.
+
+    Args:
+        raw: Valeur texte brute.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+
+    Returns:
+        Chaîne nettoyée et non vide.
+
+    Raises:
+        DataQualityError: Si la chaîne est absente ou vide.
+    """
     if raw is None or not raw.strip():
         raise DataQualityError(f"{field}: mandatory string is missing ({raw!r})")
     return raw.strip()
 
-
 def parse_postcode_2digits(raw: Optional[str], field: str = "geo_postcode_2digits") -> int:
-    """Lit un code postal belge et garde les 2 premiers chiffres s'il est >= 1000."""
+    """Lit un code postal belge et le normalise en zone postale à deux chiffres.
+
+    Args:
+        raw: Valeur texte brute du code postal.
+        field: Nom de la colonne utilisé dans les messages d'erreur.
+
+    Returns:
+        Entier compris entre 10 et 99.
+
+    Raises:
+        DataQualityError: Si la valeur n'est pas un entier ou sort de `[10, 99]`.
+    """
     val = parse_int(raw, field)
     norm = val // 100 if val >= 1000 else val
     if not (10 <= norm <= 99):

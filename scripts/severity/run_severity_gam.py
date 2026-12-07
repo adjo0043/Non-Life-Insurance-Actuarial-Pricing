@@ -1,11 +1,9 @@
-"""GAM Gamma de sévérité (B-splines pénalisées) pour les périls matériel (MD) et corporel (BI).
+"""Calibre et évalue le GAM Gamma de sévérité pour les périls matériel (MD) et corporel (BI).
 
-Reprend les variables retenues par le GLM de sévérité (complétées au besoin par ``driv_m_age`` et ``veh_value``
-pour tester d'éventuelles non-linéarités), calibre la pénalité de lissage ``smoothing_lambda`` en validation
-croisée 5 plis avec règle de parcimonie 1-ET vers plus de lissage, et compare le GAM retenu au GLM Gamma.
-
-Sorties : sev_gam_<péril>_grid.csv, sev_gam_<péril>_calibration_oof.csv, game_predictions_sev_gam_<péril>.csv,
-fig_sev_gam_<péril>_effects.png et summary_sev_gam.csv.
+Reprend les variables retenues par le GLM de sévérité, complétées au besoin par `driv_m_age` et
+`veh_value` pour tester d'éventuelles non-linéarités. La pénalité de lissage `smoothing_lambda` est
+calibrée en validation croisée 5 plis selon la règle de parcimonie 1-ET vers plus de lissage, puis
+le GAM retenu est comparé au GLM Gamma.
 """
 
 from __future__ import annotations
@@ -55,16 +53,20 @@ LAMBDA_GRID: dict[str, tuple[float, ...]] = {
 }
 N_SPLINES_BY_PERIL: dict[str, int] = {"md": 7, "bi": 5}
 
-
 def _gam_features(glm_features: tuple[str, ...], peril: str) -> tuple[str, ...]:
-    """Garantit au moins les variables continues clés pour tester l'apport du lissage."""
+    """Garantit la présence des variables continues clés pour tester l'apport du lissage."""
     core_num = ("driv_m_age", "veh_value") if peril == "md" else ("driv_m_age",)
     merged = list(dict.fromkeys([*glm_features, *core_num]))
     return tuple(f for f in merged if f != "veh_years_claim_free")
 
-
 def plot_gam_effects(fitted: GAMSeverityModel, data: PerilSeverityData, outdir: Path) -> None:
-    """Trace les courbes de relativité lissées du GAM sur les variables continues actives."""
+    """Trace les courbes de relativité lissées du GAM sur les variables continues actives.
+
+    Args:
+        fitted: Modèle GAM de sévérité ajusté.
+        data: Données préparées du péril considéré.
+        outdir: Dossier de sortie où enregistrer la figure.
+    """
     diag = fitted.diagnostics_summary()
     smooth_vars: tuple[str, ...] = diag["smooth_variables"]
     if not smooth_vars:
@@ -86,8 +88,17 @@ def plot_gam_effects(fitted: GAMSeverityModel, data: PerilSeverityData, outdir: 
     fig.savefig(outdir / f"fig_sev_gam_{data.peril}_effects.png", dpi=150)
     plt.close(fig)
 
-
 def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -> dict[str, Any]:
+    """Calibre, évalue et exporte le GAM de sévérité pour un péril donné.
+
+    Args:
+        data: Données préparées du péril à modéliser.
+        args: Arguments CLI du script.
+        outdir: Dossier de sortie des tableaux, prédictions et figures.
+
+    Returns:
+        Dictionnaire des métriques de validation croisée et diagnostics du modèle retenu.
+    """
     start = time.time()
     peril, tag = data.peril, data.tag
     glm = selected_severity_glm(peril, outputs_root(outdir))
@@ -165,8 +176,8 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     print(f"[{tag}] GAM sévérité terminé en {time.time() - start:.1f} s (lambda={chosen_lam:g}).", flush=True)
     return row
 
-
 def main() -> None:
+    """Analyse les arguments CLI et exécute l'ajustement du GAM de sévérité sur les périls demandés."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -182,7 +193,6 @@ def main() -> None:
     summaries = [run_peril(perils_data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_sev_gam", pd.DataFrame(summaries), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

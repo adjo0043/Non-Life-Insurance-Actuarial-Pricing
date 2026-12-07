@@ -38,40 +38,34 @@ _ADAM_BETA1: Final[float] = 0.9
 _ADAM_BETA2: Final[float] = 0.999
 _ADAM_EPS: Final[float] = 1e-8
 
-
 def _is_int(x: object, minimum: int) -> bool:
-    """Renvoie True si x est un entier supérieur ou égal à minimum (hors booléen)."""
+    """Renvoie `True` si `x` est un entier supérieur ou égal à `minimum` (hors booléen)."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
-    """Renvoie True si x est un réel fini compris dans les bornes indiquées."""
+    """Renvoie `True` si `x` est un réel fini compris dans les bornes indiquées."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
 
-
 def _activate(z: np.ndarray, name: str) -> np.ndarray:
-    """Applique la fonction d'activation."""
+    """Applique la fonction d'activation choisie (`tanh` ou sigmoïde)."""
     return np.tanh(z) if name == "tanh" else 1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
 
-
 def _activation_slope(a: np.ndarray, name: str) -> np.ndarray:
-    """Dérivée de l'activation, exprimée avec sa sortie a."""
+    """Calcule la dérivée de l'activation à partir de sa sortie `a`."""
     return 1.0 - a * a if name == "tanh" else a * (1.0 - a)
 
-
 def _forward(weights: Sequence[tuple[np.ndarray, np.ndarray]], x: np.ndarray, activation: str) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Propage x dans le réseau ; renvoie le score de sortie et les sorties de chaque couche."""
+    """Propage `x` dans le réseau et renvoie le score de sortie ainsi que les sorties de chaque couche."""
     outputs = [x]
     for w, b in weights[:-1]:
         outputs.append(_activate(outputs[-1] @ w + b, activation))
     w, b = weights[-1]
     return (outputs[-1] @ w + b)[:, 0], outputs
 
-
 def _gradients(weights: Sequence[tuple[np.ndarray, np.ndarray]], x: np.ndarray, y: np.ndarray, log_v: np.ndarray, activation: str, l2: float) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Calcule le gradient de la déviance de Poisson moyenne (plus la pénalité L2) par rapport aux poids."""
+    """Calcule le gradient de la déviance de Poisson moyenne (avec pénalité L2) par rapport aux poids."""
     score, outputs = _forward(weights, x, activation)
     delta = (2.0 * (np.exp(np.clip(score + log_v, -30.0, 30.0)) - y) / y.size)[:, None]
     grads: list[tuple[np.ndarray, np.ndarray]] = []
@@ -82,24 +76,21 @@ def _gradients(weights: Sequence[tuple[np.ndarray, np.ndarray]], x: np.ndarray, 
             delta = (delta @ w.T) * _activation_slope(outputs[layer], activation)
     return grads[::-1]
 
-
 def _init_weights(n_in: int, hidden: Sequence[int], intercept: float, rng: np.random.Generator) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Tire des poids et biais cachés gaussiens proches de zéro (Slide 131) ; le biais de sortie part de la fréquence moyenne."""
+    """Initialise les poids et biais cachés selon une loi normale centrée et fixe le biais de sortie à la fréquence moyenne."""
     sizes = [n_in, *hidden, 1]
     weights = [(rng.normal(0.0, 1.0 / math.sqrt(a), size=(a, b)), rng.normal(0.0, 0.5, size=b)) for a, b in zip(sizes[:-1], sizes[1:])]
     weights[-1] = (weights[-1][0], np.array([intercept]))
     return weights
 
-
 def _stratified_holdout(y: np.ndarray, fraction: float, rng: np.random.Generator) -> np.ndarray:
-    """Renvoie un masque des polices tenues à l'écart, avec la même part de polices sinistrées."""
+    """Renvoie un masque de validation stratifié conservant la proportion de polices sinistrées."""
     held = np.zeros(y.size, dtype=bool)
     for group in (np.flatnonzero(y > 0.0), np.flatnonzero(y <= 0.0)):
         if group.size >= 2:
             k = min(max(1, int(round(fraction * group.size))), group.size - 1)
             held[rng.choice(group, size=k, replace=False)] = True
     return held
-
 
 def _sgd_step(
     weights: list[tuple[np.ndarray, np.ndarray]],
@@ -114,7 +105,7 @@ def _sgd_step(
     learning_rate: float,
     momentum: float,
 ) -> None:
-    """Met à jour poids et moments sur un mini-lot selon Adam ou la méthode du moment."""
+    """Met à jour les poids et moments sur un mini-lot selon Adam ou la méthode du moment."""
     grads = _gradients(weights, xb, yb, lb, activation, l2_penalty)
     for k, ((w, b), (gw, gb)) in enumerate(zip(weights, grads)):
         mw, mb, vw, vb = moments[k]
@@ -129,52 +120,48 @@ def _sgd_step(
             b = b - learning_rate * (mb / c1) / (np.sqrt(vb / c2) + _ADAM_EPS)
         weights[k], moments[k] = (w, b), (mw, mb, vw, vb)
 
-
 def _freeze_weights(weights: Sequence[tuple[np.ndarray, np.ndarray]]) -> tuple[tuple[np.ndarray, np.ndarray], ...]:
-    """Copie et fige chaque couple (poids, biais) en lecture seule."""
+    """Copie et fige chaque couple poids-biais en lecture seule."""
     frozen = [(w.copy(), b.copy()) for w, b in weights]
     for w, b in frozen:
         w.flags.writeable = False
         b.flags.writeable = False
     return tuple(frozen)
 
-
 def _freeze_array(values: Sequence[float]) -> np.ndarray:
-    """Construit un vecteur NumPy en lecture seule depuis une suite de réels."""
+    """Construit un vecteur NumPy en lecture seule à partir d'une suite de réels."""
     arr = np.array(values, dtype=np.float64)
     arr.flags.writeable = False
     return arr
 
-
 def _run_parallel_networks(worker_fn: Callable[[int], _T], child_seeds: Sequence[int]) -> list[_T]:
-    """Entraîne séquentiellement chaque réseau indépendant (évite les accès concurrents à OpenBLAS sous Windows)."""
+    """Entraîne séquentiellement chaque réseau indépendant afin d'éviter la contention OpenBLAS sous Windows."""
     return [worker_fn(s) for s in child_seeds]
 
-
 class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
-    """Réseau de neurones de Poisson pour la fréquence, avec l'exposition en offset.
+    """Réseau de neurones de Poisson pour la fréquence des sinistres, avec l'exposition en offset.
 
     Args:
         phase: Phase de modélisation.
         features: Variables explicatives (toutes celles jusqu'à la phase par défaut).
         hidden_layers: Nombre de neurones de chaque couche cachée.
-        activation: Fonction d'activation des couches cachées ("tanh" ou "sigmoid").
-        numeric_scaling: Normalisation des variables continues ("standard" : centrée-réduite, "symmetric" : [-1, 1], "minmax" : [0, 1]).
-        optimizer: Méthode de descente ("adam" ou "momentum").
+        activation: Fonction d'activation des couches cachées (`"tanh"` ou `"sigmoid"`).
+        numeric_scaling: Normalisation des variables continues (`"standard"` : centrée-réduite, `"symmetric"` : [-1, 1], `"minmax"` : [0, 1]).
+        optimizer: Méthode de descente (`"adam"` ou `"momentum"`).
         learning_rate: Pas de la descente de gradient (> 0).
         momentum: Coefficient d'inertie de la méthode du moment, dans [0, 1).
         batch_size: Nombre de polices par lot (>= 1).
-        max_epochs: Nombre de passages sur les données (maximal si une part est tenue à l'écart) (>= 1).
-        patience: Nombre d'époques sans amélioration avant l'arrêt (>= 1).
-        l2_penalty: Pénalité sur le carré des poids, hors biais (>= 0).
-        validation_fraction: Part des polices tenue à l'écart pour l'arrêt, dans (0, 1) ; None pour apprendre sur toutes les polices pendant max_epochs époques.
+        max_epochs: Nombre d'époques maximal (ou fixe sans validation) (>= 1).
+        patience: Nombre d'époques sans amélioration avant l'arrêt anticipé (>= 1).
+        l2_penalty: Pénalité L2 sur les poids, hors biais (>= 0).
+        validation_fraction: Part des polices réservée à la validation dans (0, 1), ou `None` pour entraîner sur tout l'échantillon pendant `max_epochs` époques.
         n_networks: Nombre de réseaux moyennés (>= 1).
-        min_category_exposure: Exposition minimale d'une modalité gardée à part (>= 0).
-        random_state: Graine aléatoire (>= 0 ou None).
-        include_risk_year: Si True, ajoute l'exercice comme variable.
+        min_category_exposure: Exposition minimale d'une modalité conservée séparément (>= 0).
+        random_state: Graine aléatoire (>= 0 ou `None`).
+        include_risk_year: Si `True`, inclut l'exercice comme variable explicative.
         reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
         base_model: Modèle d'une phase précédente utilisé en offset.
-        output_init: Poids de la couche de sortie au départ : "random" (tirés au hasard) ou "zero" (le réseau part alors exactement du modèle de base).
+        output_init: Initialisation des poids de sortie (`"random"` ou `"zero"` pour partir exactement du modèle de base).
 
     Raises:
         ValueError: Si un hyperparamètre est invalide.
@@ -208,6 +195,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         base_model: Optional[ActuarialModel] = None,
         output_init: str = "random",
     ) -> None:
+        """Initialise le modèle de réseau de neurones et valide ses hyperparamètres."""
         if features is None and isinstance(phase, ModelingPhase):
             features = cumulative_phase_features(phase) if base_model is None else PHASE_FEATURES[phase]
         super().__init__(phase, features, include_risk_year=include_risk_year, reference_prediction_year=reference_prediction_year, base_model=base_model)
@@ -281,7 +269,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return raw
 
     def _learn_schema(self, raw: Mapping[str, np.ndarray], columns: Sequence[str], exposures: np.ndarray) -> dict[str, Any]:
-        """Fige les paramètres de normalisation des continues (Slide 126) et les modalités des indicatrices."""
+        """Fige les paramètres de normalisation des variables continues et les modalités des variables catégorielles."""
         scaling: dict[str, tuple[float, float, float, str]] = {}
         levels: dict[str, tuple[str, ...]] = {}
         references: dict[str, str] = {}
@@ -323,7 +311,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
 
     @staticmethod
     def _design(raw: Mapping[str, np.ndarray], schema: Mapping[str, Any]) -> np.ndarray:
-        """Construit la matrice d'entrée : continues normalisées (Slide 126), binaires {0, 1} et indicatrices."""
+        """Construit la matrice d'entrée avec les variables continues normalisées, binaires et indicatrices."""
         blocks: list[np.ndarray] = []
         for col in schema["columns"]:
             values = raw[col]
@@ -367,7 +355,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return np.hstack(blocks)
 
     def _prepare_fit_arrays(self, prepared_dataset: PolicyDataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], np.ndarray]:
-        """Extrait et prépare les tableaux d'entraînement en lecture seule pour partage sûr entre threads."""
+        """Extrait et prépare les tableaux d'entraînement en lecture seule."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         if float(y.sum()) <= 0.0:
             raise ValueError("no claim in the training sample: cannot fit PoissonNeuralNetworkFrequencyModel")
@@ -429,7 +417,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         eval_buf = np.empty_like(ye, dtype=np.float64)
 
         def valid_dev(ws: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
-            """Déviance moyenne sur la part tenue à l'écart (sur la part ajustée s'il n'y en a pas)."""
+            """Calcule la déviance moyenne sur l'échantillon de validation ou, à défaut, d'entraînement."""
             return scorer_eval.from_eta(_forward(ws, xe, self._activation)[0] + le, buf=eval_buf)
 
         snapshots: dict[int, tuple[tuple[tuple[np.ndarray, np.ndarray], ...], Mapping[str, Any]]] = {}
@@ -472,7 +460,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return frozen_best, {"best_epoch": best_epoch, "validation_mean_deviance": best_dev if yv.size else math.nan, "validation_path": trace, "uses_holdout": bool(yv.size)}
 
     def _train_one(self, x: np.ndarray, y: np.ndarray, log_v: np.ndarray, rng: np.random.Generator) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
-        """Ajuste un réseau avec arrêt sur la part tenue à l'écart ; renvoie les meilleurs poids et la trajectoire."""
+        """Ajuste un réseau avec arrêt anticipé et renvoie les meilleurs poids ainsi que la trajectoire."""
         return self._run_training(x, y, log_v, rng, checkpoints=None)
 
     def _network_mean(self, x: np.ndarray) -> np.ndarray:
@@ -492,17 +480,17 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
 
     def fit_epoch_checkpoints(self, dataset: PolicyDataset, epochs_list: Sequence[int]) -> dict[int, Self]:
-        """Entraîne l'ensemble une seule fois jusqu'à ``max(epochs_list)`` et renvoie un modèle figé à chaque point d'époque.
+        """Entraîne l'ensemble une seule fois jusqu'à `max(epochs_list)` et renvoie un modèle figé à chaque point d'époque.
 
         Args:
             dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
-            epochs_list: Nombres d'époques fixes demandés (>= 0) ; ``validation_fraction`` doit être ``None``.
+            epochs_list: Nombres d'époques fixes demandés (>= 0) ; `validation_fraction` doit être `None`.
 
         Returns:
-            Dictionnaire ``{ep: modele_ajuste}`` strictement équivalent à un appel séparé à ``fit()`` pour chaque époque.
+            Dictionnaire associant chaque nombre d'époques au modèle ajusté correspondant, équivalent à un appel séparé à `fit()` pour chaque époque.
 
         Raises:
-            ValueError: Si ``validation_fraction`` n'est pas ``None`` ou si ``epochs_list`` est invalide.
+            ValueError: Si `validation_fraction` n'est pas `None` ou si `epochs_list` est invalide.
         """
         if self._validation_fraction is not None:
             raise ValueError("fit_epoch_checkpoints requires validation_fraction=None")
@@ -541,9 +529,9 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         """Renvoie un dictionnaire récapitulatif des diagnostics du réseau de neurones.
 
         Returns:
-            Dictionnaire exposant ``n_weights``, ``train_deviance``, ``train_mean_deviance``,
-            ``log_likelihood``, ``aic``, ``bic``, ``balance_factor``, ``best_epochs`` et
-            ``validation_mean_deviances``.
+            Dictionnaire exposant `n_weights`, `train_deviance`, `train_mean_deviance`,
+            `log_likelihood`, `aic`, `bic`, `balance_factor`, `best_epochs` et
+            `validation_mean_deviances`.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas encore ajusté.
@@ -573,7 +561,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             random_state: Graine du tirage des polices.
 
         Returns:
-            Tableau value, annual_frequency.
+            Tableau contenant les colonnes `value` et `annual_frequency`.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
@@ -635,7 +623,6 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         if not self._is_fitted:
             return backend is None
         return isinstance(backend, Mapping) and len(backend.get("networks", ())) == self._n_networks and backend["balance_factor"] > 0.0
-
 
 NeuralNetworkFrequencyModel = PoissonNeuralNetworkFrequencyModel
 NeuralNetFrequencyModel = PoissonNeuralNetworkFrequencyModel

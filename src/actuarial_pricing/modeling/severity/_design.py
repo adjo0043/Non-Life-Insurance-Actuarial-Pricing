@@ -59,18 +59,30 @@ _PROVINCES: Final[tuple[tuple[int, int, str], ...]] = (
 )
 _WALLONIA: Final[frozenset[str]] = frozenset({"Brabant wallon", "Liège", "Namur", "Hainaut", "Luxembourg"})
 
-
 def belgian_province(postcode_2digits: np.ndarray) -> np.ndarray:
-    """Province belge déduite des deux premiers chiffres du code postal."""
+    """Déduit la province belge à partir des deux premiers chiffres du code postal.
+
+    Args:
+        postcode_2digits: Tableau des codes postaux tronqués à deux chiffres.
+
+    Returns:
+        Tableau des noms de provinces belges correspondants (`"inconnue"` hors plage).
+    """
     pc = np.asarray(postcode_2digits, dtype=np.int64)
     out = np.full(pc.shape, "inconnue", dtype=object)
     for lo, hi, name in _PROVINCES:
         out[(pc >= lo) & (pc <= hi)] = name
     return out
 
-
 def belgian_region(postcode_2digits: np.ndarray) -> np.ndarray:
-    """Région belge (Bruxelles, Flandre, Wallonie) déduite des deux premiers chiffres du code postal."""
+    """Déduit la région belge à partir des deux premiers chiffres du code postal.
+
+    Args:
+        postcode_2digits: Tableau des codes postaux tronqués à deux chiffres.
+
+    Returns:
+        Tableau des régions (`"Bruxelles"`, `"Flandre"` ou `"Wallonie"`).
+    """
     prov = belgian_province(postcode_2digits)
     return np.where(
         prov == "Bruxelles",
@@ -78,15 +90,13 @@ def belgian_region(postcode_2digits: np.ndarray) -> np.ndarray:
         np.where(np.isin(prov, list(_WALLONIA)), "Wallonie", "Flandre"),
     ).astype(object)
 
-
 def _active_mask(col: str, dataset: PolicyDataset) -> np.ndarray:
-    """Masque des observations sur lesquelles une variable conditionnelle est définie."""
+    """Renvoie le masque des observations où une variable conditionnelle est définie."""
     if col == "driv_y_age":
         return np.asarray(dataset.column_array("driv_y_add_flg"), dtype=np.float64) == 1.0
     if col == "veh_years_claim_free":
         return np.asarray(dataset.column_array("flg_missing_ycf"), dtype=np.float64) == 0.0
     return np.ones(dataset.size(), dtype=bool)
-
 
 def _factor_raw_labels(
     col: str,
@@ -114,15 +124,22 @@ def _factor_raw_labels(
     out[ok] = np.round(arr[ok]).astype(np.int64).astype(str)
     return out
 
-
 def weighted_gamma_deviance(y_true: np.ndarray, y_pred: np.ndarray, weights: np.ndarray) -> float:
-    """Déviance Gamma moyenne pondérée ``(2 / sum(w)) * sum(w * ((y - mu)/mu - log(y/mu)))``."""
+    """Calcule la déviance Gamma moyenne pondérée entre observations et prédictions.
+
+    Args:
+        y_true: Valeurs observées strictement positives.
+        y_pred: Valeurs prédites strictement positives.
+        weights: Poids associés à chaque observation.
+
+    Returns:
+        Déviance Gamma moyenne pondérée `(2 / sum(w)) * sum(w * ((y - mu) / mu - log(y / mu)))`.
+    """
     y = np.maximum(np.asarray(y_true, dtype=np.float64), 1e-12)
     mu = np.maximum(np.asarray(y_pred, dtype=np.float64), 1e-12)
     w = np.asarray(weights, dtype=np.float64)
     terms = np.maximum(0.0, 2.0 * ((y - mu) / mu - np.log(y / mu)))
     return float(np.sum(w * terms) / max(float(np.sum(w)), 1e-12))
-
 
 def weighted_gamma_deviance_totals(
     y_true: np.ndarray,
@@ -130,7 +147,17 @@ def weighted_gamma_deviance_totals(
     weights: np.ndarray,
     fold_ids: np.ndarray,
 ) -> np.ndarray:
-    """Déviance Gamma pondérée totale sur chaque pli, dans l'ordre croissant des identifiants de pli."""
+    """Calcule la déviance Gamma pondérée totale par pli de validation croisée.
+
+    Args:
+        y_true: Valeurs observées strictement positives.
+        y_pred: Valeurs prédites strictement positives.
+        weights: Poids associés à chaque observation.
+        fold_ids: Identifiants de pli associés à chaque observation.
+
+    Returns:
+        Tableau des déviances totales par pli, ordonné par identifiant croissant.
+    """
     y = np.maximum(np.asarray(y_true, dtype=np.float64), 1e-12)
     mu = np.maximum(np.asarray(y_pred, dtype=np.float64), 1e-12)
     w = np.asarray(weights, dtype=np.float64)
@@ -138,7 +165,6 @@ def weighted_gamma_deviance_totals(
     _, inv = np.unique(fids, return_inverse=True)
     terms = w * np.maximum(0.0, 2.0 * ((y - mu) / mu - np.log(y / mu)))
     return np.bincount(inv, weights=terms).astype(np.float64)
-
 
 @dataclass(frozen=True)
 class SeverityDesign:
@@ -164,7 +190,23 @@ class SeverityDesign:
         geo_granularity: str = "region",
         min_level_claims: float = 10.0,
     ) -> "SeverityDesign":
-        """Apprend les centres, échelles, bornes et modalités retenues sur l'échantillon sinistré."""
+        """Apprend les centres, échelles, bornes et modalités retenues sur l'échantillon sinistré.
+
+        Args:
+            dataset: Jeu de données d'apprentissage.
+            features: Variables explicatives candidates.
+            effective_years: Années de risque effectives utilisées pour l'ajustement.
+            include_risk_year: Indique s'il faut inclure la colonne d'année de risque.
+            reference_year: Année de référence pour le codage de l'année de risque.
+            weights: Poids d'apprentissage par observation (nombre de sinistres).
+            smooth_features: Variables numériques à modéliser par termes lisses.
+            continuous_forms: Forme fonctionnelle (`"lin"`, `"log"` ou `"quad"`) par variable numérique.
+            geo_granularity: Niveau d'agrégation géographique (`"region"`, `"province"` ou code brut).
+            min_level_claims: Nombre minimal de sinistres requis pour conserver une modalité.
+
+        Returns:
+            Instance figée de `SeverityDesign` prête à transformer de nouvelles données.
+        """
         smooth_set = set(smooth_features)
         ordered_cols: list[str] = [f for f in features if f != YEAR_COLUMN]
         if (include_risk_year or YEAR_COLUMN in features) and np.unique(effective_years).size > 1:
@@ -302,7 +344,15 @@ class SeverityDesign:
         )
 
     def build_parametric(self, dataset: PolicyDataset, *, effective_years: np.ndarray) -> np.ndarray:
-        """Construit la matrice paramétrique ``X`` (avec constante en colonne 0)."""
+        """Construit la matrice paramétrique `X` avec une colonne constante en position 0.
+
+        Args:
+            dataset: Jeu de données à transformer.
+            effective_years: Années de risque effectives pour chaque observation.
+
+        Returns:
+            Matrice NumPy 2D des variables paramétriques encodées.
+        """
         n = dataset.size()
         blocks: list[np.ndarray] = [np.ones((n, 1), dtype=np.float64)]
         for spec in self.parametric_specs:
@@ -340,7 +390,14 @@ class SeverityDesign:
         return np.column_stack(blocks)
 
     def build_smooth(self, dataset: PolicyDataset) -> Optional[np.ndarray]:
-        """Construit la matrice ``X_smooth`` bornée dans le support d'apprentissage (ou None si aucune spline)."""
+        """Construit la matrice `X_smooth` bornée dans le support d'apprentissage.
+
+        Args:
+            dataset: Jeu de données à transformer.
+
+        Returns:
+            Matrice NumPy 2D des variables lisses, ou `None` si aucun terme lisse n'est défini.
+        """
         if not self.smooth_specs:
             return None
         cols: list[np.ndarray] = []
@@ -352,7 +409,6 @@ class SeverityDesign:
             clipped = np.clip(filled, float(spec["lo"]), float(spec["hi"]))
             cols.append(clipped)
         return np.column_stack(cols)
-
 
 @dataclass(frozen=True)
 class GammaFitResult:
@@ -367,17 +423,16 @@ class GammaFitResult:
     converged: bool
     iterations: int
 
-
 def _soft_threshold(v: np.ndarray, thresh: np.ndarray) -> np.ndarray:
+    """Applique l'opérateur de seuillage doux élément par élément."""
     return np.sign(v) * np.maximum(np.abs(v) - thresh, 0.0)
 
-
 def _solve_spd(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Résout un système linéaire symétrique défini positif par Cholesky avec repli moindres carrés."""
     try:
         return scipy.linalg.cho_solve(scipy.linalg.cho_factor(a, check_finite=False), b, check_finite=False)
     except scipy.linalg.LinAlgError:
         return np.linalg.lstsq(a, b, rcond=None)[0]
-
 
 def fit_gamma_or_lognormal(
     x: np.ndarray,
@@ -393,7 +448,24 @@ def fit_gamma_or_lognormal(
     tol: float = 1e-8,
     recalibrate_balance: bool = True,
 ) -> GammaFitResult:
-    """Ajuste un GLM Gamma (IRLS pénalisé) ou Log-Normal pondéré à lien log avec équilibre global exact."""
+    """Ajuste un GLM Gamma (IRLS pénalisé) ou Log-Normal pondéré à lien log avec équilibre global exact.
+
+    Args:
+        x: Matrice de design avec constante en première colonne.
+        y_fit: Sévérités cibles utilisées pour l'ajustement des coefficients.
+        y_balance: Sévérités de référence utilisées pour la déviance et le recalibrage d'équilibre.
+        weights: Poids par observation.
+        offset: Décalage logarithmique fixe par observation.
+        distribution: Loi ajustée (`"gamma"` ou `"lognormal"`).
+        alpha: Intensité globale de la pénalisation élastique.
+        l1_ratio: Proportion de pénalisation L1 dans la régularisation élastique.
+        max_iter: Nombre maximal d'itérations d'optimisation.
+        tol: Seuil de tolérance de convergence.
+        recalibrate_balance: Si `True`, applique un multiplicateur final assurant l'équilibre global.
+
+    Returns:
+        Objet `GammaFitResult` contenant les coefficients, la covariance et les diagnostics d'ajustement.
+    """
     n, p = x.shape
     w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-12)
     w_sum = float(np.sum(w))
@@ -434,7 +506,7 @@ def fit_gamma_or_lognormal(
         resid_log = z_log - x @ beta
         df_resid = max(w_sum - float(p), 1.0)
         sigma2 = float(np.sum(w * resid_log * resid_log) / df_resid)
-        # Facteur de smearing pondéré de Duan (puis recalibrage exact d'équilibre si demandé)
+        # Facteur de correction smearing pondéré avant recalibrage exact d'équilibre
         smearing = float(np.sum(w * np.exp(np.clip(resid_log, -20.0, 20.0))) / w_sum)
         mu_raw = np.maximum(smearing * np.exp(np.clip(x @ beta + off, -30.0, 30.0)), 1e-12)
         bal_mult = float(np.sum(w * y_b) / max(float(np.sum(w * mu_raw)), 1e-12)) if recalibrate_balance else 1.0
@@ -453,7 +525,7 @@ def fit_gamma_or_lognormal(
             iterations=1,
         )
 
-    # IRLS exact pour Gamma à lien log : le poids de Fisher W_i = w_i est constant !
+    # Pour une loi Gamma à lien log, le poids IRLS est constant et égal à w_i
     beta = np.zeros(p, dtype=np.float64)
     init_scale = float(np.sum(w * y_f) / max(float(np.sum(w * np.exp(np.clip(off, -30.0, 30.0)))), 1e-12))
     beta[0] = math.log(max(init_scale, 1e-12))
@@ -461,6 +533,7 @@ def fit_gamma_or_lognormal(
     mu = np.exp(eta)
 
     def _objective(b: np.ndarray, m: np.ndarray) -> float:
+        """Évalue l'objectif pénalisé (demi-déviance Gamma plus régularisation)."""
         dev_val = float(w_sum * weighted_gamma_deviance(y_f, m, w))
         reg_val = 0.5 * float(np.sum(pen_diag * b * b)) + l1_pen * float(np.sum(np.abs(b[1:])))
         return 0.5 * dev_val + reg_val
@@ -477,7 +550,7 @@ def fit_gamma_or_lognormal(
         z = (eta - off) + (y_f - mu) / mu
         rhs = xw.T @ z
         if l1_pen > 0.0 and p > 1:
-            # Proximal Newton / coordinate descent sur le problème quadratique pondéré
+            # Descente de coordonnées proximale sur le sous-problème quadratique pondéré
             cand_full = beta.copy()
             diag_x = np.maximum(np.diag(xtwx), 1e-12)
             for _ in range(25):

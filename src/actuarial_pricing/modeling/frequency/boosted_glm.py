@@ -1,11 +1,4 @@
-"""GLM boosté : GLM de Poisson sélectionné en offset, puis gradient boosting de Poisson sur ses résidus.
-
-``log mu_i = log e_i + eta_GLM(x_i) + f_GBM(x_i)`` (Denuit, Hainaut et Trufin, vol. II ; Slides 86-100).
-
-Le GLM n'est pas ajusté à l'avance : chaque appel à ``fit()`` le réestime sur l'échantillon reçu, puis
-fait pousser les arbres avec ce GLM en offset. En validation croisée, le GLM d'un pli ne voit donc
-jamais les polices de validation du pli. Avec ``n_estimators = 0``, le modèle est le GLM seul.
-"""
+"""Modèle de fréquence GLM boosté combinant un GLM de Poisson en offset et un gradient boosting de Poisson."""
 
 from __future__ import annotations
 
@@ -23,27 +16,12 @@ from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel
 
 __all__ = ["BoostedGLMFrequencyModel"]
 
-
 def _is_count(x: object) -> bool:
-    """Renvoie True si x est un entier positif ou nul (hors booléen)."""
+    """Indique si `x` est un entier positif ou nul (hors booléen)."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
-
 class BoostedGLMFrequencyModel(FrequencyModel):
-    """GLM de Poisson en offset, corrigé par un gradient boosting de Poisson.
-
-    Args:
-        glm: GLM non ajusté (sa spécification) ; réestimé à chaque ``fit()``.
-        features: Variables des arbres (toutes celles de la phase du GLM par défaut).
-        n_estimators: Nombre d'arbres (>= 0 ; 0 donne le GLM seul).
-        include_risk_year: Si True, l'exercice est aussi proposé aux arbres.
-        **gbm_params: Autres hyperparamètres de ``GBMFrequencyModel`` (``validation_fraction`` vaut None
-            par défaut : le nombre d'arbres se choisit en validation croisée).
-
-    Raises:
-        TypeError: Si ``glm`` n'est pas un GLM de Poisson.
-        ValueError: Si un hyperparamètre est invalide ou si ``glm`` est déjà ajusté.
-    """
+    """GLM de Poisson réestimé à chaque ajustement en offset d'un gradient boosting de Poisson."""
 
     def __init__(
         self,
@@ -54,6 +32,20 @@ class BoostedGLMFrequencyModel(FrequencyModel):
         include_risk_year: bool = True,
         **gbm_params: Any,
     ) -> None:
+        """Initialise un GLM boosté non ajusté.
+
+        Args:
+            glm: GLM de Poisson non ajusté, réestimé à chaque appel à `fit()`.
+            features: Variables explicatives proposées aux arbres (celles de la phase du GLM par défaut).
+            n_estimators: Nombre d'arbres du boosting (`>= 0` ; `0` revient au GLM seul).
+            include_risk_year: Si `True`, propose aussi l'exercice de risque aux arbres.
+            **gbm_params: Hyperparamètres supplémentaires transmis à `GBMFrequencyModel`
+                (`validation_fraction` vaut `None` par défaut).
+
+        Raises:
+            TypeError: Si `glm` n'est pas un `PoissonGLMFrequencyModel`.
+            ValueError: Si `glm` est déjà ajusté ou si un hyperparamètre est invalide.
+        """
         if not isinstance(glm, PoissonGLMFrequencyModel):
             raise TypeError(f"glm must be a PoissonGLMFrequencyModel, got {type(glm).__name__}")
         if glm.is_fitted:
@@ -74,21 +66,21 @@ class BoostedGLMFrequencyModel(FrequencyModel):
 
     @property
     def glm(self) -> PoissonGLMFrequencyModel:
-        """GLM ajusté sur l'échantillon d'apprentissage (le GLM non ajusté avant ``fit()``)."""
+        """GLM ajusté sur l'échantillon d'apprentissage, ou spécification initiale avant `fit()`."""
         return self._fitted_glm if self._fitted_glm is not None else self._glm
 
     @property
     def booster(self) -> Optional[GBMFrequencyModel]:
-        """Gradient boosting ajusté avec le GLM en offset (None sans arbre ou avant ``fit()``)."""
+        """Gradient boosting ajusté avec le GLM en offset, ou `None` sans arbre ou avant `fit()`."""
         return self._booster
 
     @property
     def n_estimators(self) -> int:
-        """Nombre d'arbres du boosting."""
+        """Nombre d'arbres du gradient boosting."""
         return self._n_estimators
 
     def _hyperparameters(self) -> Mapping[str, Any]:
-        """Hyperparamètres du GLM (spécification comprise), du boosting et nombre d'arbres."""
+        """Renvoie les hyperparamètres combinés du GLM et du boosting."""
         return {
             **{f"glm_{k}": v for k, v in self._glm.hyperparameters.items()},
             "n_estimators": self._n_estimators,
@@ -96,29 +88,29 @@ class BoostedGLMFrequencyModel(FrequencyModel):
         }
 
     def _booster_model(self, glm_fitted: PoissonGLMFrequencyModel, n_trees: int) -> GBMFrequencyModel:
-        """Gradient boosting non ajusté avec ``glm_fitted`` en offset."""
+        """Construit un gradient boosting non ajusté utilisant `glm_fitted` en offset."""
         return GBMFrequencyModel(self._phase, self._features, n_estimators=n_trees, include_risk_year=self._include_risk_year,
                                  reference_prediction_year=self._reference_prediction_year, base_model=glm_fitted,
                                  **dict(self._gbm_params))
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Réestime le GLM, puis fait pousser les arbres avec ce GLM en offset."""
+        """Réestime le GLM puis entraîne le boosting avec ce GLM en offset."""
         glm_fitted = self._glm.fit(prepared_dataset)
         booster = self._booster_model(glm_fitted, self._n_estimators).fit(prepared_dataset) if self._n_estimators > 0 else None
         return self._fitted_copy(prepared_dataset, _fitted_glm=glm_fitted, _booster=booster)
 
     def fit_tree_checkpoints(self, dataset: PolicyDataset, tree_counts: Sequence[int]) -> dict[int, Self]:
-        """Réestime le GLM une fois, fait pousser la trajectoire jusqu'à ``max(tree_counts)`` et la fige à chaque point.
+        """Réestime le GLM une fois, entraîne la trajectoire jusqu'à `max(tree_counts)` et la fige à chaque point.
 
         Args:
             dataset: Jeu de données d'entraînement non vide avec sinistralité observée.
-            tree_counts: Nombres d'arbres demandés (>= 0 ; 0 donne le GLM seul).
+            tree_counts: Nombres d'arbres demandés (`>= 0` ; `0` donne le GLM seul).
 
         Returns:
-            Dictionnaire ``{nombre d'arbres: modèle ajusté}``, chacun identique à ``fit()`` avec ce nombre d'arbres.
+            Dictionnaire `{nombre d'arbres: modèle ajusté}`, chacun identique à `fit()` pour cet effectif.
 
         Raises:
-            ValueError: Si ``tree_counts`` est invalide.
+            ValueError: Si `tree_counts` est vide ou contient des valeurs invalides.
         """
         if not isinstance(tree_counts, Sequence) or isinstance(tree_counts, (str, bytes)) or not tree_counts:
             raise ValueError("tree_counts must be a non-empty sequence of integers >= 0")
@@ -138,14 +130,14 @@ class BoostedGLMFrequencyModel(FrequencyModel):
 
     @staticmethod
     def predict_checkpoints(models: Mapping[int, BoostedGLMFrequencyModel], dataset: PolicyDataset) -> dict[int, np.ndarray]:
-        """Prédit les sinistres attendus de chaque point d'une même trajectoire, les arbres en un seul passage.
+        """Prédit les sinistres attendus de chaque point d'une même trajectoire en un seul passage.
 
         Args:
-            models: Résultat de ``fit_tree_checkpoints``.
+            models: Dictionnaire de modèles renvoyé par `fit_tree_checkpoints`.
             dataset: Polices à prédire.
 
         Returns:
-            Dictionnaire ``{nombre d'arbres: sinistres attendus}``.
+            Dictionnaire `{nombre d'arbres: sinistres attendus}`.
         """
         boosted = {t: m._booster for t, m in models.items() if m._booster is not None}
         out = GBMFrequencyModel.predict_checkpoints(boosted, dataset) if boosted else {}

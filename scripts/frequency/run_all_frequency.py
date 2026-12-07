@@ -1,9 +1,7 @@
 """Exécute l'ensemble des scripts de modélisation de la fréquence dans l'ordre des dépendances.
 
-Usage :
-    python scripts/frequency/run_all_frequency.py -i Data/sample_auto_ulb.csv -o outputs [--jobs 2]
-
-Sorties : l'ensemble des sous-dossiers de fréquence dans le dossier de sortie indiqué.
+Lance séquentiellement le GLM, le GAM, le GLM boosté, la forêt aléatoire, le GBM, le réseau de
+neurones puis la comparaison finale, en écrivant chaque famille dans son sous-dossier de sortie.
 """
 
 from __future__ import annotations
@@ -17,8 +15,7 @@ from pathlib import Path
 FREQ_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = FREQ_DIR.parents[1]
 
-# (script, sous-dossier de sortie, accepte --jobs). Le GLM passe en premier : les autres modèles
-# relisent sa spécification et s'y comparent ; le GAM et le GLM boosté partent de cette spécification.
+# Tuple (script, sous-dossier, option --jobs) : le GLM passe en premier car les autres modèles relisent sa spécification.
 PIPELINE: tuple[tuple[str, str, bool], ...] = (
     ("run_frequency_glm.py", "frequence_glm", False),
     ("run_frequency_gam.py", "frequence_gam", False),
@@ -28,7 +25,6 @@ PIPELINE: tuple[tuple[str, str, bool], ...] = (
     ("run_frequency_nn.py", "frequence_nn", True),
     ("compare_frequency_models.py", "frequence_comparaison", False),
 )
-
 
 def main() -> None:
     """Lance séquentiellement chaque script de fréquence avec l'interpréteur Python actif."""
@@ -78,7 +74,6 @@ def main() -> None:
         print(f"\n[TERMINÉ AVEC ERREURS] {len(failed)} script(s) en échec ({', '.join(failed)}) en {total_elapsed:.1f} s")
         sys.exit(1)
     print(f"\n[TERMINÉ] Tous les scripts de fréquence ont réussi en {total_elapsed:.1f} s")
-
 
 if __name__ == "__main__":
     main()

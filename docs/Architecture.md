@@ -21,11 +21,11 @@ Le pipeline de tarification suit cinq étapes successives :
    - Plafonnement de l'âge des conducteurs dans `[18, 80]` (`DriverAgeCapper`), plafonnement entier supérieur (`UpperBoundCapper`), écrêtement par quantiles des variables véhicule (`QuantileClipper`), regroupement des modalités catégorielles rares ou inconnues (`CategoryHarmonizer`) et imputation médiane des valeurs manquantes (`MissingValueImputer`) tout en conservant les indicateurs `flg_driv_m_age`, `flg_driv_y_age`, `flg_veh_age` et `flg_missing_ycf` (tous ré-exportés par `preprocessing/__init__.py`).
    - Étude de la proportionnalité à l'exposition (`audit_exposure_proportionality`), tables de sinistralité univariées et croisements annuels (`one_way_claims_table`, `claims_by_year_and_level`, `summarize_claims_by_group`, `severity_inflation_index`), dépendances entre variables (corrélations de Pearson et Spearman, V de Cramér, ACP pondérée par l'exposition), audit annuel de l'âge des conducteurs (`audit_driver_age_by_year`) et analyse des queues de sévérité (`compute_mean_excess`, `compute_hill_estimator`, `audit_claim_to_value_ratio`, `cameron_trivedi_test`) — ré-exportés par `analytics/__init__.py`.
 4. **Modélisation séparée en binôme (`modeling/frequency/` et `modeling/severity/`)** :
-   - **Étudiant 1 (Fréquence MD et BI)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` (ou en régresseur libre pour le GLM avec `exposure_treatment="free"`) : Baseline, GLM, GAM, Forêt aléatoire, GBM et Réseau de neurones.
-   - **Étudiant 2 (Sévérité)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number` (Baseline fonctionnel ; cinq familles à compléter).
-   - Évaluation hors échantillon par validation croisée (`prepare_cv_folds`, `cross_validate_model`, `cross_validate_frequency_with_oof`, `oof_deviance_by_year`, `oof_exposure_table`, `paired_fold_comparison`) avec mise en cache disque des scores et prédictions hors pli dans `.cache_oof/` (`modeling/oof_cache.py`).
-5. **Calcul de la prime pure et de la prime technique (`pricing/tariff.py`)** :
-   - Assemblage des prédictions de fréquence et de sévérité dans `TechnicalTariffEngine` selon la formule `prime_pure = frequence * severite` (avec prise en charge optionnelle d'une couche de grands sinistres et d'un facteur de calibration global).
+   - **Étudiant 1 (Fréquence MD et BI + a posteriori)** : modélise le nombre de sinistres sur l'ensemble des contrats d'entraînement en intégrant la durée d'exposition via `offset = log(exposition)` : Baseline, GLM (inférence sandwich HC0 et fusion de modalités apprise par pli), GAM, GLM boosté, Forêt aléatoire, GBM et Réseau de neurones, complétés par la mise à jour a posteriori Poisson-Gamma (`a_posteriori.py`).
+   - **Étudiant 2 (Sévérité MD et BI)** : modélise le coût moyen par sinistre sur le sous-ensemble des contrats sinistrés (`claim_number >= 1`) en pondérant chaque observation par `claim_number` : Baseline, GLM Gamma / LogNormal, GAM Gamma et modèle composite à queue GPD (trois squelettes ML complémentaires : RF, GBM, NN).
+   - Évaluation hors échantillon par validation croisée (`prepare_cv_folds`, `cross_validate_model`, `cross_validate_frequency_with_oof`, `oof_deviance_by_year`, `oof_exposure_table`, `paired_fold_comparison`, `out_of_time_validation`) avec mise en cache disque des scores et prédictions hors pli dans `.cache_oof/` (`modeling/oof_cache.py`).
+5. **Calcul de la prime pure et assemblage multi-périls (`pricing/tariff.py`)** :
+   - Assemblage par péril dans `TechnicalTariffEngine` (`prime_technique = calibration_factor * frequence * severite`, avec prise en charge optionnelle d'une couche de grands sinistres) et agrégation MD + BI dans `MultiPerilTariffEngine`.
 
 ```text
 src/actuarial_pricing/
@@ -50,13 +50,12 @@ src/actuarial_pricing/
 │   ├── base.py                   # ActuarialModel, FrequencyModel, SeverityModel et phases
 │   ├── validation.py             # Validation croisée étanche, OOF, comparaison appariée et équilibre par durée d'exposition
 │   ├── oof_cache.py              # Cache disque SHA-256 des scores CV et prédictions OOF (.cache_oof/)
-│   ├── frequency/                # Dossier Étudiant 1 : Modèles de fréquence
+│   ├── frequency/                # Dossier Étudiant 1 : Modèles de fréquence et a posteriori
 │   │   ├── __init__.py
-│   │   ├── _glm_design.py        # Matrice de design GLM, groupes de modalités et tranches numériques
-│   │   ├── _glm_fitting.py       # Estimation IRLS/L-BFGS-B, AICc, tests emboîtés et résidus
 │   │   ├── _tree_features.py     # Volume, sentinelle d'absence structurelle et dépendance partielle des modèles d'arbres
+│   │   ├── a_posteriori.py       # Mise à jour a posteriori Poisson-Gamma (estimate_a, recalage d'exposition, posterior_factor)
 │   │   ├── baseline.py           # BaselineExposureFrequencyModel (fonctionnel)
-│   │   ├── glm.py                # PoissonGLMFrequencyModel (fonctionnel)
+│   │   ├── glm.py                # PoissonGLMFrequencyModel, GLMSpec, GLMTerm, PhasedGLMSelection (fonctionnel)
 │   │   ├── gam.py                # PoissonGAMFrequencyModel / GAMFrequencyModel (fonctionnel)
 │   │   ├── boosted_glm.py        # BoostedGLMFrequencyModel : GLM en offset + GBM (fonctionnel)
 │   │   ├── random_forest.py      # PoissonRandomForestFrequencyModel / RandomForestFrequencyModel (fonctionnel)
@@ -64,16 +63,18 @@ src/actuarial_pricing/
 │   │   └── neural_network.py     # PoissonNeuralNetworkFrequencyModel / NeuralNetworkFrequencyModel / NeuralNetFrequencyModel (fonctionnel)
 │   ├── severity/                 # Dossier Étudiant 2 : Modèles de sévérité
 │   │   ├── __init__.py
+│   │   ├── _design.py            # Matrice de design sévérité, déviance Gamma pondérée et utilitaires partagés
 │   │   ├── baseline.py           # BaselineMeanSeverityModel (fonctionnel)
-│   │   ├── glm.py                # GammaGLMSeverityModel (squelette à compléter)
-│   │   ├── gam.py                # GAMSeverityModel (squelette à compléter)
-│   │   ├── random_forest.py      # RandomForestSeverityModel (squelette à compléter)
-│   │   ├── gbm.py                # GBMSeverityModel (squelette à compléter)
-│   │   └── neural_net.py         # NeuralNetSeverityModel (squelette à compléter)
-│   └── families.py               # Façade ré-exportant les 12 familles de modèles
+│   │   ├── glm.py                # GammaGLMSeverityModel : Gamma / LogNormal, ElasticNet, ratio, winsorisation (fonctionnel)
+│   │   ├── gam.py                # GAMSeverityModel : splines pénalisées Gamma (fonctionnel)
+│   │   ├── composite.py          # CompositeSplicedSeverityModel : attritionnel + propension + queue GPD (fonctionnel)
+│   │   ├── random_forest.py      # RandomForestSeverityModel (squelette)
+│   │   ├── gbm.py                # GBMSeverityModel (squelette)
+│   │   └── neural_net.py         # NeuralNetSeverityModel (squelette)
+│   └── families.py               # Façade ré-exportant les familles de modèles
 └── pricing/                      # Assemblage du tarif technique
     ├── __init__.py
-    └── tariff.py                 # TechnicalTariffEngine
+    └── tariff.py                 # TechnicalTariffEngine et MultiPerilTariffEngine
 ```
 
 ---
@@ -131,7 +132,7 @@ Les transformateurs héritent de `FeatureTransformer`. Ils s'ajustent uniquement
 - **`UpperBoundCapper(bounds={"veh_age": 25})`** : plafonne des variables entières (`veh_age`, `cont_seniority`) à une borne supérieure tout en conservant l'indicateur d'origine (`flg_veh_age`).
 - **`QuantileClipper(lower_q=0.005, upper_q=0.995)`** : écrête `veh_power`, `veh_value` et `veh_weight` entre les quantiles appris sur l'échantillon d'entraînement.
 - **`CategoryHarmonizer(min_exposure=0.0, min_frequency=0.0, min_count=1)`** : enregistre l'ensemble des modalités suffisamment fréquentes observées à l'entraînement pour `veh_make`, `veh_fuel`, `veh_type` et `veh_use`. Lors de la transformation, toute modalité rare ou inconnue est remplacée par `UNSEEN_CATEGORY_TOKEN` (`"_OTHER_OR_UNSEEN_"`).
-- **`MissingValueImputer()`** : calcule sur l'échantillon d'entraînement la médiane des années sans sinistre (`veh_years_claim_free`) et de l'âge du jeune conducteur (`driv_y_age` conditionnellement à `driv_y_add_flg == 1`), puis remplace les valeurs manquantes tout en conservant intact l'indicateur `flg_missing_ycf` calculé avant imputation.
+- **`MissingValueImputer(impute_claim_free_years=False)`** : impute la médiane d'entraînement de `driv_y_age` (conditionnellement à `driv_y_add_flg == 1`) et conserve par défaut les `NaN` de `veh_years_claim_free` (imputation activable via `impute_claim_free_years=True`), tout en préservant l'indicateur `flg_missing_ycf` calculé avant transformation.
 - **Indicateurs de plafonnement et de valeurs manquantes** : les fonctions `extract_flg_driv_m_age`, `extract_flg_driv_y_age`, `extract_flg_veh_age`, `extract_flg_missing_ycf` et `extract_capping_and_missingness_indicators` fournissent les indicateurs binaires `0.0 / 1.0` associés aux valeurs extrêmes (`driv_m_age` ou `driv_y_age` hors `[18, 80]`, `veh_age > 25`) ou manquantes (`veh_years_claim_free is None`). L'ensemble est ré-exporté dans `preprocessing/__init__.py`.
 
 ### 3.2 Analyse Exploratoire et Valeurs Extrêmes (`analytics/`)
@@ -182,38 +183,37 @@ Les modèles peuvent recevoir un `base_model` entraîné lors d'une phase préc�
 
 ### 4.3 Répartition des Fichiers entre les Deux Étudiants
 
-Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement indépendants pour éviter tout conflit Git. L'ensemble des modèles de fréquence (compatibles MD et BI) ainsi que le modèle de référence de sévérité sont implémentés et fonctionnels :
+Les sous-packages `modeling/frequency/` et `modeling/severity/` sont totalement indépendants pour éviter tout conflit Git :
 
 | Famille de modèle | Étudiant 1 : `modeling/frequency/` | Étudiant 2 : `modeling/severity/` | État actuel |
 | :--- | :--- | :--- | :--- |
 | **Modèle de référence** | `baseline.py` (`BaselineExposureFrequencyModel`) | `baseline.py` (`BaselineMeanSeverityModel`) | Fonctionnel (Fréquence & Sévérité) |
-| **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
-| **GAM** | `gam.py` (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
-| **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **GLM** | `glm.py` (`PoissonGLMFrequencyModel`) | `glm.py` (`GammaGLMSeverityModel`) | Fonctionnel (Fréquence & Sévérité) |
+| **GAM** | `gam.py` (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`) | `gam.py` (`GAMSeverityModel`) | Fonctionnel (Fréquence & Sévérité) |
+| **Composite GPD** | — | `composite.py` (`CompositeSplicedSeverityModel`) | Fonctionnel (Sévérité) |
 | **GLM boosté** | `boosted_glm.py` (`BoostedGLMFrequencyModel`) | — | Fonctionnel (Fréquence) |
+| **Forêt aléatoire** | `random_forest.py` (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`) | `random_forest.py` (`RandomForestSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Gradient Boosting** | `gbm.py` (`GBMFrequencyModel`) | `gbm.py` (`GBMSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
 | **Réseau de neurones** | `neural_network.py` (`PoissonNeuralNetworkFrequencyModel` / `NeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel`) | `neural_net.py` (`NeuralNetSeverityModel`) | Fonctionnel (Fréquence) / Squelette (Sévérité) |
+| **A posteriori** | `a_posteriori.py` (`estimate_a`, `posterior_factor`, `exposure_recalibration`) | — | Fonctionnel (Fréquence Poisson-Gamma) |
 
-Dans `modeling/frequency/`, la logique partagée est structurée dans trois modules internes : `_glm_design.py`, `_glm_fitting.py` et `_tree_features.py`. La façade `modeling/families.py` ré-exporte les 12 familles de modèles et leurs alias (`GAMFrequencyModel`, `RandomForestFrequencyModel`, `NeuralNetFrequencyModel`).
+Dans `modeling/frequency/`, la logique partagée des modèles d'arbres réside dans `_tree_features.py` ; dans `modeling/severity/`, la construction de design et la déviance Gamma pondérée résident dans `_design.py`. La façade `modeling/families.py` ré-exporte les familles de modèles et leurs alias (`GAMFrequencyModel`, `RandomForestFrequencyModel`, `NeuralNetFrequencyModel`).
 
-### 4.4 Modèles de Fréquence Implémentés
+### 4.4 Modèles de Fréquence et Sévérité Implémentés
 
-#### 4.4.1 GLM de Fréquence (`PoissonGLMFrequencyModel`, `_glm_design.py`, `_glm_fitting.py`)
-Implémente un modèle linéaire généralisé de Poisson / Quasi-Poisson à lien logarithmique :
-- **Traitement de l'exposition (`exposure_treatment`)** : supporte `"offset"` (`offset = log(exposition)`, défaut) et `"free"` (`_SUPPORTS_FREE_EXPOSURE = True`, ajoutant `log_exposure` comme régresseur estimé).
-- **Encodage de la matrice de design (`_glm_design.py`)** :
-  - modalité de référence à exposition maximale (`relativity = 1.0`) pour chaque variable catégorielle ;
-  - ajout automatique de `flg_missing_ycf` lorsque `veh_years_claim_free` est présent, centrage de `driv_y_age` sur sa valeur d'imputation lorsque `driv_y_add_flg == 0`, et terme quadratique d'âge centré (`include_quadratic_age=True`) ;
-  - regroupement automatique des modalités faiblement exposées sous `_RARE_OR_OTHER_` via `min_category_exposure`, conservation ciblée via `kept_category_levels`, regroupement nommé via `category_groups` (ex. régions belges ou carburants en BI), discrétisation en tranches nommées via `numeric_bins` (ex. tranches d'âge en BI), et paires d'interactions (`include_interactions` / `interaction_terms`).
-- **Estimation et diagnostics (`_glm_fitting.py`)** :
-  - estimation par IRLS (ou IRLS régularisé L2 lorsque `alpha > 0.0`, `l1_ratio == 0.0`), facteur d'équilibre global, erreurs-types Poisson et Quasi-Poisson (`phi_pearson`) ;
-  - `relativity_table(use_quasipoisson=True)`, `diagnostics_summary()` (déviance, `aic`, `aicc` via `compute_aicc`, `bic`, pseudo-R², `phi_pearson`, tests de Cameron-Trivedi NB1 et NB2), `residuals_summary(dataset)` (résidus de Pearson et de déviance) et `compare_nested(larger_model)` (Chi² Poisson et F Quasi-Poisson).
+#### 4.4.1 GLM de Fréquence (`PoissonGLMFrequencyModel`, `GLMSpec`, `PhasedGLMSelection`, `glm.py`)
+Implémente un modèle linéaire généralisé de Poisson à lien logarithmique et offset `log(exposition)` entièrement piloté par une spécification sérialisable (`GLMSpec` / `GLMTerm`) :
+- **Codage de la matrice de design (`GLMDesign`)** :
+  - formes continues (`lin`, `log`, `quad`, splines cubiques naturelles `ns3`/`ns4`/`ns5`), facteurs (référence à exposition maximale, modalités rares sous `min_level_exposure` rattachées à la référence), géographie (`region`, `province`, `postcode`) et interactions d'ordre deux (`slope`, `log`, charnière `hinge`) ;
+  - regroupement de modalités appris sur la réponse via `GLMTerm.fuse_level` (`learn_fusion`, `learn_spec_fusions`), réappris à chaque ajustement et dans chaque pli de validation croisée sans fuite.
+- **Estimation, inférence et sélection** :
+  - estimation IRLS stabilisée (`ridge=1e-4`), équilibre global exact, covariance sandwich robuste (Huber-White HC0) complétée par les erreurs-types Poisson et quasi-Poisson (`coefficient_table`, `term_tests`, `level_relativities`, `continuous_effect`, `annual_stability`, `to_json`/`load_glm`) ;
+  - sélection par phases `PhasedGLMSelection` jugée par la règle d'une erreur-type appariée (`paired_fold_comparison`, `min_tolerance=0.0`), avec blocs parent-enfant atomiques, réentrée pré-fusionnée et interactions.
 
 #### 4.4.2 GAM de Fréquence (`PoissonGAMFrequencyModel` / `GAMFrequencyModel`, `gam.py`)
-Sous-classe de `PoissonGLMFrequencyModel` (avec `_SUPPORTS_FREE_EXPOSURE = False`) combinant une partie paramétrique GLM et des splines cubiques B-splines pénalisées :
-- **Termes lisses (`SmoothTerm`)** : par défaut `DEFAULT_SMOOTH_TERMS` (`driv_m_age`, `veh_age`, `cont_seniority`), avec degré et ordre des différences configurables et interaction conditionnelle optionnelle `by=` ; contrainte d'orthogonalité par espace nul (`_constraint_null_space`) afin de séparer la pente linéaire de la composante non linéaire.
-- **Estimation et lissage** : ajustement PIRLS par décomposition de Cholesky et sélection des paramètres de lissage `log10_lambdas` par le critère UBRE `RSS + 2 gamma edf` (`gamma = 1,5` ; `criterion="gcv"` reste possible), suivie d'un recalibrage par `balance_factor`.
-- **Diagnostics** : `smooth_summary()`, `smooth_effect(term, grid, reference, use_quasipoisson)`, `relativity_table()`, `diagnostics_summary()` (`edf_total`, `aic`, `aicc`, `bic`, `gcv`, `phi_pearson`), et refus explicite de `compare_nested()` (les modèles à splines pénalisées se comparent par AIC/CV).
+Hérite de `FrequencyModel` et se construit directement depuis un `GLMSpec` (ou via `from_glm(glm)`) en réapprenant les regroupements `fuse_level` sur chaque échantillon d'ajustement :
+- **Emboîtement du GLM et lissages** : reprend tels quels facteurs, géographie et interactions de `GLMSpec` et ajoute à chaque variable continue une P-spline cubique orthogonale à la partie paramétrique (sur l'échelle `log` si la forme GLM est `log`), à nœuds hybrides bornés aux quantiles d'exposition 1 % et 99 %, plus lissages produits tensoriels `ti(u_a, u_b)` optionnels (`interaction_smooths=True`).
+- **Estimation et diagnostics** : ajustement PIRLS (Cholesky) et choix des `log10(lambda)` par critère UBRE (`gamma = 1,5` ; `criterion="gcv"` disponible), `smooth_summary()`, `smooth_effect()`, `coefficient_table()` et `diagnostics_summary()`.
 
 #### 4.4.3 Forêt Aléatoire de Fréquence (`PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel`, `random_forest.py`, `_tree_features.py`)
 Ensemble d'arbres `DecisionTreeRegressor(criterion="poisson")` sur des tirages bootstrap uniformes des polices d'entraînement, ajustés sur `claim_number / volume` pondéré par `volume = exp(total_log_offset)` :
@@ -237,22 +237,24 @@ Perceptron multicouche de Poisson à lien logarithmique et offset `log(volume)` 
 - **Architecture et optimisation** : couches cachées configurables (`hidden_layers`), activations `"tanh"` ou `"sigmoid"`, optimiseurs `"adam"` ou `"momentum"` par mini-lots, pénalité `l2_penalty`, regroupement des modalités rares (`min_category_exposure`), initialisation de la couche de sortie `"random"` ou `"zero"` (départ exact depuis `base_model`), et moyennage d'un ensemble de `n_networks` réseaux (exécutés séquentiellement afin d'éviter les contentions OpenBLAS sous Windows).
 - **Optimisation et diagnostics** : méthode `fit_epoch_checkpoints(dataset, epochs_list)` produisant en une seule passe les modèles figés à plusieurs nombres d'époques (strictement équivalents à des `fit()` séparés), `diagnostics_summary()` (`n_weights`, `best_epochs`, `validation_mean_deviances`) et `partial_dependence(dataset, feature)`.
 
+#### 4.4.7 Tarification a Posteriori Poisson-Gamma (`a_posteriori.py`)
+Met à jour les fréquences a priori issues du GLM par un effet aléatoire multiplicatif $\Theta_i \sim \text{Gamma}(a, a)$ sans recourir à un panel longitudinal :
+- **Estimation de `a` (`estimate_a`, `loglik_a`)** : méthode des moments, maximum de vraisemblance NB2 et vraisemblance censurée (adaptée aux cibles binaires $k_i \in \{0, 1\}$), avec intervalles de confiance à 95 % par profil de vraisemblance (`AEstimate`) et recalage préalable par tranches d'exposition (`exposure_recalibration`).
+- **Mise à jour (`posterior_factor`)** : applique le facteur bayésien `(a + k_i) / (a + mu_i)` (vaut `1` à la borne Poisson `a = +inf`).
+
+#### 4.4.8 Modèles de Sévérité (`baseline.py`, `glm.py`, `gam.py`, `composite.py`, `_design.py`)
+Ajustés sur les polices sinistrées (`claim_number >= 1`) pondérées par `claim_number`, avec plancher optionnel `min_severity_floor` contre les micro-sinistres :
+- **`BaselineMeanSeverityModel`** : moyenne pondérée globale.
+- **`GammaGLMSeverityModel`** : GLM Gamma ou LogNormal à lien logarithmique, pénalisation ElasticNet, formes continues (`lin`, `log`, `quad`), granularité géographique (`region`, `province`), option ratio `S / veh_value`, winsorisation recalibrée et persistance JSON (`to_json`/`load_severity_glm`).
+- **`GAMSeverityModel`** : modèle additif Gamma combinant effets paramétriques et B-splines pénalisées (`smooth_effect`).
+- **`CompositeSplicedSeverityModel`** : architecture composite à trois composantes (GLM attritionnel sous seuil, propension logistique de dépassement, excès GPD au-delà du seuil) avec facteur d'équilibre global `total_balance_factor`.
+
 ---
 
-## 5. Moteur de Tarification (`pricing/tariff.py`)
+## 5. Moteurs de Tarification (`pricing/tariff.py`)
 
-La classe immuable `TechnicalTariffEngine` combine un modèle de fréquence entraîné (`freq_model: FrequencyModel`) et un modèle de sévérité entraîné (`sev_model: SeverityModel`) pour produire les prédictions tarifaires sur n'importe quel `PolicyDataset` non vide :
-
-- **Mode standard (sans couche de grands sinistres)** :
-  - `predict_frequency(dataset)` renvoie le nombre attendu de sinistres `frequence = freq_model.predict(dataset)`.
-  - `predict_severity(dataset)` renvoie le coût moyen attendu `severite = sev_model.predict(dataset)`.
-  - `predict_technical_premium(dataset)` calcule `prime_technique = calibration_factor * frequence * severite` (où `prime_pure = frequence * severite` lorsque `calibration_factor == 1.0`).
-- **Mode avec couche de grands sinistres (`propensity_model` et `excess_sev_model` fournis)** :
-  - Lorsque les sinistres ont été écrêtés à un seuil lors de l'entraînement de `sev_model`, on peut fournir conjointement un modèle de propension à dépasser le seuil (`propensity_model`) et un modèle de sévérité d'excès (`excess_sev_model`).
-  - `predict_severity(dataset)` renvoie alors `severite_totale = severite_base + propension * severite_exces`.
-  - `predict_technical_premium(dataset)` calcule `prime_technique = calibration_factor * frequence * (severite_base + propension * severite_exces)`.
-- **Recalibration** :
-  - `with_recalibrated_factor(new_factor)` renvoie une nouvelle instance de `TechnicalTariffEngine` avec un facteur multiplicatif d'équilibre global mis à jour (`new_factor > 0.0`).
+- **`TechnicalTariffEngine`** (mono-péril) : combine `freq_model` et `sev_model` (`predict_frequency`, `predict_severity`, `predict_technical_premium = calibration_factor * frequence * severite`), avec prise en charge optionnelle de la couche de grands sinistres (`propensity_model` et `excess_sev_model`) et recalibration via `with_recalibrated_factor(new_factor)`.
+- **`MultiPerilTariffEngine`** (MD + BI) : assemble deux moteurs `md_engine` et `bi_engine` pour calculer la prime technique additive totale et par péril (`predict_technical_premium`, `predict_technical_premium_components`, `predict_annual_technical_premium_components(dataset, risk_year=...)`), ainsi que la recalibration conjointe (`with_recalibrated_factors`).
 
 ---
 
@@ -267,9 +269,11 @@ Le module `validation.py` formalise l'évaluation hors échantillon des modèles
 - **Évaluation et prédictions hors pli** :
   - `cross_validate_model(...)` renvoie un `CrossValidationReport` (`fold_scores`, `mean_score`, `std_score`, `strategy`, construit via `build_cv_report`).
   - `out_of_fold_predictions(...)` et `cross_validate_frequency_with_oof(...)` calculent en une seule passe par pli le rapport de validation croisée, les prédictions hors pli alignées sur le portefeuille et le vecteur `fold_id`.
-- **Contrôles de calibration et stabilité OOF** :
+- **Contrôles de calibration, comparaisons appariées et validation hors temps** :
   - `oof_deviance_by_year(dataset, oof_predictions)` calcule la déviance de Poisson hors pli par exercice `admi_risk_year`.
   - `oof_exposure_table(dataset, oof_predictions)` construit la table observé / attendu hors pli par classe de durée d'exposition (test de l'offset `log(exposition)`).
+  - `fold_deviance_totals(...)` et `paired_fold_comparison(...)` comparent pli par pli la déviance totale d'un candidat à une référence (règle de parcimonie à 1 erreur-type).
+  - `out_of_time_validation(model, dataset, transformers)` évalue un modèle de fréquence sur le dernier exercice après apprentissage sur les exercices antérieurs.
 
 ### 6.2 Cache Disque des Prédictions Hors Pli (`modeling/oof_cache.py`)
 
@@ -291,18 +295,25 @@ Pour accélérer la réexécution des scripts et partager les vecteurs OOF avec 
   - `_eda_plots_claims.py` : figures 5 à 8b et 10 (`fig5` distribution de sévérité, `fig6` entonnoir spatial, `fig7` proportionnalité à l'exposition, `fig8` univarié fréquence, `fig8b` univarié sévérité, `fig10` fréquence corporelle BI).
   - `inspect_target_claims.py` : audit statistique et graphique des 4 variables cibles (`claim_nb_tpl_md`, `claim_nb_tpl_bi`, `claim_amt_cut_tpl_md`, `claim_amt_cut_tpl_bi`).
 - **Scripts de sévérité (`scripts/severity/`)** :
+  - `_common.py` : mêmes 5 plis stratifiés que la fréquence, évaluation hors pli et calibration de sévérité.
+  - `run_all_severity.py` : orchestrateur exécutant séquentiellement le pipeline de sévérité (`threshold`, `glm`, `gam`, `compare`).
   - `run_severity_threshold.py` : analyse EVT complète du péril `TPL_MD` (excès moyen empirique, estimateur de Hill, stabilité des paramètres GPD et QQ-plot au seuil retenu).
+  - `run_severity_glm.py` et `run_severity_gam.py` : sélection et diagnostics des GLM (Gamma / LogNormal) et GAM de sévérité (MD et BI).
+  - `compare_severity_models.py` : comparaison 5-CV des candidats (`Baseline`, `Baseline_Annuel`, `GLM`, `GLM_LogNormal`, `GAM`, `Composite_GPD` en MD) et sélection 1-ET (constante admise en BI).
 - **Scripts de fréquence (`scripts/frequency/`)** :
-  - `_common.py` : constantes tarifaires partagées (`M_FINAL_FEATURES`, `RF_FEATURES`, `PDP_TERMS`), chaîne standard de transformateurs (`_transformers`) et lecture uniforme des grilles (`best_from_grid_csv`).
+  - `_common.py` : constantes partagées (`ML_FEATURES`, `PDP_TERMS`), chaîne standard de transformateurs (`_transformers`), chargement par péril (`load_perils`), validation croisée mise en cache (`cross_validate`), synthèse appariée au GLM (`assess`, `min_tolerance=0.0`) et export `game` (`write_game_predictions`).
   - `run_all_frequency.py` : orchestrateur exécutant séquentiellement les étapes du pipeline de fréquence (avec `--jobs`, `--skip-comparison` et `--continue-on-error`) :
-    1. `run_frequency_glm.py` : sélection par phases du GLM (blocs parent-enfant atomiques, réentrée et facteurs pré-fusionnés, interactions à 1 ddl en log ou charnière, exercice exclu des interactions), effets, équilibre par durée d'exposition et prédictions `game`.
+    1. `run_frequency_glm.py` : sélection par phases du GLM (blocs parent-enfant atomiques, réentrée pré-fusionnée sans fuite via `fuse_level`, interactions à 1 ddl en log ou charnière, exercice exclu des interactions), effets (IC sandwich à 95 %), ablation `veh_years_claim_free`, équilibre par durée d'exposition et prédictions `game`.
     2. `run_frequency_gam.py` : GAM emboîtant le GLM (espace nul sur l'échelle log, nœuds hybrides, critère UBRE `gamma = 1,5`), interactions `ti` retenues seulement sous la règle 1-ET appariée.
     3. `run_frequency_boosted_glm.py` : GLM boosté, profondeur 1 à 3 et trajectoire du nombre d'arbres avec 0 arbre (GLM seul) sous la règle 1-ET ; écrit seulement `summary_boosted_glm.csv` et `game_predictions_boosted_glm_<péril>.csv`.
-    4. `run_frequency_rf.py` : grille hors sac (`mtry = 1` compris), confirmation 5-CV des cinq meilleurs couples avec feuilles réduites à 80 % dans les plis (Slide 46), règle 1-ET, importance par permutation et dépendances partielles.
+    4. `run_frequency_rf.py` : grille hors sac (`mtry = 1` compris), confirmation 5-CV des cinq meilleurs couples avec feuilles réduites à 80 % dans les plis, règle 1-ET, importance par permutation et dépendances partielles.
     5. `run_frequency_gbm.py` : grille en validation croisée, trajectoire d'apprentissage et influence relative du GBM.
     6. `run_frequency_nn.py` : grille en validation croisée (accélérée par `fit_epoch_checkpoints`) et trajectoires du réseau de neurones.
-    7. `compare_frequency_models.py` : comparaison uniformisée (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril depuis `.cache_oof/` : déviance 5-CV appariée au GLM, équilibre par durée d'exposition, calibration locale hors pli, importance et distribution des fréquences prédites sur `game`.
+    7. `compare_frequency_models.py` : comparaison uniformisée (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril depuis `.cache_oof/` : déviance 5-CV appariée au GLM (`min_tolerance=0.0`), équilibre par durée d'exposition, calibration locale hors pli, importance et distribution des fréquences prédites sur `game`.
+- **Scripts de tarification (`scripts/pricing/`)** :
+  - `run_game_tariff.py` : assemblage final MD + BI (`MultiPerilTariffEngine`), calibration d'équilibre hors pli, benchmark périls séparés vs fusionnés et export des prédictions `game` (`game_tariff_complet.csv`, `game_submission_md_bi.csv`), avec prise en charge de `baseline`, `baseline_annuel`, `glm`, `gam`, `composite_gpd` et `glm_lognormal`.
+  - `run_a_posteriori.py` : estimation de `a` (moments, NB2, censure, recalage sur 5/10/20 tranches d'exposition), profils de log-vraisemblance, grille de facteurs a posteriori et calcul des primes a posteriori sur `train`.
 - **Vérification de bout en bout** :
   - `scripts/verify_architecture.py` : vérifie le pipeline complet sur un échantillon représentatif de 1 000 polices.
 - **Suite de tests automatisés (`tests/`)** :
-  - Exécutée via `pytest` (8 modules de tests + `conftest.py`) : `test_domain.py`, `test_preprocessing_analytics.py`, `test_modeling.py`, `test_gam_frequency.py`, `test_random_forest.py`, `test_pricing.py`, `test_architecture_contracts.py` et `test_speedup_equivalences.py` (vérifiant l'équivalence numérique et la non-régression des optimisations : `prepare_cv_folds`, signatures et isolation du cache OOF, propagation de colonnes, checkpoints NN, sélection $\lambda$ GAM, RF et GBM).
+  - Exécutée via `pytest` (8 modules de tests + `conftest.py`, 56 tests) : `test_a_posteriori.py`, `test_gam.py`, `test_gbm.py`, `test_glm.py`, `test_neural_network.py`, `test_random_forest.py`, `test_severity_and_tariff.py` et `test_validation_protocol.py`.

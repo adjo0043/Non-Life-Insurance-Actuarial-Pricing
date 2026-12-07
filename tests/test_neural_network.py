@@ -1,4 +1,4 @@
-"""Tests du réseau de neurones de Poisson (normalisations Slide 126, bilan, règle 1-ET)."""
+"""Tests du réseau de neurones de Poisson : normalisations, équilibre global et sélection à une erreur-type."""
 
 from __future__ import annotations
 
@@ -13,9 +13,8 @@ from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNet
 from _common import ML_FEATURES
 from run_frequency_nn import _count_weights, _select_1se
 
-
 def test_nn_scalings_and_binary_indicators(prepared_md):
-    """La standardisation centre-réduit les continues tout en gardant les drapeaux binaires dans {0, 1}."""
+    """Vérifie les trois modes de normalisation des variables continues tout en laissant les indicatrices dans {0, 1}."""
     ds_md = prepared_md[0].for_peril("md")
     idx = np.sort(np.random.default_rng(0).choice(ds_md.size(), size=5000, replace=False))
     sub = ds_md.subset_by_indices(idx)
@@ -58,9 +57,8 @@ def test_nn_scalings_and_binary_indicators(prepared_md):
     with pytest.raises(ValueError):
         PoissonNeuralNetworkFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, numeric_scaling="unknown")
 
-
 def test_nn_epoch_checkpoints_and_1se_selection(prepared_md):
-    """fit_epoch_checkpoints reproduit exactement fit() et _select_1se privilégie le réseau le plus sobre."""
+    """Vérifie la reproductibilité de `fit_epoch_checkpoints` et le choix parcimonieux de `_select_1se`."""
     ds_md = prepared_md[0].for_peril("md")
     idx = np.sort(np.random.default_rng(1).choice(ds_md.size(), size=4000, replace=False))
     sub = ds_md.subset_by_indices(idx)

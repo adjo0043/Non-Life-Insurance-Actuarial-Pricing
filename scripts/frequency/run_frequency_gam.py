@@ -1,21 +1,10 @@
-"""GAM de fréquence dérivé du GLM sélectionné, pour les périls matériel (MD) et corporel (BI).
+"""Ajuste un GAM de fréquence dérivé du GLM sélectionné pour les périls matériel (MD) et corporel (BI).
 
-Usage :
-    python scripts/frequency/run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam [--perils md bi]
-        [--gamma 1.5] [--no-interaction-smooths]
-
-Le GAM reprend la spécification ``glm_<péril>_spec.json`` écrite par run_frequency_glm.py (facteurs,
-géographie, fusions de modalités, interactions) et remplace chaque forme continue par sa pente (en ``u =
-log(x + shift)`` si le GLM l'a retenue en ``log``) plus une spline pénalisée sur des nœuds hybrides
-(quantiles d'exposition et équidistants, bornés aux quantiles 1 % et 99 %) dont le lissage est choisi par
-UBRE (gamma = 1,5). À lissage infini, le GAM retombe sur le GLM : l'écart apparié au GLM mesure donc
-l'apport du seul lissage. Si la spécification contient une interaction continue x continue, un lissage
-produit tensoriel ti(x_a, x_b) n'est retenu que s'il améliore le GAM additif de plus d'une erreur-type
-appariée sur les 5 plis.
-
-Sorties par péril : gam_<péril>_smooths.csv, gam_<péril>_coefficients.csv, gam_<péril>_effects.csv,
-game_predictions_gam_<péril>.csv, fig_gam_<péril>_effects.png ;
-summary_gam.csv pour l'ensemble des périls.
+Pour chaque péril, la spécification retenue par `run_frequency_glm.py` est reprise en remplaçant
+chaque terme continu par une composante linéaire et une P-spline pénalisée calibrée par critère
+UBRE. Un terme d'interaction lissé par produit tensoriel n'est ajouté que s'il améliore la
+déviance 5-CV de plus d'une erreur-type appariée. Produit les tables `gam_<péril>_*.csv`, les
+prédictions `game_predictions_gam_<péril>.csv`, `fig_gam_<péril>_effects.png` et `summary_gam.csv`.
 """
 
 from __future__ import annotations
@@ -59,9 +48,16 @@ from _common import (  # noqa: E402
     write_game_predictions,
 )
 
-
 def effects(gam: PoissonGAMFrequencyModel, glm: PoissonGLMFrequencyModel) -> pd.DataFrame:
-    """Effet de chaque variable lissée dans le GAM et dans le GLM, à la même référence (médiane)."""
+    """Compare les effets marginaux des variables lissées du GAM à ceux du GLM à référence médiane.
+
+    Args:
+        gam: Modèle GAM de fréquence ajusté.
+        glm: Modèle GLM de référence ajusté.
+
+    Returns:
+        DataFrame regroupant les grilles de valeurs, relativités et intervalles de confiance par variable.
+    """
     frames = []
     summary = gam.smooth_summary()
     for v in summary.loc[summary["kind"] == "s", "variable"]:
@@ -74,9 +70,14 @@ def effects(gam: PoissonGAMFrequencyModel, glm: PoissonGLMFrequencyModel) -> pd.
         else pd.DataFrame(columns=["x", "relativity", "ci_low", "ci_high", "variable", "glm_relativity", "glm_form"])
     )
 
-
 def plot_effects(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
-    """Splines du GAM (IC quasi-Poisson à 95 %) face aux formes du GLM, exposition en dessous."""
+    """Trace les effets lissés du GAM face aux formes du GLM avec la distribution d'exposition.
+
+    Args:
+        data: Données du péril utilisées pour l'histogramme d'exposition.
+        table: Table des effets marginaux produite par `effects`.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     variables = list(dict.fromkeys(table["variable"]))
     if not variables:
         return
@@ -106,15 +107,29 @@ def plot_effects(data: PerilData, table: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_gam_{data.peril}_effects.png", dpi=150)
     plt.close(fig)
 
-
 def has_interaction_smooth(gam: PoissonGAMFrequencyModel) -> bool:
-    """Vrai si la spécification contient une interaction entre deux variables lissées."""
+    """Indique si la spécification du GAM comporte une interaction entre deux variables lissées.
+
+    Args:
+        gam: Modèle GAM de fréquence.
+
+    Returns:
+        `True` si au moins une interaction relie deux variables lissées, `False` sinon.
+    """
     smooth = set(gam.smooth_variables)
     return any(a in smooth and b in smooth for a, b in gam.spec.interactions)
 
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Validation croisée, choix du lissage d'interaction, ajustement, diagnostics et prédictions game du GAM d'un péril."""
+    """Exécute la validation croisée, l'ajustement et les sorties du GAM pour un péril.
+
+    Args:
+        data: Données d'apprentissage, de jeu et plis de validation du péril.
+        args: Arguments de ligne de commande.
+        outdir: Répertoire de sortie des tables, figures et prédictions.
+
+    Returns:
+        Dictionnaire de synthèse des métriques et diagnostics du GAM retenu.
+    """
     start, peril = time.time(), data.peril
     cache_dir = resolve_oof_cache_dir(outdir)
     glm, glm_cv = glm_benchmark(data, outdir)
@@ -151,9 +166,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     print(f"[{data.tag}] terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-
 def main() -> None:
-    """Exécute le GAM pour les périls demandés."""
+    """Lance l'ajustement du GAM de fréquence pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -169,7 +183,6 @@ def main() -> None:
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_gam", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

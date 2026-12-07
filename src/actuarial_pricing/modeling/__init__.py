@@ -58,10 +58,8 @@ from .validation import (
 )
 
 __all__ = [
-    # sous-packages en binôme
     "frequency",
     "severity",
-    # registres de variables par phase
     "ALL_RATING_FEATURES",
     "CATEGORICAL_FEATURES",
     "CONTROL_AND_INDICATOR_FEATURES",
@@ -71,15 +69,12 @@ __all__ = [
     "PHASE_3_GEOGRAPHIC_FEATURES",
     "PHASE_FEATURES",
     "cumulative_phase_features",
-    # classes de base
     "ActuarialModel",
     "FrequencyModel",
     "ModelingPhase",
     "SeverityModel",
-    # modèles de référence
     "BaselineExposureFrequencyModel",
     "BaselineMeanSeverityModel",
-    # familles de modèles
     "GAMFrequencyModel",
     "GAMSeverityModel",
     "GBMFrequencyModel",
@@ -100,7 +95,6 @@ __all__ = [
     "load_glm",
     "phase_variables",
     "smooth_variables",
-    # validation croisée
     "CrossValidationReport",
     "PairedFoldComparison",
     "build_cv_report",

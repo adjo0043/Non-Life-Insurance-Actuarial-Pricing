@@ -14,14 +14,8 @@ from actuarial_pricing.modeling.base import ActuarialModel, FrequencyModel
 
 __all__ = ["BaselineExposureFrequencyModel"]
 
-
 class BaselineExposureFrequencyModel(FrequencyModel):
-    """Modèle de fréquence constante proportionnelle à l'exposition.
-
-    Estime la fréquence annuelle moyenne du portefeuille
-    ``lambda_bar = sum(claim_number) / sum(exposition)`` et prédit
-    ``lambda_bar * exposition`` pour chaque police.
-    """
+    """Modèle de fréquence constante proportionnelle à l'exposition ou au volume de base."""
 
     _lambda_bar: Optional[float]
 
@@ -39,9 +33,12 @@ class BaselineExposureFrequencyModel(FrequencyModel):
         Args:
             phase: Phase de modélisation du tarif.
             features: Liste optionnelle des variables explicatives.
-            include_risk_year: Si True, inclut ``admi_risk_year`` comme variable de contrôle.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
+            include_risk_year: Si `True`, inclut `admi_risk_year` comme variable de contrôle.
+            reference_prediction_year: Année de référence utilisée en prédiction sur `game`.
             base_model: Modèle d'une phase précédente servant d'offset séquentiel.
+
+        Raises:
+            ValueError: Si la configuration du modèle est invalide.
         """
         super().__init__(
             phase,
@@ -57,23 +54,20 @@ class BaselineExposureFrequencyModel(FrequencyModel):
 
     @property
     def lambda_bar(self) -> float:
-        """Renvoie la fréquence annuelle moyenne ajustée sur le portefeuille."""
+        """Fréquence annuelle moyenne ajustée sur le portefeuille.
+
+        Returns:
+            Fréquence annuelle moyenne estimée.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+        """
         if self._lambda_bar is None:
             raise UnfittedModelError("BaselineExposureFrequencyModel is not fitted")
         return self._lambda_bar
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Calcule la fréquence moyenne ``lambda_bar = sum(claim_number) / sum(exp(offset))``.
-
-        Args:
-            prepared_dataset: Jeu de données d'entraînement contenant toutes les polices.
-
-        Returns:
-            Nouvelle instance ajustée de BaselineExposureFrequencyModel.
-
-        Raises:
-            ValueError: Si aucun sinistre n'est observé dans l'échantillon d'entraînement.
-        """
+        """Estime la fréquence moyenne `lambda_bar` sur l'échantillon d'entraînement."""
         total_claims = math.fsum(self._claim_counts(prepared_dataset))
         if getattr(self, "_base_model", None) is None:
             total_volume = math.fsum(self._exposure(prepared_dataset))
@@ -87,21 +81,14 @@ class BaselineExposureFrequencyModel(FrequencyModel):
         return self._fitted_copy(prepared_dataset, _lambda_bar=total_claims / total_volume)
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le nombre attendu de sinistres ``lambda_bar * exp(offset)`` pour chaque police.
-
-        Args:
-            dataset: Jeu de données à prédire.
-
-        Returns:
-            Tableau NumPy 1D des nombres de sinistres attendus.
-        """
+        """Prédit le nombre attendu de sinistres à partir de `lambda_bar` et de l'offset."""
         assert self._lambda_bar is not None
         if getattr(self, "_base_model", None) is None:
             return self._lambda_bar * self._exposure(dataset)
         return self._lambda_bar * np.exp(np.clip(self._total_log_offset(dataset), -30.0, 30.0))
 
     def _rep_ok(self) -> bool:
-        """Vérifie la cohérence de ``_lambda_bar`` avec l'état d'entraînement."""
+        """Vérifie la cohérence de `_lambda_bar` avec l'état d'entraînement."""
         if not super()._rep_ok():
             return False
         if not self._is_fitted:

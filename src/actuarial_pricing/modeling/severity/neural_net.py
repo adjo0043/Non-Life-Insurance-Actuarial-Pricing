@@ -16,16 +16,15 @@ __all__ = ["NeuralNetSeverityModel"]
 
 _NN_ACTIVATIONS: Final[frozenset[str]] = frozenset({"relu", "tanh", "elu", "gelu"})
 
-
 def _is_int(x: object, minimum: int = 0) -> bool:
+    """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
+    """Vérifie que `x` est un réel fini compris dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and x <= high
-
 
 class NeuralNetSeverityModel(SeverityModel):
     """Modèle de réseau de neurones multicouches pour la sévérité des sinistres."""
@@ -59,7 +58,7 @@ class NeuralNetSeverityModel(SeverityModel):
             phase: Phase de modélisation du tarif.
             features: Variables explicatives retenues.
             hidden_layers: Tailles des couches cachées successives (au moins une couche >= 1).
-            activation: Fonction d'activation (``"relu"``, ``"tanh"``, ``"elu"`` ou ``"gelu"``).
+            activation: Fonction d'activation (`"relu"`, `"tanh"`, `"elu"` ou `"gelu"`).
             dropout_rate: Taux de dropout dans [0.0, 1.0).
             learning_rate: Pas d'apprentissage (> 0.0).
             batch_size: Taille des mini-lots (>= 1).
@@ -67,10 +66,11 @@ class NeuralNetSeverityModel(SeverityModel):
             embedding_dim: Dimension d'embedding des variables catégorielles (>= 1).
             early_stopping_patience: Patience d'arrêt anticipé (>= 0).
             random_state: Graine aléatoire (>= 0 ou None).
-            include_risk_year: Inclut ``admi_risk_year`` comme contrôle temporel si True.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
+            include_risk_year: Inclut `admi_risk_year` comme contrôle temporel si True.
+            reference_prediction_year: Année de référence utilisée en prédiction sur `game`.
             base_model: Modèle d'une phase précédente utilisé en offset.
-            model_value_ratio: Si True, modélise le ratio ``severite / veh_value``.
+            model_value_ratio: Modélise le ratio `severite / veh_value` si True.
+            min_severity_floor: Plancher minimal appliqué aux prédictions de sévérité.
 
         Raises:
             ValueError: Si un hyperparamètre est invalide.
@@ -94,10 +94,11 @@ class NeuralNetSeverityModel(SeverityModel):
         assert self._rep_ok()
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres spécifiques au réseau de neurones."""
         return {"hidden_layers": self._hidden_layers, "activation": self._activation, "dropout_rate": self._dropout_rate, "learning_rate": self._learning_rate, "batch_size": self._batch_size, "epochs": self._epochs, "embedding_dim": self._embedding_dim, "early_stopping_patience": self._early_stopping_patience, "random_state": self._random_state}
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Entraîne le réseau de neurones sur les polices sinistrées (claim_number >= 1) pondérées par claim_number."""
+        """Entraîne le réseau de neurones sur les polices sinistrées (`claim_number >= 1`) pondérées par `claim_number`."""
         raise NotImplementedError("À implémenter dans la phase de modélisation")
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:

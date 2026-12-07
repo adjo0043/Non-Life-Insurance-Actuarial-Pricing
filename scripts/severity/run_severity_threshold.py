@@ -1,14 +1,10 @@
-"""Vérifie le seuil d'excédent des coûts unitaires indexés par péril (MD : EVT GPD ; BI : diagnostic de plafond).
+"""Analyse les seuils d'excédent et la queue des coûts unitaires par péril (MD en GPD, BI en diagnostic de plafond).
 
 Centralise les diagnostics de queue des coûts unitaires :
-- Péril MD (3 059 sinistres) : fonction d'excès moyen empirique, estimateur de Hill, stabilité GPD (xi et échelle
-  modifiée sigma - xi * u) et QQ-plot GPD au seuil retenu (P95 par défaut).
-- Péril BI (229 sinistres, montants écrêtés à 100 000 €) : diagnostic descriptif de queue et d'accumulation au
-  plafond montrant pourquoi l'effectif d'excédents (< 30 au-delà de P90/P95) et la censure amont excluent un
-  découpage GPD séparé.
-
-Usage :
-    python scripts/severity/run_severity_threshold.py -i Data/sample_auto_ulb.csv -o outputs/severite_seuil --perils md bi
+- Péril matériel (MD) : fonction d'excès moyen empirique, estimateur de Hill, stabilité GPD
+  (paramètre de forme ξ et échelle modifiée σ - ξ·u) et QQ-plot GPD au seuil retenu.
+- Péril corporel (BI) : diagnostic descriptif de queue et d'accumulation au plafond montrant
+  pourquoi l'effectif d'excédents et l'écrêtement amont excluent un ajustement GPD séparé.
 """
 
 from __future__ import annotations
@@ -43,9 +39,16 @@ INFLATION_CAP_QUANTILE: float = 0.95
 Z95: float = 1.959963984540054
 INK, MUTED, BLUE, ORANGE = "#0b0b0b", "#52514e", "#2a78d6", "#eb6834"
 
-
 def indexed_severities(train: PolicyDataset, inflation_index: dict[int, float]) -> np.ndarray:
-    """Coûts unitaires des polices sinistrées, ramenés au niveau de l'exercice de référence."""
+    """Calcule les coûts unitaires des polices sinistrées indexés à l'exercice de référence.
+
+    Args:
+        train: Jeu de données d'entraînement du péril.
+        inflation_index: Facteur d'indexation associé à chaque exercice de risque.
+
+    Returns:
+        Vecteur des coûts unitaires indexés pour les polices avec au moins un sinistre.
+    """
     counts = train.column_array("claim_number")
     amounts = train.column_array("claim_amount")
     years = train.column_array("admi_risk_year").astype(int)
@@ -54,17 +57,31 @@ def indexed_severities(train: PolicyDataset, inflation_index: dict[int, float]) 
     factor = np.array([inflation_index[int(t)] for t in y], dtype=np.float64)
     return (c / n) * factor
 
-
 def raw_severities(train: PolicyDataset) -> np.ndarray:
-    """Coûts unitaires nominaux (non indexés) des polices sinistrées."""
+    """Calcule les coûts unitaires nominaux (non indexés) des polices sinistrées.
+
+    Args:
+        train: Jeu de données d'entraînement du péril.
+
+    Returns:
+        Vecteur des coûts unitaires nominaux pour les polices avec au moins un sinistre.
+    """
     counts = train.column_array("claim_number")
     amounts = train.column_array("claim_amount")
     hit = counts >= 1
     return amounts[hit] / counts[hit]
 
-
 def fit_above(severities: np.ndarray, u: float) -> dict[str, float | int]:
-    """Ajuste la loi de Pareto généralisée sur les excédents au-delà de u."""
+    """Ajuste une loi de Pareto généralisée (GPD) sur les excédents au-delà d'un seuil.
+
+    Args:
+        severities: Vecteur des coûts unitaires.
+        u: Seuil d'excédent retenu.
+
+    Returns:
+        Dictionnaire contenant le seuil, le nombre d'excédents et les estimations de forme et
+        d'échelle (brute et modifiée) avec leurs intervalles de confiance à 95 %.
+    """
     excess = severities[severities > u] - u
     k = int(excess.size)
     xi, _, sigma = genpareto.fit(excess, floc=0.0)
@@ -85,15 +102,13 @@ def fit_above(severities: np.ndarray, u: float) -> dict[str, float | int]:
         "sigma_mod_haut": float(modified + Z95 * se_modified),
     }
 
-
 def _style(ax: plt.Axes) -> None:
-    """Grille discrète et axes sobres."""
+    """Applique une grille discrète et des axes épurés à une figure."""
     ax.grid(color="#e4e3df", lw=0.6)
     ax.set_axisbelow(True)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     ax.tick_params(colors=MUTED, labelsize=8)
-
 
 def _mark_thresholds(
     ax: plt.Axes,
@@ -115,7 +130,6 @@ def _mark_thresholds(
     ax.set_xlabel(f"Seuil u, coûts indexés au niveau de {REFERENCE_YEAR} (€, échelle log)", fontsize=9)
     _style(ax)
 
-
 def plot_evt_panel(
     train: PolicyDataset,
     table: pd.DataFrame,
@@ -125,7 +139,17 @@ def plot_evt_panel(
     sensitivity_u: float | None,
     path: str,
 ) -> None:
-    """Trace l'excès moyen, l'estimateur de Hill et la stabilité GPD sur le même axe des seuils."""
+    """Trace l'excès moyen, l'estimateur de Hill et la stabilité GPD sur le même axe des seuils.
+
+    Args:
+        train: Jeu de données d'entraînement du péril.
+        table: Tableau des estimations GPD sur la grille de seuils.
+        inflation_index: Facteur d'indexation par exercice de risque.
+        primary_u: Seuil principal retenu.
+        primary_label: Libellé du seuil principal (tel que `P95`).
+        sensitivity_u: Seuil alternatif optionnel pour analyse de sensibilité.
+        path: Chemin du fichier image de sortie.
+    """
     grid = table["seuil"].to_numpy()
     excess = compute_mean_excess(train, [float(u) for u in grid], min_exceedances=MIN_EXCESSES, inflation_index=inflation_index)
     n_above = int(np.sum(indexed_severities(train, inflation_index) > grid.min()))
@@ -173,9 +197,14 @@ def plot_evt_panel(
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
 
-
 def plot_gpd_qq(severities: np.ndarray, u: float, path: str) -> None:
-    """Compare les quantiles des excédents au-delà de u à ceux de la loi de Pareto généralisée ajustée."""
+    """Compare les quantiles empiriques des excédents à ceux de la loi GPD ajustée.
+
+    Args:
+        severities: Vecteur des coûts unitaires indexés.
+        u: Seuil d'excédent utilisé pour l'ajustement GPD.
+        path: Chemin du fichier image de sortie.
+    """
     excess = np.sort(severities[severities > u] - u)
     k = excess.size
     xi, _, sigma = genpareto.fit(excess, floc=0.0)
@@ -197,9 +226,17 @@ def plot_gpd_qq(severities: np.ndarray, u: float, path: str) -> None:
         f"plus grand excédent observé {excess[-1]:.0f} € contre {theory[-1]:.0f} € sous la loi ajustée"
     )
 
-
 def run_bi_tail_diagnostic(train_bi: PolicyDataset, outdir: Path, threshold_quantile: float) -> pd.DataFrame:
-    """Diagnostic descriptif de queue et d'écrêtement (_cut_) pour le péril corporel BI."""
+    """Produit le diagnostic descriptif de queue et d'écrêtement pour le péril corporel BI.
+
+    Args:
+        train_bi: Jeu de données d'entraînement du péril corporel BI.
+        outdir: Dossier de sortie du tableau et de la figure.
+        threshold_quantile: Quantile de référence pour compter les excédents en queue.
+
+    Returns:
+        Tableau récapitulatif des indicateurs de queue et d'écrêtement du péril BI.
+    """
     nom = np.sort(raw_severities(train_bi))
     n = int(nom.size)
     max_val = float(nom.max())
@@ -263,9 +300,21 @@ def run_bi_tail_diagnostic(train_bi: PolicyDataset, outdir: Path, threshold_quan
     )
     return diag_df
 
-
 def run_md_evt(train_md: PolicyDataset, outdir: Path, threshold_quantile: float, sensitivity_threshold: float | None) -> pd.DataFrame:
-    """Exécute le diagnostic EVT complet et ajuste la GPD sur une grille de seuils pour TPL_MD."""
+    """Exécute le diagnostic EVT complet et ajuste la GPD sur une grille de seuils pour le péril MD.
+
+    Args:
+        train_md: Jeu de données d'entraînement du péril matériel MD.
+        outdir: Dossier de sortie des tableaux et figures.
+        threshold_quantile: Quantile définissant le seuil principal d'excédent.
+        sensitivity_threshold: Seuil alternatif optionnel en euros indexés.
+
+    Returns:
+        Tableau des estimations GPD et intervalles de confiance sur la grille de seuils.
+
+    Raises:
+        ValueError: Si le nombre de sinistres ou d'excédents est insuffisant pour ajuster la GPD.
+    """
     inflation_index = dict(
         severity_inflation_index(train_md, base_year=REFERENCE_YEAR, cap_quantile=INFLATION_CAP_QUANTILE)
     )
@@ -302,9 +351,12 @@ def run_md_evt(train_md: PolicyDataset, outdir: Path, threshold_quantile: float,
     shutil.copyfile(qq_md, outdir / "fig_gpd_qqplot.png")
     return table
 
-
 def main() -> None:
-    """Exécute les diagnostics de seuil et de queue pour les périls demandés (MD et BI par défaut)."""
+    """Analyse les arguments CLI et exécute les diagnostics de seuil et de queue par péril.
+
+    Raises:
+        ValueError: Si `--threshold-quantile` ou `--sensitivity-threshold` est hors bornes.
+    """
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -336,7 +388,6 @@ def main() -> None:
     if "bi" in args.perils:
         run_bi_tail_diagnostic(train.for_peril("bi"), outdir, args.threshold_quantile)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

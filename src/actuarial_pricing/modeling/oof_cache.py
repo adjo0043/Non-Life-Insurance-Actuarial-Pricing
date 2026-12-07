@@ -1,4 +1,4 @@
-"""Cache disque sûr des scores de validation croisée et des prédictions hors pli (P3)."""
+"""Cache disque sécurisé des scores de validation croisée et des prédictions hors pli."""
 
 from __future__ import annotations
 
@@ -39,7 +39,6 @@ _INDICATOR_COLUMNS: tuple[str, ...] = (
     "flg_veh_age",
 )
 
-
 def _canonicalize(value: Any) -> Any:
     """Normalise récursivement une structure arbitraire en objets JSON déterministes."""
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -54,9 +53,8 @@ def _canonicalize(value: Any) -> Any:
         return _canonicalize(value.tolist())
     return repr(value)
 
-
 def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
-    """Empreinte SHA-256 déterministe du jeu de données (polices, cibles, variables et indicateurs en cache)."""
+    """Calcule une empreinte SHA-256 déterministe du jeu de données."""
     h = hashlib.sha256()
     h.update(f"n={dataset.size()};".encode("utf-8"))
     h.update(np.ascontiguousarray(dataset.column_array("id"), dtype=np.int64).tobytes())
@@ -82,11 +80,9 @@ def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
                 h.update(np.ascontiguousarray(col_cache[ind]).tobytes())
     return h.hexdigest()
 
-
 def _transformer_spec(tr: FeatureTransformer) -> dict[str, Any]:
     """Décrit un transformateur par sa classe et ses paramètres de construction."""
     return {"class": f"{type(tr).__module__}.{type(tr).__qualname__}", "repr": repr(tr)}
-
 
 def _model_spec(
     model: ActuarialModel,
@@ -94,7 +90,7 @@ def _model_spec(
     ignore_hyperparams: frozenset[str] = frozenset(),
     dataset: Optional[PolicyDataset] = None,
 ) -> dict[str, Any]:
-    """Décrit un modèle par sa classe, sa phase, ses variables, ses options de base et ses hyperparamètres."""
+    """Décrit un modèle par sa classe, sa phase, ses variables, ses options et ses hyperparamètres."""
     hp = {k: v for k, v in model.hyperparameters.items() if k not in ignore_hyperparams}
     base_entry: Optional[dict[str, Any]] = None
     if model.base_model is not None:
@@ -122,9 +118,15 @@ def _model_spec(
         spec["min_severity_floor"] = float(model.min_severity_floor)
     return spec
 
-
 def resolve_oof_cache_dir(outdir: str | Path) -> Path:
-    """Renvoie le dossier partagé ``.cache_oof`` sous le dossier racine des sorties."""
+    """Renvoie le dossier partagé `.cache_oof` sous le dossier racine des sorties.
+
+    Args:
+        outdir: Dossier de sortie ou sous-dossier servant à localiser la racine `outputs`.
+
+    Returns:
+        Chemin du répertoire `.cache_oof` associé.
+    """
     resolved = Path(outdir).resolve()
     if resolved.name == "outputs" or (resolved / ".cache_oof").is_dir():
         return resolved / ".cache_oof"
@@ -133,7 +135,6 @@ def resolve_oof_cache_dir(outdir: str | Path) -> Path:
             return anc / ".cache_oof"
     parent = resolved.parent if resolved.parent != resolved else resolved
     return parent / ".cache_oof"
-
 
 def build_cv_signature(
     dataset: PolicyDataset,
@@ -145,7 +146,20 @@ def build_cv_signature(
     random_state: Optional[int] = 42,
     ignore_hyperparams: frozenset[str] = frozenset(),
 ) -> str:
-    """Calcule la signature canonique SHA-256 identifiant un passage de validation croisée."""
+    """Construit la signature JSON canonique identifiant un passage de validation croisée.
+
+    Args:
+        dataset: Jeu de données d'entraînement.
+        model: Modèle actuariel à évaluer.
+        transformers: Séquence de transformateurs appliqués dans chaque pli.
+        n_splits: Nombre de plis de validation croisée.
+        strategy: Stratégie de découpage utilisée.
+        random_state: Graine aléatoire du découpage, ou `None`.
+        ignore_hyperparams: Noms d'hyperparamètres exclus de la signature.
+
+    Returns:
+        Chaîne JSON déterministe décrivant la configuration complète de la validation croisée.
+    """
     payload = {
         "version": 1,
         "dataset_digest": _dataset_digest(dataset, columns=model.features),
@@ -157,14 +171,12 @@ def build_cv_signature(
     }
     return json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
-
 def _cache_paths(cache_dir: Path, model_key: str, signature: str) -> tuple[Path, Path]:
-    """Renvoie les chemins (.json, .npz) d'une entrée de cache identifiée par sa signature."""
+    """Renvoie les chemins (`.json`, `.npz`) d'une entrée de cache identifiée par sa signature."""
     sig_hash = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:16]
     safe_key = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in model_key)
     stem = f"{safe_key}_{sig_hash}"
     return cache_dir / f"{stem}.json", cache_dir / f"{stem}.npz"
-
 
 def save_cached_oof_cv(
     cache_dir: str | Path,
@@ -174,7 +186,19 @@ def save_cached_oof_cv(
     oof_predictions: Optional[np.ndarray] = None,
     fold_ids: Optional[np.ndarray] = None,
 ) -> Path:
-    """Enregistre de façon atomique les scores par pli et, si présentes, les prédictions hors pli."""
+    """Enregistre de façon atomique les scores par pli et, si présentes, les prédictions hors pli.
+
+    Args:
+        cache_dir: Répertoire de stockage du cache.
+        model_key: Identifiant lisible du modèle utilisé comme préfixe de fichier.
+        signature: Signature canonique de la validation croisée.
+        cv_report: Rapport de validation croisée à enregistrer.
+        oof_predictions: Prédictions hors pli optionnelles.
+        fold_ids: Identifiants de pli associés aux prédictions hors pli.
+
+    Returns:
+        Chemin du fichier `.npz` sauvegardé.
+    """
     target_dir = Path(cache_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     meta_path, data_path = _cache_paths(target_dir, model_key, signature)
@@ -197,7 +221,6 @@ def save_cached_oof_cv(
     os.replace(tmp_json, meta_path)
     return data_path
 
-
 def load_cached_oof_cv(
     cache_dir: str | Path,
     model_key: str,
@@ -206,7 +229,18 @@ def load_cached_oof_cv(
     expected_size: Optional[int] = None,
     require_oof: bool = False,
 ) -> Optional[tuple[CrossValidationReport, Optional[np.ndarray], Optional[np.ndarray]]]:
-    """Charge le rapport de CV et les prédictions hors pli si la signature correspond exactement."""
+    """Charge le rapport de validation croisée et les prédictions hors pli si la signature correspond.
+
+    Args:
+        cache_dir: Répertoire de stockage du cache.
+        model_key: Identifiant du modèle utilisé comme préfixe de fichier.
+        signature: Signature canonique attendue.
+        expected_size: Taille attendue des vecteurs hors pli, ou `None`.
+        require_oof: Si `True`, ignore les entrées dépourvues de prédictions hors pli.
+
+    Returns:
+        Tuple `(cv_report, oof_predictions, fold_ids)` si l'entrée est valide, sinon `None`.
+    """
     meta_path, data_path = _cache_paths(Path(cache_dir), model_key, signature)
     if not (meta_path.exists() and data_path.exists()):
         return None
@@ -235,7 +269,6 @@ def load_cached_oof_cv(
     except Exception:
         return None
 
-
 def cached_cross_validate(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -249,7 +282,23 @@ def cached_cross_validate(
     prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
     ignore_hyperparams: frozenset[str] = frozenset(),
 ) -> CrossValidationReport:
-    """Renvoie le ``CrossValidationReport`` depuis le cache si possible, sinon calcule CV et OOF."""
+    """Renvoie le `CrossValidationReport` depuis le cache si possible, sinon le calcule et le mémorise.
+
+    Args:
+        model: Modèle de fréquence à évaluer.
+        dataset: Jeu de données d'entraînement.
+        cache_dir: Répertoire du cache disque, ou `None` pour désactiver le cache.
+        model_key: Identifiant du modèle dans le cache.
+        n_splits: Nombre de plis de validation croisée.
+        transformers: Transformateurs ajustés dans chaque pli.
+        strategy: Stratégie de découpage (`"stratified_kfold"` ou `"forward_temporal"`).
+        random_state: Graine aléatoire du découpage, ou `None`.
+        prepared_folds: Plis déjà découpés et transformés.
+        ignore_hyperparams: Noms d'hyperparamètres exclus de la clé de cache.
+
+    Returns:
+        Objet `CrossValidationReport` contenant les scores par pli.
+    """
     if strategy != "stratified_kfold":
         if cache_dir is not None:
             sig = build_cv_signature(
@@ -289,7 +338,6 @@ def cached_cross_validate(
     )
     return report
 
-
 def cached_cross_validate_with_oof(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -302,7 +350,22 @@ def cached_cross_validate_with_oof(
     prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
     ignore_hyperparams: frozenset[str] = frozenset(),
 ) -> tuple[CrossValidationReport, np.ndarray, np.ndarray]:
-    """Renvoie ``(CrossValidationReport, oof_predictions, fold_ids)`` via le cache s'il contient l'OOF."""
+    """Renvoie le rapport de validation croisée et les prédictions hors pli via le cache disque.
+
+    Args:
+        model: Modèle de fréquence à évaluer.
+        dataset: Jeu de données d'entraînement.
+        cache_dir: Répertoire du cache disque, ou `None` pour désactiver le cache.
+        model_key: Identifiant du modèle dans le cache.
+        n_splits: Nombre de plis de validation croisée stratifiée.
+        transformers: Transformateurs ajustés dans chaque pli.
+        random_state: Graine aléatoire du découpage, ou `None`.
+        prepared_folds: Plis déjà découpés et transformés.
+        ignore_hyperparams: Noms d'hyperparamètres exclus de la clé de cache.
+
+    Returns:
+        Tuple `(cv_report, oof_predictions, fold_ids)`.
+    """
     if cache_dir is not None:
         sig = build_cv_signature(
             dataset, model, transformers,
@@ -322,7 +385,6 @@ def cached_cross_validate_with_oof(
         random_state=random_state, prepared_folds=prepared_folds,
     )
 
-
 def cached_out_of_fold(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -335,7 +397,22 @@ def cached_out_of_fold(
     prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
     ignore_hyperparams: frozenset[str] = frozenset(),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Renvoie ``(oof_predictions, fold_ids)`` depuis le cache si disponible, sinon calcule et mémorise."""
+    """Renvoie les prédictions hors pli et les indices de pli depuis le cache ou après calcul.
+
+    Args:
+        model: Modèle de fréquence à évaluer.
+        dataset: Jeu de données d'entraînement.
+        cache_dir: Répertoire du cache disque, ou `None` pour désactiver le cache.
+        model_key: Identifiant du modèle dans le cache.
+        n_splits: Nombre de plis de validation croisée stratifiée.
+        transformers: Transformateurs ajustés dans chaque pli.
+        random_state: Graine aléatoire du découpage, ou `None`.
+        prepared_folds: Plis déjà découpés et transformés.
+        ignore_hyperparams: Noms d'hyperparamètres exclus de la clé de cache.
+
+    Returns:
+        Tuple `(oof_predictions, fold_ids)`.
+    """
     if cache_dir is not None:
         sig = build_cv_signature(
             dataset, model, transformers,

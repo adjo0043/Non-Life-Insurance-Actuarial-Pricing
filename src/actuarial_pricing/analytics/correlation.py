@@ -66,11 +66,9 @@ DEFAULT_PCA_FEATURES: Final[tuple[str, ...]] = (
     "cont_seniority",
 )
 
-
 def _is_clean_str(x: object) -> bool:
-    """Renvoie True si x est une chaîne non vide sans espaces superflus aux extrémités."""
+    """Renvoie True si `x` est une chaîne non vide sans espaces superflus aux extrémités."""
     return isinstance(x, str) and bool(x) and x == x.strip()
-
 
 @dataclass(frozen=True)
 class CorrelationMatrixResult:
@@ -114,7 +112,6 @@ class CorrelationMatrixResult:
             return False
         return True
 
-
 def _validate_col_names(cols: Sequence[str], param_name: str) -> tuple[str, ...]:
     """Vérifie qu'une séquence de noms de colonnes est non vide et sans doublons."""
     if isinstance(cols, (str, bytes)) or not isinstance(cols, Sequence):
@@ -128,7 +125,6 @@ def _validate_col_names(cols: Sequence[str], param_name: str) -> tuple[str, ...]
         raise ValueError(f"{param_name} contains duplicate column names: {resolved}")
     return resolved
 
-
 def _filter_non_degenerate(dataset: PolicyDataset, col_names: tuple[str, ...]) -> tuple[str, ...]:
     """Ignore les colonnes dégénérées ; lève une erreur si aucune colonne ne subsiste."""
     deg = dataset.degenerate_columns()
@@ -137,9 +133,8 @@ def _filter_non_degenerate(dataset: PolicyDataset, col_names: tuple[str, ...]) -
         raise ValueError(f"All requested columns are degenerate on this dataset: {col_names}")
     return filtered
 
-
 def _resolve_weights(dataset: PolicyDataset, weights: str | np.ndarray | None) -> np.ndarray | None:
-    """Renvoie le vecteur de poids (None = poids égaux ; ``"exposure"`` = ``admi_risk_exposure``)."""
+    """Renvoie le vecteur de poids (`None` pour des poids égaux, `"exposure"` pour `admi_risk_exposure`)."""
     if weights is None:
         return None
     if isinstance(weights, str):
@@ -152,9 +147,8 @@ def _resolve_weights(dataset: PolicyDataset, weights: str | np.ndarray | None) -
         raise ValueError("weights must be a finite, non-negative vector of length dataset.size().")
     return w
 
-
 def _weighted_ranks(x: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """Rangs pondérés moyens : poids cumulé avant le groupe d'ex aequo + moitié du groupe."""
+    """Calcule les rangs pondérés moyens en attribuant le milieu du poids cumulé aux ex aequo."""
     order = np.argsort(x, kind="mergesort")
     xs, ws = x[order], w[order]
     _, start = np.unique(xs, return_index=True)
@@ -166,13 +160,11 @@ def _weighted_ranks(x: np.ndarray, w: np.ndarray) -> np.ndarray:
     out[order] = ranks_sorted
     return out
 
-
 def _freeze_array(arr: np.ndarray) -> np.ndarray:
     """Renvoie une copie en lecture seule du tableau flottant."""
     out = np.array(arr, dtype=np.float64, copy=True)
     out.flags.writeable = False
     return out
-
 
 def compute_correlation_matrix(
     dataset: PolicyDataset,
@@ -186,14 +178,14 @@ def compute_correlation_matrix(
     Args:
         dataset: Jeu de données non vide.
         columns: Noms des colonnes numériques à analyser (par défaut toutes les variables numériques).
-        method: Méthode de corrélation, ``"pearson"`` ou ``"spearman"``.
-        weights: Pondération (None, ``"exposure"`` ou tableau de poids explicite).
+        method: Méthode de corrélation, `"pearson"` ou `"spearman"`.
+        weights: Pondération (`None`, `"exposure"` ou tableau de poids explicite).
 
     Returns:
-        Objet CorrelationMatrixResult contenant la matrice symétrique de corrélation.
+        Objet `CorrelationMatrixResult` contenant la matrice symétrique de corrélation.
 
     Raises:
-        TypeError: Si ``dataset``, ``columns`` ou ``method`` n'a pas le type attendu.
+        TypeError: Si `dataset`, `columns` ou `method` n'a pas le type attendu.
         EmptyDatasetError: Si le jeu de données est vide.
         ValueError: Si la méthode ou la liste de colonnes est invalide.
         KeyError: Si une colonne demandée n'existe pas dans le jeu de données.
@@ -212,7 +204,7 @@ def compute_correlation_matrix(
     col_names = _validate_col_names(target_cols, "columns")
 
     for name in col_names:
-        arr = dataset.column_array(name)  # lève KeyError si la colonne est inconnue
+        arr = dataset.column_array(name)
         if arr.dtype.kind == "U":
             raise ValueError(f"Column {name!r} is categorical/string and cannot be used for {method_norm} correlation.")
 
@@ -255,7 +247,6 @@ def compute_correlation_matrix(
     assert res._rep_ok()
     return res
 
-
 def compute_pearson_matrix(
     dataset: PolicyDataset,
     numerical_cols: Sequence[str] | None = None,
@@ -263,10 +254,19 @@ def compute_pearson_matrix(
     columns: Sequence[str] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
-    """Calcule la matrice de corrélation linéaire de Pearson sur les colonnes numériques."""
+    """Calcule la matrice de corrélation linéaire de Pearson sur les colonnes numériques.
+
+    Args:
+        dataset: Jeu de données non vide.
+        numerical_cols: Noms des colonnes numériques à analyser (optionnel).
+        columns: Alias optionnel pour `numerical_cols`.
+        weights: Pondération (`None`, `"exposure"` ou tableau de poids explicite).
+
+    Returns:
+        Objet `CorrelationMatrixResult` contenant la matrice symétrique de Pearson.
+    """
     target_cols = columns if columns is not None else numerical_cols
     return compute_correlation_matrix(dataset, columns=target_cols, method="pearson", weights=weights)
-
 
 def compute_spearman_matrix(
     dataset: PolicyDataset,
@@ -275,10 +275,19 @@ def compute_spearman_matrix(
     columns: Sequence[str] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
-    """Calcule la matrice de corrélation des rangs de Spearman sur les colonnes numériques."""
+    """Calcule la matrice de corrélation des rangs de Spearman sur les colonnes numériques.
+
+    Args:
+        dataset: Jeu de données non vide.
+        numerical_cols: Noms des colonnes numériques à analyser (optionnel).
+        columns: Alias optionnel pour `numerical_cols`.
+        weights: Pondération (`None`, `"exposure"` ou tableau de poids explicite).
+
+    Returns:
+        Objet `CorrelationMatrixResult` contenant la matrice symétrique de Spearman.
+    """
     target_cols = columns if columns is not None else numerical_cols
     return compute_correlation_matrix(dataset, columns=target_cols, method="spearman", weights=weights)
-
 
 def _discretize_column_for_cramers_v(
     arr: np.ndarray,
@@ -286,7 +295,7 @@ def _discretize_column_for_cramers_v(
     n_bins: int,
     explicit_edges: Sequence[float] | None = None,
 ) -> np.ndarray:
-    """Convertit une colonne en codes entiers (>= 0, ou -1 si NaN) pour la table de contingence du V de Cramér."""
+    """Convertit une colonne en codes entiers (>= 0, ou -1 si NaN) pour le calcul du V de Cramér."""
     if explicit_edges is not None:
         if isinstance(explicit_edges, (str, bytes)) or not isinstance(explicit_edges, Sequence):
             raise TypeError(f"Bin edges for {col_name!r} must be a sequence of floats.")
@@ -325,7 +334,7 @@ def _discretize_column_for_cramers_v(
             codes[~nan_mask] = inv.astype(np.int64)
         return codes
 
-    # Colonne numérique continue -> discrétisation automatique par quantiles en n_bins classes
+    # Discrétisation automatique par quantiles pour les colonnes numériques continues
     f_arr = arr.astype(np.float64)
     nan_mask = np.isnan(f_arr)
     valid = f_arr[~nan_mask]
@@ -341,19 +350,12 @@ def _discretize_column_for_cramers_v(
         codes[~nan_mask] = np.digitize(valid, bins=internal_edges, right=True)
     return codes
 
-
 def _pairwise_cramers_v(
     codes_a: np.ndarray,
     codes_b: np.ndarray,
     weights: np.ndarray | None = None,
 ) -> float:
-    """Calcule le V de Cramér corrigé (Bergsma) dans [0, 1], éventuellement pondéré.
-
-    Lorsque ``weights`` est fourni, la table de contingence agrège les poids et la correction
-    de biais utilise la taille d'échantillon effective de Kish ``n_eff = (sum w)^2 / sum(w^2)``,
-    ce qui rend l'estimateur invariant au changement d'échelle des poids et exact si les poids
-    sont uniformes.
-    """
+    """Calcule le V de Cramér corrigé du biais dans [0, 1], avec pondération optionnelle."""
     valid = (codes_a >= 0) & (codes_b >= 0)
     if weights is not None:
         valid = valid & (weights > 0.0)
@@ -381,6 +383,7 @@ def _pairwise_cramers_v(
         if total_w <= 0.0 or w_sq_sum <= 0.0:
             return 0.0
         np.add.at(obs, (a_idx, b_idx), w)
+        # Taille d'échantillon effective invariante au changement d'échelle des poids
         n_eff = (total_w * total_w) / w_sq_sum
         if n_eff <= 1.0:
             return 0.0
@@ -404,7 +407,6 @@ def _pairwise_cramers_v(
     v = float(np.sqrt(phi2_raw / denom))
     return float(np.clip(v, 0.0, 1.0))
 
-
 def compute_cramers_v_matrix(
     dataset: PolicyDataset,
     categorical_cols: Sequence[str] | None = None,
@@ -416,25 +418,25 @@ def compute_cramers_v_matrix(
     extra_arrays: Mapping[str, np.ndarray] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> CorrelationMatrixResult:
-    """Calcule la matrice d'association du V de Cramér (dans [0, 1]).
+    """Calcule la matrice d'association du V de Cramér dans [0, 1].
 
     Args:
         dataset: Jeu de données non vide.
         categorical_cols: Noms des colonnes catégorielles ou numériques à inclure (optionnel).
         discretized_num_cols: Bornes de discrétisation explicites par colonne, ou nombre de classes.
-        include_discretized_numeric: Si True, ajoute les variables continues discrétisées en quantiles.
+        include_discretized_numeric: Si `True`, ajoute les variables continues discrétisées en quantiles.
         n_bins: Nombre de classes quantiles pour les variables numériques (>= 2).
-        columns: Alias optionnel pour ``categorical_cols``.
-        extra_arrays: Colonnes calculées hors du jeu de données (ex. indicatrices ``flg_*``).
-        weights: Pondération (None, ``"exposure"`` ou tableau de poids explicite).
+        columns: Alias optionnel pour `categorical_cols`.
+        extra_arrays: Colonnes calculées hors du jeu de données (ex. indicatrices `flg_*`).
+        weights: Pondération (`None`, `"exposure"` ou tableau de poids explicite).
 
     Returns:
-        Objet CorrelationMatrixResult contenant les coefficients V de Cramér dans [0.0, 1.0].
+        Objet `CorrelationMatrixResult` contenant les coefficients V de Cramér dans [0.0, 1.0].
 
     Raises:
-        TypeError: Si ``dataset``, ``include_discretized_numeric`` ou ``n_bins`` n'a pas le bon type.
+        TypeError: Si `dataset`, `include_discretized_numeric` ou `n_bins` n'a pas le bon type.
         EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si la liste de colonnes fournie est vide, contient des doublons ou si ``n_bins < 2``.
+        ValueError: Si la liste de colonnes fournie est vide, contient des doublons ou si `n_bins < 2`.
         KeyError: Si une colonne demandée est absente du jeu de données.
     """
     if not isinstance(dataset, PolicyDataset):
@@ -474,7 +476,7 @@ def compute_cramers_v_matrix(
     col_names = _validate_col_names(all_cols_seq, "columns")
 
     for name in col_names:
-        dataset.column_array(name)  # lève KeyError si la colonne est inconnue
+        dataset.column_array(name)  # Vérifie l'existence de la colonne avant filtrage
 
     col_names = _filter_non_degenerate(dataset, col_names)
     w_all = _resolve_weights(dataset, weights)
@@ -504,7 +506,7 @@ def compute_cramers_v_matrix(
             miss_x = np.isin(np.char.strip(tokens), ["", "NA", "NaN", "nan", "null", "NULL", "N/A"])
             valid_tok = tokens[~miss_x]
             if np.unique(valid_tok).size <= 1:
-                continue  # colonne constante : aucune association mesurable
+                continue  # Colonne constante : aucune association mesurable
             codes_x = np.full(arr_x.size, -1, dtype=np.int64)
             codes_x[~miss_x] = np.unique(valid_tok, return_inverse=True)[1].astype(np.int64)
         names_all.append(extra_name)
@@ -523,7 +525,6 @@ def compute_cramers_v_matrix(
     assert res._rep_ok()
     return res
 
-
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     """Calcule la médiane pondérée d'un vecteur 1D."""
     if values.size == 0:
@@ -539,7 +540,6 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     idx = min(max(idx, 0), values.size - 1)
     return float(v_sorted[idx])
 
-
 def compute_pca_diagnostics(
     dataset: PolicyDataset,
     numerical_cols: Sequence[str] | None = None,
@@ -548,7 +548,25 @@ def compute_pca_diagnostics(
     columns: Sequence[str] | None = None,
     weights: str | np.ndarray | None = None,
 ) -> Mapping[str, np.ndarray]:
-    """Réalise une Analyse en Composantes Principales (ACP) normée sur les variables numériques."""
+    """Réalise une Analyse en Composantes Principales (ACP) normée sur les variables numériques.
+
+    Args:
+        dataset: Jeu de données non vide.
+        numerical_cols: Noms des colonnes numériques à analyser (par défaut `DEFAULT_PCA_FEATURES`).
+        n_components: Nombre de composantes principales à retenir (toutes par défaut).
+        columns: Alias optionnel pour `numerical_cols`.
+        weights: Pondération (`None`, `"exposure"` ou tableau de poids explicite).
+
+    Returns:
+        Mapping en lecture seule contenant `eigenvalues`, `explained_variance_ratio`,
+        `cumulative_variance_ratio`, `loadings`, `cos2` et `condition_indices`.
+
+    Raises:
+        TypeError: Si `dataset`, `numerical_cols` ou `n_components` n'a pas le type attendu.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `n_components` est hors bornes ou si une colonne est textuelle ou invalide.
+        KeyError: Si une colonne demandée est absente du jeu de données.
+    """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if n_components is not None and (isinstance(n_components, bool) or not isinstance(n_components, int)):
@@ -561,7 +579,7 @@ def compute_pca_diagnostics(
     col_names = _validate_col_names(target_cols, "numerical_cols")
 
     for name in col_names:
-        arr = dataset.column_array(name)  # lève KeyError si la colonne est inconnue
+        arr = dataset.column_array(name)
         if arr.dtype.kind == "U":
             raise ValueError(f"Column {name!r} is string-typed and cannot be standardized for PCA.")
 
@@ -634,14 +652,27 @@ def compute_pca_diagnostics(
         }
     )
 
-
 def audit_driver_age_by_year(
     dataset: PolicyDataset,
     *,
     min_age: int = 18,
     max_age: int = 80,
 ) -> Mapping[int, Mapping[str, float | int]]:
-    """Réalise un audit de l'âge des conducteurs (principal et additionnel) par année d'exercice."""
+    """Audite la distribution d'âge des conducteurs principal et additionnel par exercice.
+
+    Args:
+        dataset: Jeu de données non vide.
+        min_age: Borne inférieure d'âge de référence (par défaut 18).
+        max_age: Borne supérieure d'âge de référence (par défaut 80).
+
+    Returns:
+        Mapping en lecture seule indexé par exercice contenant les statistiques d'âge et de valeurs hors bornes.
+
+    Raises:
+        TypeError: Si `dataset`, `min_age` ou `max_age` n'a pas le type attendu.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `min_age > max_age`.
+    """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:

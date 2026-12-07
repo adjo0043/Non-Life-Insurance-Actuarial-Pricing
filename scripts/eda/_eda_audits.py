@@ -1,4 +1,4 @@
-"""Chargement via PolicyDataset, contrôles d'intégrité et audits statistiques de l'EDA."""
+"""Chargement via `PolicyDataset`, contrôles d'intégrité et audits statistiques de l'EDA."""
 
 from __future__ import annotations
 
@@ -62,9 +62,16 @@ _TRAIN_GAME_NUMERIC_COLS: tuple[str, ...] = (
     "cont_seniority",
 )
 
-
 def build_dataframe_from_dataset(dataset: PolicyDataset) -> pd.DataFrame:
-    """Construit un DataFrame Pandas (toutes les colonnes et indicatrices) à partir d'un PolicyDataset validé."""
+    """Construit un DataFrame complet à partir d'un `PolicyDataset` validé.
+
+    Args:
+        dataset: Portefeuille de polices validé.
+
+    Returns:
+        DataFrame contenant toutes les colonnes du portefeuille ainsi que les
+        indicatrices d'écrêtement et de valeurs manquantes.
+    """
     if dataset.size() == 0:
         return pd.DataFrame()
     data: dict[str, np.ndarray] = {
@@ -78,9 +85,8 @@ def build_dataframe_from_dataset(dataset: PolicyDataset) -> pd.DataFrame:
         data[col_flg] = np.array(arr_flg, dtype=int)
     return pd.DataFrame(data)
 
-
 def _verify_csv_integrity(filepath: str, sep: str, train_ds: PolicyDataset, game_ds: PolicyDataset) -> None:
-    """Vérifie que la lecture par PolicyDataset n'altère ni l'exposition ni les cibles MD et BI de la base corrigée."""
+    """Vérifie que `PolicyDataset` préserve l'exposition et les cibles MD et BI du CSV."""
     checked = ("admi_risk_exposure", "claim_number_md", "claim_amount_md", "claim_number_bi", "claim_amount_bi")
     for col in checked:
         if not bool(np.all(np.isfinite(train_ds.column_array(col)))):
@@ -106,11 +112,19 @@ def _verify_csv_integrity(filepath: str, sep: str, train_ds: PolicyDataset, game
         f"(écart max = {max(gaps.values()):.2e}), cibles game 100 % manquantes."
     )
 
-
 def load_and_filter_train_data(
     filepath: str = "Data/sample_auto_ulb.csv",
 ) -> tuple[PolicyDataset, PolicyDataset, pd.DataFrame]:
-    """Charge le portefeuille via PolicyDataset, sépare train et game et vérifie l'intégrité."""
+    """Charge le portefeuille, sépare les jeux train et game et vérifie leur intégrité.
+
+    Args:
+        filepath: Chemin du fichier CSV source (relatif au dossier courant ou à la
+            racine du projet).
+
+    Returns:
+        Triplet `(train_ds, game_ds, df_train)` contenant les jeux train et game
+        validés ainsi que le DataFrame d'entraînement enrichi d'indicatrices.
+    """
     if not os.path.exists(filepath):
         candidate = _PROJECT_ROOT / filepath
         if not os.path.isabs(filepath) and candidate.exists():
@@ -141,9 +155,12 @@ def load_and_filter_train_data(
     print(f"[INFO] Cible unique sur 'train' : {train_ds.filter_positive_claims().size():,} polices sinistrées.")
     return train_ds, game_ds, build_dataframe_from_dataset(train_ds)
 
-
 def print_yearly_summary(train_ds: PolicyDataset) -> None:
-    """Affiche le tableau récapitulatif annuel (2021-2024) présentant MD, BI et Total (MD + BI)."""
+    """Affiche le tableau récapitulatif annuel des sinistres MD, BI et totaux.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+    """
     sep_line = "=" * 134
     sub_line = "-" * 134
     print("\n" + sep_line)
@@ -202,16 +219,24 @@ def print_yearly_summary(train_ds: PolicyDataset) -> None:
     )
     print(sep_line)
 
-
 def audit_train_vs_game(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 1a : Contrôle de dérive de covariables train vs game (années, quantiles, NA et bornes)."""
+    """Audite la dérive de distribution des covariables entre train et game.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+        game_ds: Jeu d'évaluation validé.
+
+    Returns:
+        Dictionnaire contenant le tableau de synthèse sous la clé
+        `train_vs_game_audit`.
+    """
     print(f"\n1. COMPARAISON STRUCTURELLE TRAIN (n = {train_ds.size():,}) VS GAME (n = {game_ds.size():,})")
     print("-" * 95)
 
     has_game = game_ds.size() > 0
     rows: list[dict[str, float | str]] = []
 
-    # 1. Répartition par exercice (détection d'un décalage temporel entre train et game)
+    # Détection d'un éventuel décalage temporel entre train et game.
     yr_tr = train_ds.column_array("admi_risk_year").astype(np.int64)
     yr_ga = game_ds.column_array("admi_risk_year").astype(np.int64) if has_game else np.array([], dtype=np.int64)
     all_years = sorted(set(yr_tr.tolist()) | set(yr_ga.tolist()))
@@ -222,7 +247,6 @@ def audit_train_vs_game(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict
         print(f"     - Exercice {yr} : train = {pct_tr:>6.2f}% | game = {pct_ga:>6.2f}% (écart = {pct_ga - pct_tr:+6.2f} pp)")
         rows.append({"section": "year_share_pct", "metric": str(yr), "train": pct_tr, "game": pct_ga, "diff_game_minus_train": pct_ga - pct_tr})
 
-    # 2. Quantiles et moyennes des covariables numériques clés
     print("   Distribution des variables numériques clés (moyenne | P10 / P50 / P90) :")
     for col in _TRAIN_GAME_NUMERIC_COLS:
         v_tr = np.asarray(train_ds.column_array(col), dtype=np.float64)
@@ -262,7 +286,6 @@ def audit_train_vs_game(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict
                 "diff_game_minus_train": val_ga - val_tr,
             })
 
-    # 3. Taux de valeurs manquantes, contrôle d'identité veh_years_claim_free == veh_age et paramètres d'imputation
     for col in ("veh_years_claim_free", "driv_y_age", "driv_y_add_flg"):
         na_tr = float(np.isnan(train_ds.column_array(col)).mean() * 100.0)
         na_ga = float(np.isnan(game_ds.column_array(col)).mean() * 100.0) if has_game else float("nan")
@@ -311,9 +334,13 @@ def audit_train_vs_game(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict
     )
     return {"train_vs_game_audit": pd.DataFrame(rows)}
 
-
 def audit_categories_and_time(train_ds: PolicyDataset, game_ds: PolicyDataset) -> None:
-    """Bloc 1b : Audit des modalités rares sur train, inédites sur game, veh_seats et croisement veh_type x veh_seats."""
+    """Audite les modalités rares ou inédites et le croisement `veh_type` × `veh_seats`.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+        game_ds: Jeu d'évaluation validé.
+    """
     print("\n   Audit des modalités catégorielles (train vs game) :")
     harmonizer_all = CategoryHarmonizer(min_exposure=0.0, min_count=1).fit(train_ds)
     harmonizer_rare = CategoryHarmonizer(min_exposure=RARE_LEVEL_MIN_EXPOSURE, min_count=1).fit(train_ds)
@@ -336,7 +363,6 @@ def audit_categories_and_time(train_ds: PolicyDataset, game_ds: PolicyDataset) -
     print("\n   Répartition détaillée de veh_seats :")
     _print_grouped_table(one_way_claims_table(train_ds, "veh_seats"))
 
-    # Croisement veh_type x veh_seats et inspection des nombres de places différents de 4 et 5
     df_seats = pd.DataFrame({
         "veh_type": np.asarray(train_ds.column_array("veh_type"), dtype=object),
         "veh_seats": np.asarray(train_ds.column_array("veh_seats"), dtype=np.int64),
@@ -384,9 +410,16 @@ def audit_categories_and_time(train_ds: PolicyDataset, game_ds: PolicyDataset) -
             f"puissance médiane = {car_1['veh_power'].median():,.0f} kW"
         )
 
-
 def audit_exposure(train_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 2 : Synthèse empirique du portefeuille et test de proportionnalité de l'offset d'exposition."""
+    """Calcule la synthèse empirique du portefeuille et teste l'offset d'exposition.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant le nombre maximal de sinistres (`max_claim_number`)
+        et le résultat de l'audit de proportionnalité (`exposure_audit`).
+    """
     counts = train_ds.column_array("claim_number").astype(np.int64)
     amounts = train_ds.column_array("claim_amount").astype(np.float64)
     exposures = train_ds.column_array("admi_risk_exposure").astype(np.float64)
@@ -412,9 +445,16 @@ def audit_exposure(train_ds: PolicyDataset) -> dict[str, object]:
     )
     return {"max_claim_number": max_n, "exposure_audit": audit}
 
-
 def audit_missingness_by_year(train_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 3 : Croisements exercice x indicatrices de collecte (confusion temporelle des valeurs manquantes)."""
+    """Croise l'exercice avec les indicatrices de valeurs manquantes et d'ajout de conducteur.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant les tableaux croisés `year_x_flg_missing_ycf` et
+        `year_x_driv_y_add_flg`.
+    """
     flg_ycf = np.asarray(extract_flg_missing_ycf(train_ds), dtype=np.int64)
     tab_ycf = claims_by_year_and_level(train_ds, "flg_missing_ycf", values=flg_ycf)
     tab_drv = claims_by_year_and_level(train_ds, "driv_y_add_flg")
@@ -424,9 +464,16 @@ def audit_missingness_by_year(train_ds: PolicyDataset) -> dict[str, object]:
     _print_grouped_table(tab_drv)
     return {"year_x_flg_missing_ycf": tab_ycf, "year_x_driv_y_add_flg": tab_drv}
 
-
 def audit_severity_index_and_scope(train_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 4 : Indice d'inflation attritionnelle des sévérités (plafonné au P95) et contrôle périmètre RC."""
+    """Calcule l'indice d'inflation attritionnelle des sévérités et vérifie le périmètre RC.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant l'indice d'inflation plafonné sous la clé
+        `inflation_index`.
+    """
     robust_index = severity_inflation_index(
         train_ds, base_year=REFERENCE_YEAR, cap_quantile=INFLATION_CAP_QUANTILE
     )
@@ -450,7 +497,6 @@ def audit_severity_index_and_scope(train_ds: PolicyDataset) -> dict[str, object]
     )
     return {"inflation_index": robust_index}
 
-
 def _censoring_row(label: str, costs: np.ndarray) -> dict[str, float | int | str]:
     """Résume la queue haute d'un vecteur de coûts : maximum, effectif au maximum et mode."""
     top = float(costs.max())
@@ -467,9 +513,8 @@ def _censoring_row(label: str, costs: np.ndarray) -> dict[str, float | int | str
         "n_valeur_la_plus_frequente": int(counts[mode]),
     }
 
-
 def _audit_amount_censoring(train_ds: PolicyDataset) -> pd.DataFrame:
-    """Cherche une accumulation de coûts au maximum observé, signe d'un écrêtement des montants (MD et BI)."""
+    """Détecte une accumulation de coûts au maximum observé, signe d'un écrêtement MD ou BI."""
     rows: list[dict[str, float | int | str]] = []
     for label, peril in (("dommages matériels", "md"), ("dommages corporels", "bi")):
         n = train_ds.column_array(f"claim_number_{peril}")
@@ -479,9 +524,16 @@ def _audit_amount_censoring(train_ds: PolicyDataset) -> pd.DataFrame:
             rows.append(_censoring_row(label, c[hit] / n[hit]))
     return pd.DataFrame(rows)
 
-
 def audit_vehicle_quantiles(train_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 5a : quantiles extrêmes [0,5 % ; 99,5 %] des variables véhicule (bornes de QuantileClipper)."""
+    """Calcule les quantiles extrêmes [0,5 % ; 99,5 %] des variables véhicule.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant le tableau récapitulatif (`vehicle_outliers`) et
+        les bornes correspondantes (`vehicle_bounds`) utilisées pour l'écrêtement.
+    """
     print("\n5. VALEURS ABERRANTES : QUANTILES EXTRÊMES ET RÈGLES DE COHÉRENCE")
     print("-" * 95)
     rows: list[dict[str, float | int | str]] = []
@@ -498,9 +550,8 @@ def audit_vehicle_quantiles(train_ds: PolicyDataset) -> dict[str, object]:
         print(f"   - {col:<12} : Q0,5 % = {q005:>9,.1f} | Q99,5 % = {q995:>9,.1f} | sous/au-dessus : {n_low}/{n_high}")
     return {"vehicle_outliers": pd.DataFrame(rows), "vehicle_bounds": bounds}
 
-
 def _consistency_rules(ds: PolicyDataset) -> list[tuple[str, str, str, np.ndarray]]:
-    """Règles de cohérence entre variables d'une police : (code, statut, description, masque)."""
+    """Évalue les règles de cohérence entre variables d'une police et renvoie leurs masques."""
     col = lambda name: np.asarray(ds.column_array(name), dtype=np.float64)  # noqa: E731
     power, weight, seats = col("veh_power"), col("veh_weight"), col("veh_seats")
     m_age, y_age = col("driv_m_age"), col("driv_y_age")
@@ -536,13 +587,16 @@ def _consistency_rules(ds: PolicyDataset) -> list[tuple[str, str, str, np.ndarra
                           unit < MICRO_CLAIM_EUR))
     return rules
 
-
 def audit_record_consistency(train_ds: PolicyDataset, game_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 5b : incohérences logiques entre variables d'une même police (train et game).
+    """Audite les incohérences logiques entre variables d'une même police sur train et game.
 
-    Statut « incohérent » : combinaison impossible (donnée manquante ou erronée). Statut « à vérifier » :
-    combinaison rare mais plausible. Le traitement (projection sur quantile, conversion en NA,
-    indicatrice) reste un choix de modélisation.
+    Args:
+        train_ds: Jeu d'entraînement validé.
+        game_ds: Jeu d'évaluation validé.
+
+    Returns:
+        Dictionnaire contenant le tableau de synthèse par règle (statut
+        « incohérent » ou « à vérifier ») sous la clé `record_consistency`.
     """
     train_rules = _consistency_rules(train_ds)
     game_counts = {code: int(mask.sum()) for code, _, _, mask in _consistency_rules(game_ds)} if game_ds.size() else {}
@@ -553,7 +607,6 @@ def audit_record_consistency(train_ds: PolicyDataset, game_ds: PolicyDataset) ->
         rows.append({"regle": code, "statut": status, "description": label, "n_train": n_tr, "n_game": n_ga})
         print(f"   {code:<5} | {status:<10} | {n_tr:>6,} | {n_ga:>5,} | {label}")
 
-    # Détail des puissances nulles : profil des véhicules concernés
     for name, ds in (("train", train_ds), ("game", game_ds)):
         if ds.size() == 0:
             continue
@@ -566,16 +619,20 @@ def audit_record_consistency(train_ds: PolicyDataset, game_ds: PolicyDataset) ->
             )
     return {"record_consistency": pd.DataFrame(rows)}
 
-
 _GEO_AUX_COLUMNS: tuple[str, ...] = (
     "geo_region_fr", "geo_province_fr", "geo_munty_fr", "geo_postcode_lng", "geo_postcode_lat",
 )
 
-
 def load_aligned_geo_columns(filepath: str, dataset: PolicyDataset) -> pd.DataFrame | None:
-    """Lit les colonnes géographiques auxiliaires du CSV, alignées sur l'ordre des polices de ``dataset``.
+    """Lit les colonnes géographiques auxiliaires du CSV alignées sur `dataset`.
 
-    Ces colonnes ne sont pas portées par ``PolicyDataset``. Renvoie None si elles sont absentes du CSV.
+    Args:
+        filepath: Chemin du fichier CSV source.
+        dataset: Jeu de polices définissant l'ordre et le périmètre d'alignement.
+
+    Returns:
+        DataFrame des colonnes géographiques alignées sur les identifiants de
+        `dataset`, ou `None` si ces colonnes sont absentes du CSV.
     """
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         header_line = f.readline().lstrip("\ufeff")
@@ -592,12 +649,16 @@ def load_aligned_geo_columns(filepath: str, dataset: PolicyDataset) -> pd.DataFr
     )
     return aligned
 
-
 def audit_geographic_cardinalities(geo: pd.DataFrame | None, train_ds: PolicyDataset) -> dict[str, object]:
-    """Bloc 6 : cardinalités et emboîtement effectif des variables géographiques (train).
+    """Audite les cardinalités et l'emboîtement hiérarchique des variables géographiques.
 
-    Pour chaque couple (variable fine -> variable large), compte les modalités de la variable fine
-    qui se répartissent sur plusieurs modalités de la variable large (0 = emboîtement strict).
+    Args:
+        geo: Colonnes géographiques auxiliaires alignées sur `train_ds`, ou `None`.
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant le tableau d'emboîtement (`geo_hierarchy`), ou un
+        dictionnaire vide si `geo` vaut `None`.
     """
     print("\n6. STRUCTURE DES VARIABLES GÉOGRAPHIQUES (TRAIN)")
     print("-" * 95)
@@ -640,13 +701,19 @@ def audit_geographic_cardinalities(geo: pd.DataFrame | None, train_ds: PolicyDat
         print(f"   - {fine} -> {coarse} : {verdict}")
     return {"geo_hierarchy": pd.DataFrame(rows)}
 
-
-# Regroupement de l'âge du conducteur principal pour l'analyse de la fréquence corporelle (bornes [a, b))
+# Bornes [a, b) d'âge du conducteur principal pour l'analyse de fréquence corporelle.
 BI_DRIVER_AGE_EDGES: tuple[float, ...] = (16.0, 30.0, 50.0, 60.0, 120.0)
 
-
 def audit_bi_frequency(train_ds: PolicyDataset, geo: pd.DataFrame | None) -> list[GroupedClaimsTable]:
-    """Bloc 7 : fréquence RC corporelle (péril BI) selon des regroupements grossiers des variables tarifaires."""
+    """Analyse la fréquence RC corporelle par regroupements grossiers des variables tarifaires.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+        geo: Colonnes géographiques auxiliaires alignées sur `train_ds`, ou `None`.
+
+    Returns:
+        Liste des tableaux de sinistralité corporelle par variable.
+    """
     bi = train_ds.for_peril("bi")
     tables = [
         one_way_claims_table(bi, "driv_m_age", bin_edges=BI_DRIVER_AGE_EDGES),
@@ -664,12 +731,19 @@ def audit_bi_frequency(train_ds: PolicyDataset, geo: pd.DataFrame | None) -> lis
         _print_grouped_table(tab)
     return tables
 
-
 def print_complementary_eda_diagnostics(
     train_ds: PolicyDataset,
     game_ds: PolicyDataset,
 ) -> dict[str, object]:
-    """Calcule et affiche les blocs de diagnostics EDA."""
+    """Exécute et affiche l'ensemble des diagnostics statistiques complémentaires de l'EDA.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+        game_ds: Jeu d'évaluation validé.
+
+    Returns:
+        Dictionnaire agrégeant les résultats et tableaux produits par chaque audit.
+    """
     results: dict[str, object] = {}
     results.update(audit_train_vs_game(train_ds, game_ds))
     audit_categories_and_time(train_ds, game_ds)
@@ -680,7 +754,6 @@ def print_complementary_eda_diagnostics(
     results.update(audit_record_consistency(train_ds, game_ds))
     return results
 
-
 def audit_one_way(
     train_ds: PolicyDataset,
     *,
@@ -688,7 +761,18 @@ def audit_one_way(
     severity_index: dict[int, float] | None = None,
     clipped_ds: PolicyDataset | None = None,
 ) -> list[GroupedClaimsTable]:
-    """Analyses univariées sur variables véhicule écrêtées aux quantiles [0,5 % ; 99,5 %]."""
+    """Produit les tableaux univariés sur variables véhicule écrêtées et indicatrices.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+        variables: Couples `(colonne, est_continue)` à analyser.
+        severity_index: Indice d'inflation annuel appliqué aux montants, ou `None`.
+        clipped_ds: Jeu déjà écrêté par `QuantileClipper`, calculé si `None`.
+
+    Returns:
+        Liste des tableaux univariés pour les variables demandées et les
+        indicatrices d'écrêtement ou de valeurs manquantes.
+    """
     ds_use = clipped_ds if clipped_ds is not None else QuantileClipper().fit(train_ds).transform_dataset(train_ds)
     tables: list[GroupedClaimsTable] = []
     for col, continuous in variables:

@@ -1,8 +1,4 @@
-"""Vérification de bout en bout du package actuarial_pricing sur un échantillon du portefeuille.
-
-Usage :
-    python scripts/verify_architecture.py
-"""
+"""Vérification de bout en bout du package `actuarial_pricing` sur un échantillon du portefeuille."""
 
 from __future__ import annotations
 
@@ -38,25 +34,24 @@ from actuarial_pricing.pricing import TechnicalTariffEngine  # noqa: E402
 DEFAULT_CSV_PATH = _PROJECT_ROOT / "Data" / "sample_auto_ulb.csv"
 DEFAULT_SAMPLE_ROWS = 1_000
 
-
 def load_sample_dataset(
     csv_path: Path = DEFAULT_CSV_PATH,
     max_rows: int = DEFAULT_SAMPLE_ROWS,
 ) -> PolicyDataset:
-    """Charge jusqu'à ``max_rows`` lignes depuis ``csv_path`` dans un ``PolicyDataset``.
+    """Charge un échantillon stratifié d'au plus `max_rows` lignes dans un `PolicyDataset`.
 
-    Comme la base place d'abord les polices ``train`` sans sinistre,
-    puis les polices ``train`` sinistrées et enfin les polices ``game``, cette
-    fonction prélève les premières lignes ainsi qu'un petit échantillon de lignes
-    avec sinistres et de lignes ``game`` pour permettre l'ajustement complet
-    sur un échantillon réduit de 1 000 lignes.
+    Prélève les premières lignes ainsi que des polices `train` sinistrées et des polices
+    `game` afin de permettre une vérification complète sur un extrait réduit.
 
     Args:
-        csv_path: Chemin vers le fichier CSV.
+        csv_path: Chemin vers le fichier CSV source.
         max_rows: Nombre maximal de lignes à charger (au moins 10).
 
     Returns:
-        Un ``PolicyDataset`` validé contenant au plus ``max_rows`` lignes.
+        Instance `PolicyDataset` validée contenant au plus `max_rows` lignes.
+
+    Raises:
+        RuntimeError: Si le fichier CSV est vide.
     """
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         first_line = fh.readline().lstrip("\ufeff")
@@ -107,12 +102,16 @@ def load_sample_dataset(
         writer.writerows(selected_rows)
         return PolicyDataset.from_csv_text(buf.getvalue(), delimiter=sep)
 
-
 def ensure_train_and_game_splits(
     dataset: PolicyDataset,
 ) -> tuple[PolicyDataset, PolicyDataset]:
-    """Sépare ``dataset`` en ``(train_ds, game_ds)`` et crée un sous-ensemble
-    ``game`` synthétique si toutes les lignes chargées appartiennent à ``train``.
+    """Sépare `dataset` en `(train_ds, game_ds)` en garantissant la présence de `game` et d'un sinistre.
+
+    Args:
+        dataset: Jeu de données à découper.
+
+    Returns:
+        Tuple `(train_ds, game_ds)` prêt pour l'ajustement et la prédiction.
     """
     train_ds, game_ds = dataset.split_by_purpose()
     if game_ds.size() == 0:
@@ -129,7 +128,7 @@ def ensure_train_and_game_splits(
         ]
         game_ds = PolicyDataset(synthetic_game_records)
 
-    # Garantit au moins un sinistre positif si l'extrait fourni n'en contient aucun
+    # Garantit au moins un sinistre positif si l'extrait fourni n'en contient aucun.
     if train_ds.filter_positive_claims().size() == 0:
         records = list(train_ds)
         records[0] = dataclasses.replace(
@@ -140,24 +139,28 @@ def ensure_train_and_game_splits(
 
     return train_ds, game_ds
 
-
 def run_verification(csv_path: Path = DEFAULT_CSV_PATH, max_rows: int = DEFAULT_SAMPLE_ROWS) -> TechnicalTariffEngine:
-    """Exécute les 5 étapes de vérification et affiche un résumé dans le terminal."""
+    """Exécute la vérification de bout en bout du pipeline et affiche un résumé dans le terminal.
+
+    Args:
+        csv_path: Chemin vers le fichier CSV du portefeuille.
+        max_rows: Nombre maximal de lignes chargées pour la vérification.
+
+    Returns:
+        Moteur `TechnicalTariffEngine` ajusté et validé.
+    """
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    # Étape 1 : Chargement de 1 000 lignes de Data/sample_auto_ulb.csv et détection des colonnes dégénérées
     dataset = load_sample_dataset(csv_path=csv_path, max_rows=max_rows)
     assert dataset._rep_ok(), "Échec de l'étape 1 : PolicyDataset._rep_ok() a retourné False"
 
-    # Inspection d'une tranche initiale de 2021 où veh_years_claim_free, driv_y_age et driv_y_add_flg valent 0/NA
+    # Vérifie la détection de colonnes constantes sur la tranche initiale de l'échantillon.
     leading_slice = dataset.subset_by_indices(range(min(500, dataset.size())))
     detected_degenerate = sorted(leading_slice.degenerate_columns())
 
-    # Étape 2 : Séparation en train_ds et game_ds
     train_ds, game_ds = ensure_train_and_game_splits(dataset)
     assert train_ds._rep_ok() and game_ds._rep_ok(), "Échec de l'étape 2 : sous-ensembles invalides"
 
-    # Étape 3 : Ajustement de DriverAgeCapper(18, 80) et CategoryHarmonizer() sur train_ds
     age_capper = DriverAgeCapper(min_age=18, max_age=80).fit(train_ds)
     assert age_capper.is_fitted and age_capper._rep_ok(), "Échec de l'étape 3 : DriverAgeCapper invalide"
     train_capped = age_capper.transform_dataset(train_ds)
@@ -168,7 +171,6 @@ def run_verification(csv_path: Path = DEFAULT_CSV_PATH, max_rows: int = DEFAULT_
     game_transformed = harmonizer.transform_dataset(age_capper.transform_dataset(game_ds))
     assert train_transformed._rep_ok() and game_transformed._rep_ok()
 
-    # Étape 4 : Ajustement des modèles de référence de fréquence et de sévérité
     phase = ModelingPhase.PHASE_1_DRIVER_VEHICLE
     freq_model = BaselineExposureFrequencyModel(phase).fit(train_transformed)
     sev_model = BaselineMeanSeverityModel(phase).fit(train_transformed)
@@ -176,7 +178,6 @@ def run_verification(csv_path: Path = DEFAULT_CSV_PATH, max_rows: int = DEFAULT_
     for model in (freq_model, sev_model):
         assert model.is_fitted and model._rep_ok(), f"Échec de l'étape 4 : {model!r} invalide"
 
-    # Étape 5 : Création du moteur de tarification et prédiction sur train et game
     engine = TechnicalTariffEngine(
         freq_model=freq_model,
         sev_model=sev_model,
@@ -224,7 +225,6 @@ def run_verification(csv_path: Path = DEFAULT_CSV_PATH, max_rows: int = DEFAULT_
     print("=" * 72)
 
     return engine
-
 
 if __name__ == "__main__":
     run_verification()

@@ -30,28 +30,18 @@ _DISTRIBUTIONS: Final[frozenset[str]] = frozenset({"gamma", "lognormal"})
 _GEO_GRANULARITIES: Final[frozenset[str]] = frozenset({"region", "province", "postcode"})
 _CONTINUOUS_FORMS: Final[frozenset[str]] = frozenset({"lin", "log", "quad"})
 
-
 def _is_int(x: object, minimum: int = 1) -> bool:
+    """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
+    """Vérifie que `x` est un réel fini compris dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and x <= high
 
-
 class GammaGLMSeverityModel(SeverityModel):
-    """GLM Gamma (ou Log-Normal, Slide 14) à lien logarithmique pour le coût moyen par sinistre.
-
-    Modélise le coût unitaire ``claim_amount / claim_number`` sur les polices sinistrées
-    (``claim_number >= 1``), pondéré par ``claim_number``, avec :
-    - contrôle temporel d'inflation par ``admi_risk_year`` lorsque ``include_risk_year=True`` ;
-    - encodage catégoriel propre de la géographie belge (``region``, ``province`` ou ``postcode``)
-      et regroupement des modalités rares dans la référence ;
-    - prise en compte cohérente de l'offset séquentiel ``base_model`` et du ratio ``model_value_ratio`` ;
-    - régularisation L2/Elastic-Net (``alpha``, ``l1_ratio``) et équilibre global exact en euros.
-    """
+    """Modèle linéaire généralisé (GLM) Gamma ou Log-Normal à lien logarithmique pour la sévérité."""
 
     distribution: ClassVar[str] = "gamma"
     link_function: ClassVar[str] = "log"
@@ -77,6 +67,30 @@ class GammaGLMSeverityModel(SeverityModel):
         model_value_ratio: bool = False,
         min_severity_floor: float = 0.0,
     ) -> None:
+        """Initialise un modèle GLM de sévérité non ajusté.
+
+        Args:
+            phase: Phase de modélisation du tarif.
+            features: Variables explicatives retenues.
+            alpha: Intensité de la régularisation (>= 0.0).
+            l1_ratio: Poids de la pénalité L1 dans l'Elastic-Net, entre 0.0 et 1.0.
+            max_iter: Nombre maximal d'itérations d'optimisation (>= 1).
+            tol: Tolérance de convergence (> 0.0).
+            distribution_family: Famille de distribution (`'gamma'` ou `'lognormal'`).
+            geo_granularity: Granularité géographique (`'region'`, `'province'` ou `'postcode'`).
+            min_level_claims: Nombre minimal de sinistres pour conserver une modalité.
+            continuous_forms: Transformation par variable continue (`'lin'`, `'log'` ou `'quad'`).
+            winsorize_quantile: Quantile supérieur d'écrêtage de la cible lors de l'ajustement, ou None.
+            recalibrate_balance: Recalibre les prédictions pour assurer l'équilibre global en euros si True.
+            include_risk_year: Inclut `admi_risk_year` comme contrôle temporel si True.
+            reference_prediction_year: Année de référence utilisée en prédiction hors apprentissage.
+            base_model: Modèle d'une phase précédente utilisé en offset.
+            model_value_ratio: Modélise le ratio `severite / veh_value` si True.
+            min_severity_floor: Plancher minimal appliqué aux prédictions de sévérité.
+
+        Raises:
+            ValueError: Si un hyperparamètre est invalide.
+        """
         super().__init__(
             phase,
             features,
@@ -97,7 +111,7 @@ class GammaGLMSeverityModel(SeverityModel):
         self._winsorize_quantile = winsorize_quantile
         self._recalibrate_balance = recalibrate_balance
 
-        # Champs appris par fit() via _fitted_copy(...)
+        # Attributs renseignés uniquement via _fitted_copy pour préserver l'immuabilité
         self._design: Optional[SeverityDesign] = None
         self._fit_result: Optional[GammaFitResult] = None
         self._euro_balance_factor: float = 1.0
@@ -110,15 +124,16 @@ class GammaGLMSeverityModel(SeverityModel):
 
     @property
     def distribution_family(self) -> str:
-        """Famille de distribution modélisée (``'gamma'`` ou ``'lognormal'``)."""
+        """Famille de distribution modélisée (`'gamma'` ou `'lognormal'`)."""
         return self._distribution_family
 
     @property
     def geo_granularity(self) -> str:
-        """Granularité géographique appliquée à ``geo_postcode_2digits``."""
+        """Granularité géographique appliquée à `geo_postcode_2digits`."""
         return self._geo_granularity
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres spécifiques au GLM."""
         return {
             "alpha": self._alpha,
             "l1_ratio": self._l1_ratio,
@@ -133,6 +148,7 @@ class GammaGLMSeverityModel(SeverityModel):
         }
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste le GLM sur les polices sinistrées pondérées par `claim_number`."""
         y_raw_target = np.asarray(self._observed_target(prepared_dataset), dtype=np.float64)
         weights = np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64)
         offset = np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64)
@@ -194,6 +210,7 @@ class GammaGLMSeverityModel(SeverityModel):
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit le coût moyen par sinistre pour chaque police."""
         if self._design is None or self._fit_result is None:
             raise UnfittedModelError("GammaGLMSeverityModel must be fitted before predict()")
         eff_years = self._effective_risk_years(dataset, fitting=False)
@@ -206,7 +223,14 @@ class GammaGLMSeverityModel(SeverityModel):
         return np.maximum(preds, 1e-6)
 
     def coefficient_table(self) -> pd.DataFrame:
-        """Tableau des coefficients, erreurs-types asymptotiques, valeurs z, p-valeurs et relativités."""
+        """Construit le tableau des coefficients estimés et des relativités du modèle.
+
+        Returns:
+            DataFrame contenant les termes, coefficients, erreurs-types asymptotiques, valeurs z, p-valeurs et relativités.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'a pas encore été ajusté.
+        """
         if not self._is_fitted or self._design is None or self._fit_result is None:
             raise UnfittedModelError("GammaGLMSeverityModel must be fitted before coefficient_table()")
         beta = self._fit_result.beta.copy()
@@ -226,7 +250,14 @@ class GammaGLMSeverityModel(SeverityModel):
         )
 
     def diagnostics_summary(self) -> dict[str, Any]:
-        """Résumé statistique du modèle ajusté (paramètres, dispersion, déviances, AIC/BIC, convergence)."""
+        """Renvoie un résumé statistique du modèle GLM ajusté.
+
+        Returns:
+            Dictionnaire contenant la distribution, les effectifs, les déviances, la dispersion, les critères pseudo-AIC/BIC et la convergence.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'a pas encore été ajusté.
+        """
         if not self._is_fitted or self._design is None or self._fit_result is None:
             raise UnfittedModelError("GammaGLMSeverityModel must be fitted before diagnostics_summary()")
         k = len(self._design.column_names)
@@ -250,7 +281,12 @@ class GammaGLMSeverityModel(SeverityModel):
         }
 
     def to_json(self, path: str | Path, **extra: Any) -> None:
-        """Sauvegarde la configuration complète du modèle GLM de sévérité au format JSON."""
+        """Sauvegarde la configuration du modèle GLM de sévérité au format JSON.
+
+        Args:
+            path: Chemin du fichier JSON de destination.
+            **extra: Champs supplémentaires ajoutés au document sérialisé.
+        """
         payload = {
             "phase": self.phase.name,
             "features": list(self.features),
@@ -264,6 +300,7 @@ class GammaGLMSeverityModel(SeverityModel):
         Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def _rep_ok(self) -> bool:
+        """Vérifie l'invariant de représentation et la validité des hyperparamètres du GLM."""
         wins_ok = self._winsorize_quantile is None or _is_real(self._winsorize_quantile, 0.5, 1.0, low_open=True)
         forms_ok = isinstance(self._continuous_forms, MappingProxyType) and all(
             isinstance(k, str) and v in _CONTINUOUS_FORMS for k, v in self._continuous_forms.items()
@@ -282,9 +319,15 @@ class GammaGLMSeverityModel(SeverityModel):
             and isinstance(self._recalibrate_balance, bool)
         )
 
-
 def load_severity_glm(path: str | Path) -> GammaGLMSeverityModel:
-    """Reconstruit un ``GammaGLMSeverityModel`` non ajusté depuis un fichier JSON écrit par ``to_json``."""
+    """Reconstruit un `GammaGLMSeverityModel` non ajusté depuis un fichier JSON.
+
+    Args:
+        path: Chemin du fichier JSON généré par `to_json`.
+
+    Returns:
+        Instance non ajustée de `GammaGLMSeverityModel`.
+    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     hp = dict(data.get("hyperparameters", {}))
     return GammaGLMSeverityModel(

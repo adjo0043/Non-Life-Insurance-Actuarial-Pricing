@@ -1,15 +1,9 @@
-"""Sélection par phases et diagnostics des GLM de sévérité matérielle (MD) et corporelle (BI).
+"""Sélectionne par phases et évalue les GLM de sévérité matérielle (MD) et corporelle (BI).
 
-Exécute sur les 5 plis communs (graine 42) :
-1. La sélection parcimonieuse par phases (Phase I -> II -> III, règle 1-ET sur la déviance Gamma pondérée),
-2. La comparaison de loi Gamma vs Log-Normale (Slide 14),
-3. La comparaison coût direct vs ratio S / veh_value (Slide 16),
-4. Le test de sensibilité au plancher des micro-sinistres < 10 € (0 € vs 10 €, évalué sur cible brute).
-
-Sorties : sev_glm_<péril>_spec.json, sev_glm_<péril>_selection_path.csv, sev_glm_<péril>_coefficients.csv,
-sev_glm_<péril>_distributions.csv, sev_glm_<péril>_value_ratio.csv, sev_glm_<péril>_floor_sensitivity.csv,
-sev_glm_<péril>_calibration_oof.csv, game_predictions_sev_glm_<péril>.csv, fig_sev_glm_<péril>_calibration.png
-et summary_sev_glm.csv.
+Sur les 5 plis communs de validation croisée, exécute la sélection pas-à-pas en trois phases selon
+la règle d'un écart-type sur la déviance Gamma pondérée, puis compare les lois Gamma et
+Log-Normale, la modélisation en coût direct face au ratio `S / veh_value`, ainsi que la sensibilité
+à un plancher de 10 € sur les micro-sinistres.
 """
 
 from __future__ import annotations
@@ -57,7 +51,6 @@ from _common import (  # noqa: E402
 DEFAULT_ALPHA: dict[str, float] = {"md": 1e-4, "bi": 5e-3}
 MIN_CLAIMS_LEVEL: dict[str, float] = {"md": 15.0, "bi": 10.0}
 
-
 def _build_glm(
     peril: str,
     features: tuple[str, ...],
@@ -69,7 +62,8 @@ def _build_glm(
     min_severity_floor: float = 0.0,
     alpha: float | None = None,
 ) -> GammaGLMSeverityModel:
-    # Si la liste est vide (modèle de base : exercice seul), passe une indicatrice neutre ou la 1re variable avec alpha fort
+    """Construit un GLM de sévérité paramétré pour un péril donné."""
+    # Conserve une variable factice si la sélection est vide (modèle exercice seul).
     eff_feats = features if features else ("veh_type",)
     return GammaGLMSeverityModel(
         PHASE,
@@ -84,11 +78,16 @@ def _build_glm(
         min_severity_floor=min_severity_floor,
     )
 
-
 def select_phased_severity_glm(data: PerilSeverityData) -> tuple[GammaGLMSeverityModel, pd.DataFrame]:
-    """Sélection pas-à-pas en 3 phases avec règle d'un écart-type (1-ET) sur les 5 plis communs."""
+    """Sélectionne un GLM de sévérité en trois phases selon la règle d'un écart-type.
+
+    Args:
+        data: Données préparées et plis de validation croisée du péril.
+
+    Returns:
+        Couple formé du modèle GLM retenu et du tableau retraçant le chemin de sélection.
+    """
     peril = data.peril
-    # Point de départ : exercice seul (simulé via une indicatrice de seuil très haut qui est filtrée, ne laissant que l'exercice)
     base_model = GammaGLMSeverityModel(
         PHASE,
         ("flg_driv_m_age",),
@@ -96,7 +95,7 @@ def select_phased_severity_glm(data: PerilSeverityData) -> tuple[GammaGLMSeverit
         min_level_claims=1e9,
         include_risk_year=True,
     )
-    # Note : flg_driv_m_age étant un indicateur et non un facteur, utilisons veh_type avec min_level_claims=1e9 -> 0 modalité hors réf -> exercice seul !
+    # Un facteur avec un seuil très élevé filtre toutes ses modalités hors référence (modèle exercice seul).
     base_model = GammaGLMSeverityModel(
         PHASE,
         ("veh_type",),
@@ -203,14 +202,13 @@ def select_phased_severity_glm(data: PerilSeverityData) -> tuple[GammaGLMSeverit
     )
     return final_model, pd.DataFrame(path_rows)
 
-
 def _run_benchmarks(
     base_glm: GammaGLMSeverityModel,
     base_totals: np.ndarray,
     data: PerilSeverityData,
     outdir: Path,
 ) -> None:
-    """Exécute les 3 comparaisons méthodologiques : Gamma vs LogNormal, Coût vs Ratio, et Plancher < 10 €."""
+    """Exécute les trois comparaisons méthodologiques : Gamma vs Log-Normale, coût vs ratio et plancher à 10 €."""
     peril = data.peril
     feats = base_glm.features
     hp = dict(base_glm.hyperparameters)
@@ -219,7 +217,6 @@ def _run_benchmarks(
     min_clm = float(hp.get("min_level_claims", MIN_CLAIMS_LEVEL[peril]))
     alpha = float(hp.get("alpha", DEFAULT_ALPHA[peril]))
 
-    # 1. Gamma vs LogNormal (Slide 14)
     dist_rows = []
     for dist in ("gamma", "lognormal"):
         m = GammaGLMSeverityModel(
@@ -231,7 +228,6 @@ def _run_benchmarks(
         dist_rows.append(row)
     save_table(outdir, f"sev_glm_{peril}_distributions", pd.DataFrame(dist_rows), show=True)
 
-    # 2. Coût direct vs Ratio S / veh_value (Slide 16)
     ratio_rows = []
     for use_ratio in (False, True):
         feats_r = tuple(dict.fromkeys([*feats, "veh_value"])) if not use_ratio else tuple(f for f in feats if f != "veh_value") or ("veh_type",)
@@ -246,7 +242,7 @@ def _run_benchmarks(
         ratio_rows.append(row)
     save_table(outdir, f"sev_glm_{peril}_value_ratio", pd.DataFrame(ratio_rows), show=True)
 
-    # 3. Sensibilité au plancher 10 € des micro-sinistres (évaluée sur cible de validation brute !)
+    # L'évaluation reste faite sur la cible de validation brute malgré le plancher d'entraînement.
     floor_rows = []
     for flr in (0.0, 10.0):
         m = GammaGLMSeverityModel(
@@ -258,9 +254,14 @@ def _run_benchmarks(
         floor_rows.append(row)
     save_table(outdir, f"sev_glm_{peril}_floor_sensitivity", pd.DataFrame(floor_rows), show=True)
 
-
 def plot_calibration(tag: str, cal: pd.DataFrame, outdir: Path) -> None:
-    """Trace la calibration hors pli par classe de sévérité prédite."""
+    """Trace la calibration hors pli par tranche de sévérité prédite.
+
+    Args:
+        tag: Libellé du péril affiché dans le titre et le nom de fichier.
+        cal: Tableau de calibration hors pli par tranche.
+        outdir: Dossier de sortie où enregistrer la figure.
+    """
     sub = cal[cal["bin"].astype(str) != "Total"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 3.8))
     x = np.arange(1, len(sub) + 1)
@@ -288,8 +289,17 @@ def plot_calibration(tag: str, cal: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_sev_glm_{tag.lower()}_calibration.png", dpi=150)
     plt.close(fig)
 
-
 def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -> dict[str, Any]:
+    """Sélectionne ou recharge le GLM de sévérité, l'évalue et exporte ses diagnostics pour un péril.
+
+    Args:
+        data: Données préparées du péril à modéliser.
+        args: Arguments CLI du script.
+        outdir: Dossier de sortie des spécifications, tableaux et figures.
+
+    Returns:
+        Dictionnaire des métriques hors pli et diagnostics du modèle ajusté.
+    """
     start = time.time()
     peril, tag = data.peril, data.tag
     spec_path = outdir / f"sev_glm_{peril}_spec.json"
@@ -325,8 +335,8 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     print(f"[{tag}] GLM sévérité terminé en {time.time() - start:.1f} s.", flush=True)
     return row
 
-
 def main() -> None:
+    """Analyse les arguments CLI et exécute la modélisation GLM de sévérité sur les périls demandés."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -343,7 +353,6 @@ def main() -> None:
     summaries = [run_peril(perils_data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_sev_glm", pd.DataFrame(summaries), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

@@ -1,17 +1,10 @@
-"""Réseau de neurones de fréquence pour les périls matériel (MD) et corporel (BI).
+"""Ajuste un réseau de neurones de fréquence pour les périls matériel (MD) et corporel (BI).
 
-Usage :
-    python scripts/frequency/run_frequency_nn.py -i Data/sample_auto_ulb.csv -o outputs/frequence_nn [--perils md bi] [--jobs 2]
-
-Pour chaque péril : grille (couches cachées, pénalité L2, durée d'apprentissage) jugée en validation
-croisée 5 plis ; la durée vaut soit un nombre fixe d'époques sur toutes les polices, soit un arrêt sur
-15 % des polices tenues à l'écart. Chaque modèle est la moyenne de plusieurs réseaux aux entrées continues
-centrées-réduites. Modèle retenu selon la règle de parcimonie à un écart-type apparié sur les 5 plis,
-comparaison appariée au GLM sélectionné, trajectoires d'apprentissage, dépendances partielles et
-prédictions game. Chaque réglage est mis en cache : une exécution interrompue reprend où elle s'est arrêtée.
-
-Sorties par péril : nn_<péril>_grid_cv.csv,
-game_predictions_nn_<péril>.csv et figures fig_nn_<péril>_*.png ; summary_nn.csv pour l'ensemble des périls.
+Pour chaque péril, une grille sur l'architecture cachée, la pénalité L2 et la durée
+d'apprentissage (nombre fixe d'époques ou arrêt anticipé sur 15 % des polices) est évaluée en
+validation croisée 5 plis avec mise en cache. Le modèle retenu applique la règle de parcimonie à
+une erreur-type appariée et produit `nn_<péril>_grid_cv.csv`, les figures `fig_nn_<péril>_*.png`,
+`game_predictions_nn_<péril>.csv` et `summary_nn.csv`.
 """
 
 from __future__ import annotations
@@ -74,12 +67,10 @@ COMMON = dict(
     min_category_exposure=1000.0,
 )
 
-
 def _count_weights(n_in: int, layers: tuple[int, ...]) -> int:
-    """Nombre exact de poids synaptiques (biais inclus) d'un réseau pour ``n_in`` colonnes d'entrée."""
+    """Calcule le nombre exact de poids synaptiques (biais inclus) pour `n_in` entrées."""
     sizes = (n_in, *layers, 1)
     return sum((a + 1) * b for a, b in zip(sizes[:-1], sizes[1:]))
-
 
 def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.DataFrame, pd.Series]:
     """Sélectionne le réseau le plus parcimonieux à moins d'une erreur-type appariée du minimum 5-CV."""
@@ -117,28 +108,25 @@ def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.Data
     enriched["chosen_1se"] = enriched.index == best_idx
     return enriched, enriched.loc[best_idx]
 
-
 def _nn(layers: tuple[int, ...], l2: float, epochs: int, seed: int) -> PoissonNeuralNetworkFrequencyModel:
-    """Moyenne de réseaux de fréquence sur les variables communes aux modèles d'apprentissage automatique."""
+    """Construit un ensemble de réseaux de neurones de fréquence pour un réglage donné."""
     stop = dict(max_epochs=300, validation_fraction=0.15) if epochs == 0 else dict(max_epochs=epochs, validation_fraction=None)
     return PoissonNeuralNetworkFrequencyModel(PHASE, ML_FEATURES, hidden_layers=layers, l2_penalty=l2, n_networks=N_NETWORKS,
                                               random_state=seed, include_risk_year=True, **stop, **COMMON)
 
-
 def _row(layers: tuple[int, ...], l2: float, epochs: int, cv) -> dict:
+    """Formate une ligne de résultats de validation croisée pour un réglage du réseau."""
     return {"layers": "-".join(map(str, layers)), "l2": l2, "epochs": epochs, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score,
             **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)}}
 
-
 def _evaluate_stop(layers: tuple[int, ...], l2: float, data: PerilData, cache_dir: Path, seed: int) -> list[dict]:
-    """Déviance 5-CV d'un réseau arrêté sur une part tenue à l'écart (relue dans le cache si elle y est)."""
+    """Évalue en validation croisée 5 plis un réseau avec arrêt anticipé sur échantillon de validation."""
     cv, _, _ = cross_validate(_nn(layers, l2, 0, seed), data, cache_dir, cache_key("NN", data.peril))
     print(f"[{data.tag}] couches={'-'.join(map(str, layers)):6s}  l2={l2:g}  arrêt  déviance 5-CV={cv.mean_score:.6f}", flush=True)
     return [_row(layers, l2, 0, cv)]
 
-
 def _evaluate_fixed(layers: tuple[int, ...], l2: float, epochs: tuple[int, ...], data: PerilData, cache_dir: Path, seed: int) -> list[dict]:
-    """Déviances 5-CV de toutes les durées fixes d'un couple (couches, L2) en un seul apprentissage par pli."""
+    """Évalue en validation croisée 5 plis toutes les durées fixes d'un couple couches et pénalité L2."""
     key = cache_key("NN", data.peril)
     sigs = {ep: build_cv_signature(data.train, _nn(layers, l2, ep, seed), _transformers()) for ep in epochs}
     hits = {ep: load_cached_oof_cv(cache_dir, key, sigs[ep], expected_size=data.train.size(), require_oof=True) for ep in epochs}
@@ -164,9 +152,14 @@ def _evaluate_fixed(layers: tuple[int, ...], l2: float, epochs: tuple[int, ...],
         rows.append(_row(layers, l2, ep, cv))
     return rows
 
-
 def plot_paths(data: PerilData, model: PoissonNeuralNetworkFrequencyModel, outdir: Path) -> None:
-    """Trajectoire de déviance de chaque réseau et époque retenue."""
+    """Trace la trajectoire de déviance et l'époque retenue pour chaque réseau de l'ensemble.
+
+    Args:
+        data: Données du péril pour le titre et le nom de fichier.
+        model: Modèle de réseau de neurones ajusté contenant les traces d'apprentissage.
+        outdir: Répertoire où enregistrer la figure PNG.
+    """
     traces = model._backend["traces"]
     holdout = any(bool(t.get("uses_holdout", False)) for t in traces)
     fig, ax = plt.subplots(figsize=(6.8, 3.8))
@@ -188,9 +181,17 @@ def plot_paths(data: PerilData, model: PoissonNeuralNetworkFrequencyModel, outdi
     fig.savefig(outdir / f"fig_nn_{data.peril}_epochs.png", dpi=150)
     plt.close(fig)
 
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Calibration, validation croisée, diagnostics et prédictions game du réseau d'un péril."""
+    """Exécute la sélection, la validation croisée, les diagnostics et les prédictions du réseau pour un péril.
+
+    Args:
+        data: Données d'apprentissage, de jeu et plis de validation du péril.
+        args: Arguments de ligne de commande.
+        outdir: Répertoire de sortie des tables, figures et prédictions.
+
+    Returns:
+        Dictionnaire de synthèse des métriques et hyperparamètres retenus pour le péril.
+    """
     start, peril = time.time(), data.peril
     cache_dir = resolve_oof_cache_dir(outdir)
     g = GRIDS[peril]
@@ -230,9 +231,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     print(f"[{data.tag}] réseau retenu : couches={layers}, l2={l2:g}, époques={epochs or 'arrêt'} ; terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-
 def main() -> None:
-    """Exécute le réseau de neurones pour les périls demandés."""
+    """Lance l'ajustement du réseau de neurones pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -248,7 +248,6 @@ def main() -> None:
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_nn", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

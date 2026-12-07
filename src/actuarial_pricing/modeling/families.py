@@ -1,4 +1,4 @@
-"""Façade ré-exportant les 12 classes de modèles de fréquence et de sévérité."""
+"""Façade réexportant les familles de modèles de fréquence et de sévérité."""
 
 from .frequency import (
     BaselineExposureFrequencyModel,

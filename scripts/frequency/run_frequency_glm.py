@@ -1,18 +1,9 @@
 """Sélection par phases et diagnostics des GLM de fréquence matérielle (MD) et corporelle (BI).
 
-Usage :
-    python scripts/frequency/run_frequency_glm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
-    python scripts/frequency/run_frequency_glm.py --perils bi --reuse-selection
-
-Pour chaque péril, la sélection part de l'exercice seul, ajoute une variable à la fois dans l'ordre
-des phases (I conducteur et véhicule, II contrat et historique, III géographie), puis vérifie les
-retraits, les formes, les fusions de modalités et les interactions, avec la règle d'un écart-type
-sur les plis communs à toutes les familles.
-
-Sorties par péril : trajectoire et trace de la sélection, spécification retenue
-``glm_<péril>_spec.json`` (lue par les autres scripts), coefficients, tests par terme, relativités,
-équilibre par durée d'exposition hors pli, stabilité annuelle, validation dans le temps, prédictions game
-et figures. Les prédictions hors pli du GLM retenu sont écrites dans le cache commun.
+Pour chaque péril, sélectionne pas à pas la spécification du GLM sur les plis communs (ajout par
+phases, retraits, formes fonctionnelles, fusions de modalités et interactions selon la règle d'un
+écart-type), exporte `glm_<péril>_spec.json`, les tableaux de diagnostics, les prédictions sur `game`
+et les figures, puis met en cache les prédictions hors pli du modèle retenu.
 """
 
 from __future__ import annotations
@@ -65,9 +56,8 @@ from _common import (  # noqa: E402
 
 BLUE, GREY, INK, GRID = "#2a78d6", "#8c8c8c", "#191919", "#e6e6e6"
 
-
 def _null_oof_deviance(ds: PolicyDataset, folds: tuple) -> float:
-    """Déviance hors pli du modèle homogène (fréquence du pli d'apprentissage)."""
+    """Calcule la déviance hors pli totale du modèle homogène ajusté sur chaque pli d'apprentissage."""
     y = np.asarray(ds.column_array("claim_number"), dtype=np.float64)
     e = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
     mu, fid = np.empty_like(y), np.empty(y.size, dtype=np.int64)
@@ -77,9 +67,8 @@ def _null_oof_deviance(ds: PolicyDataset, folds: tuple) -> float:
         fid[val_idx] = k
     return float(fold_deviance_totals(y, mu, fid).sum())
 
-
 def _continuous_effects(model: PoissonGLMFrequencyModel) -> pd.DataFrame:
-    """Relativités de chaque variable continue sur son domaine d'apprentissage."""
+    """Extrait les courbes de relativités de chaque variable continue sur son domaine d'apprentissage."""
     frames = []
     for term in model.spec.terms:
         try:
@@ -89,9 +78,14 @@ def _continuous_effects(model: PoissonGLMFrequencyModel) -> pd.DataFrame:
         frames.append(eff.assign(variable=term.variable, form=term.form))
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["variable", "form", "x", "relativity", "ci_low", "ci_high"])
 
-
 def plot_selection(tag: str, path: pd.DataFrame, outdir: Path) -> None:
-    """Déviance hors pli moyenne le long des décisions retenues."""
+    """Trace la déviance hors pli moyenne le long des décisions retenues par la sélection.
+
+    Args:
+        tag: Libellé du péril en majuscules.
+        path: Tableau de la trajectoire des décisions retenues.
+        outdir: Dossier de sortie de la figure.
+    """
     fig, ax = plt.subplots(figsize=(9.0, 0.45 * len(path) + 1.6))
     y = np.arange(len(path))[::-1]
     ax.plot(path["cv_mean_deviance"], y, color=BLUE, lw=2, marker="o", ms=6)
@@ -108,9 +102,20 @@ def plot_selection(tag: str, path: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_selection.png", dpi=150)
     plt.close(fig)
 
+_FORM_LABELS: dict[str, str] = {
+    "lin": "linéaire", "log": "logarithme", "quad": "quadratique",
+    "ns3": "spline naturelle, 2 ddl", "ns4": "spline naturelle, 3 ddl", "ns5": "spline naturelle, 4 ddl",
+}
 
 def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdir: Path) -> None:
-    """Relativités des variables continues avec intervalle quasi-Poisson et exposition."""
+    """Trace les relativités des variables continues avec intervalle de confiance et histogramme d'exposition.
+
+    Args:
+        tag: Libellé du péril en majuscules.
+        effects: Tableau des relativités et intervalles de confiance par variable continue.
+        prepared: Jeu d'apprentissage préparé fournissant la distribution d'exposition.
+        outdir: Dossier de sortie de la figure.
+    """
     variables = list(dict.fromkeys(effects["variable"]))
     if not variables:
         return
@@ -124,7 +129,8 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
         ax.plot(eff["x"], eff["relativity"], color=BLUE, lw=2)
         ax.axhline(1.0, color=GREY, lw=0.8)
         plain_log_axis(ax)
-        ax.set_title(f"{var} ({eff['form'].iloc[0]})", fontsize=10, loc="left")
+        form = str(eff["form"].iloc[0])
+        ax.set_title(f"{var} ({_FORM_LABELS.get(form, form)})", fontsize=10, loc="left")
         ax.grid(color=GRID, lw=0.8)
         ax.spines[["top", "right"]].set_visible(False)
         x = np.asarray(prepared.column_array(var), dtype=np.float64)
@@ -133,14 +139,19 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
         axh.set_yticks([])
         axh.spines[["top", "right", "left"]].set_visible(False)
     axes[0, 0].set_ylabel("Relativité (échelle log)")
-    fig.suptitle(f"{tag} : effets des variables continues (IC quasi-Poisson à 95 %, exposition en dessous)", x=0.01, ha="left", fontsize=11)
+    fig.suptitle(f"{tag} : effets des variables continues (IC sandwich à 95 %, exposition en dessous)", x=0.01, ha="left", fontsize=11)
     fig.tight_layout()
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_effects.png", dpi=150)
     plt.close(fig)
 
-
 def plot_calibration(tag: str, exposure: pd.DataFrame, outdir: Path) -> None:
-    """Rapport observé sur attendu hors pli par durée d'exposition (test de l'offset log(e))."""
+    """Trace le rapport observé sur attendu hors pli par tranche de durée d'exposition.
+
+    Args:
+        tag: Libellé du péril en majuscules.
+        exposure: Tableau d'équilibre hors pli par tranche d'exposition.
+        outdir: Dossier de sortie de la figure.
+    """
     fig, ax = plt.subplots(figsize=(6.4, 3.8))
     ax.bar(np.arange(len(exposure)), exposure["oe_ratio"], color=BLUE, width=0.6)
     ax.axhline(1.0, color=GREY, lw=0.8)
@@ -154,7 +165,6 @@ def plot_calibration(tag: str, exposure: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_calibration.png", dpi=150)
     plt.close(fig)
 
-
 def _ablation_claim_free(
     selected_spec: GLMSpec,
     folds: tuple,
@@ -164,7 +174,7 @@ def _ablation_claim_free(
     *,
     skip_oot: bool = False,
 ) -> pd.DataFrame:
-    """Compare le GLM sans veh_years_claim_free, avec modalité Missing (flg_missing_ycf) et avec pente ycf."""
+    """Compare les variantes autour de `veh_years_claim_free` (absence, indicatrice de manquant et pente linéaire)."""
     evaluator = PhasedGLMSelection(folds, prepared, config=config)
     n_valid = np.asarray([len(idx) for _, _, idx in folds], dtype=np.float64)
     spec_sans = selected_spec.without("flg_missing_ycf")
@@ -205,9 +215,17 @@ def _ablation_claim_free(
         rows.append(row)
     return pd.DataFrame(rows)
 
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Sélection, validation croisée, diagnostics, validation dans le temps et prédictions game d'un péril."""
+    """Exécute la sélection, la validation croisée, les diagnostics et les exports GLM d'un péril.
+
+    Args:
+        data: Données et plis préparés du péril.
+        args: Arguments issus de la ligne de commande.
+        outdir: Dossier de sortie des tableaux, spécifications et figures.
+
+    Returns:
+        Dictionnaire récapitulatif des indicateurs d'ajustement et de validation du GLM retenu.
+    """
     start, tag, peril = time.time(), data.tag, data.peril
     ds, folds, prepared = data.train, data.folds, data.prepared
     config = SelectionConfig()
@@ -244,7 +262,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     save_table(outdir, f"glm_{peril}_ycf_ablation", ablation_ycf, show=True)
     stats = fitted.diagnostics_summary()
     summary = {
-        "peril": peril, "model": model.name, "specification": model.spec.describe(), "k": stats["n_params"],
+        "peril": peril, "model": model.name, "specification": fitted.spec.describe(), "k": stats["n_params"],
         "deviance": stats["deviance"], "aic": stats["aic"], "aicc": stats["aicc"], "bic": stats["bic"],
         "phi_pearson": stats["phi_pearson"], "cv_mean_deviance": report.mean_score, "cv_sd": report.std_score,
         "oof_deviance": oof_dev, "oof_null_deviance": null_dev, "oof_gain_pct": 100.0 * (1.0 - oof_dev / null_dev),
@@ -254,7 +272,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     if not args.skip_oot:
         oot = out_of_time_validation(config.model(model.spec, name=model.name), ds, _transformers())
         summary |= {f"oot_{k}": v for k, v in oot.items()}
-    model.to_json(spec_path, k=int(stats["n_params"]), cv_mean_deviance=float(report.mean_score))
+    fitted.to_json(spec_path, k=int(stats["n_params"]), cv_mean_deviance=float(report.mean_score))
     write_game_predictions(fitted, data, outdir, "glm")
     if not args.no_plots:
         plot_effects(tag, effects, prepared, outdir)
@@ -262,9 +280,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     print(f"[{tag}] terminé en {time.time() - start:.0f} s.", flush=True)
     return summary
 
-
 def main() -> None:
-    """Exécute la sélection et les diagnostics pour les périls demandés."""
+    """Exécute la sélection et les diagnostics GLM pour les périls demandés."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -281,7 +298,6 @@ def main() -> None:
     summaries = [run_peril(data[peril], args, outdir) for peril in args.perils]
     save_table(outdir, "summary_glm", pd.DataFrame(summaries), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

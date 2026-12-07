@@ -1,11 +1,7 @@
 """Assemblage tarifaire final MD + BI, validation hors pli (équilibre, périls séparés vs fusionnés) et export game.
 
-Conserve par défaut les deux périls ``MD`` et ``BI`` selon la formule de la Slide 25 :
-    pi(X_i) = E[N_{i,MD} | X_i] * E[S_{i,MD} | X_i] + E[N_{i,BI} | X_i] * E[S_{i,BI} | X_i],
-où l'exposition ``admi_risk_exposure`` est intégrée en offset dans la fréquence.
-
-Usage :
-    python scripts/pricing/run_game_tariff.py -i Data/sample_auto_ulb.csv -o outputs/tarif_game
+Additionne par défaut les primes pures des deux périls (`MD` et `BI`), l'exposition
+`admi_risk_exposure` étant intégrée en offset dans la fréquence.
 """
 
 from __future__ import annotations
@@ -30,6 +26,7 @@ from actuarial_pricing.modeling.base import FrequencyModel, NUMERIC_FEATURES, Se
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel, load_glm  # noqa: E402
 from actuarial_pricing.modeling.severity import (  # noqa: E402
+    BaselineMeanSeverityModel,
     CompositeSplicedSeverityModel,
     GAMSeverityModel,
     GammaGLMSeverityModel,
@@ -43,9 +40,8 @@ PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
 N_SPLITS = 5
 CV_SEED = 42
 
-
 def _default_freq_spec(peril: str) -> GLMSpec:
-    """Spécification GLM parcimonieuse de secours si ``glm_<péril>_spec.json`` n'a pas encore été généré."""
+    """Retourne une spécification GLM de secours si `glm_<peril>_spec.json` n'existe pas encore."""
     if peril == "bi":
         return GLMSpec(
             (
@@ -70,16 +66,16 @@ def _default_freq_spec(peril: str) -> GLMSpec:
         )
     )
 
-
 def _resolve_frequency_model(peril: str, root: Path, family: str) -> FrequencyModel:
+    """Charge le modèle de fréquence retenu pour `peril` selon la famille demandée."""
     spec_path = root / "frequence_glm" / f"glm_{peril}_spec.json"
     glm = load_glm(spec_path) if spec_path.exists() else PoissonGLMFrequencyModel(_default_freq_spec(peril), name=f"GLM_{peril}")
     if family == "gam":
         return PoissonGAMFrequencyModel.from_glm(glm)
     return glm
 
-
 def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[SeverityModel, str]:
+    """Charge ou instancie le modèle de sévérité demandé pour `peril` et son libellé."""
     spec_path = root / "severite_glm" / f"sev_glm_{peril}_spec.json"
     if spec_path.exists():
         glm = load_severity_glm(spec_path)
@@ -110,14 +106,21 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
             ),
             "GAM",
         )
+    # Reprend les réglages de compare_severity_models.build_candidate_models pour la cohérence.
+    if chosen == "baseline":
+        return BaselineMeanSeverityModel(PHASE), "Baseline"
+    if chosen == "baseline_annuel":
+        alpha = float(dict(glm.hyperparameters).get("alpha", 1e-4 if peril == "md" else 5e-3))
+        return GammaGLMSeverityModel(PHASE, ("veh_type",), alpha=alpha, min_level_claims=1e9, include_risk_year=True), "Baseline_Annuel"
     if chosen in ("composite_gpd", "composite") and peril == "md":
         return CompositeSplicedSeverityModel(glm, threshold_quantile=0.95), "Composite_GPD"
     if chosen == "glm_lognormal":
         hp = dict(glm.hyperparameters)
         hp["distribution_family"] = "lognormal"
         return GammaGLMSeverityModel(PHASE, glm.features, **hp), "GLM_LogNormal"
+    if chosen != "glm":
+        raise ValueError(f"modèle de sévérité inconnu pour le péril {peril!r} : {chosen!r}")
     return glm, "GLM"
-
 
 def _oof_pure_premium(
     freq_model: FrequencyModel,
@@ -135,9 +138,8 @@ def _oof_pure_premium(
         oof_sev[val_idx] = s_fit.predict(val_fold)
     return oof_freq, oof_sev, oof_freq * oof_sev
 
-
 def _pooled_perils_dataset(ds: PolicyDataset) -> PolicyDataset:
-    """Construit une vue où les sinistres MD et BI sont fusionnés en une seule cible (benchmark PDF Q2)."""
+    """Construit une vue où les sinistres MD et BI sont fusionnés en une cible unique."""
     n_tot = np.asarray(ds.column_array("claim_number_md"), dtype=np.float64) + np.asarray(
         ds.column_array("claim_number_bi"), dtype=np.float64
     )
@@ -148,13 +150,13 @@ def _pooled_perils_dataset(ds: PolicyDataset) -> PolicyDataset:
     out._positive_claim_indices = None
     return out
 
-
 def _fit_single_peril_engine(
     freq_model: FrequencyModel,
     sev_model: SeverityModel,
     prepared_ds: PolicyDataset,
     calibration_factor: float,
 ) -> TechnicalTariffEngine:
+    """Ajuste les modèles fréquence et sévérité d'un péril puis assemble le moteur tarifaire calibré."""
     f_fit = freq_model.fit(prepared_ds)
     s_fit = sev_model.fit(prepared_ds)
     if isinstance(s_fit, CompositeSplicedSeverityModel):
@@ -172,15 +174,15 @@ def _fit_single_peril_engine(
         calibration_factor=calibration_factor,
     )
 
-
 def main() -> None:
+    """Valide hors pli le tarif MD + BI, le compare aux périls fusionnés et exporte les prédictions `game`."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/tarif_game")
     parser.add_argument("--freq-family", choices=("glm", "gam"), default="glm", help="Famille de fréquence assemblée")
-    parser.add_argument("--sev-family", choices=("auto", "glm", "gam", "composite_gpd", "glm_lognormal"), default="auto")
+    parser.add_argument("--sev-family", choices=("auto", "glm", "gam", "composite_gpd", "glm_lognormal", "baseline", "baseline_annuel"), default="auto")
     parser.add_argument(
         "--scope",
         choices=("total", "md"),
@@ -207,7 +209,7 @@ def main() -> None:
     loss_bi_obs = np.asarray(train_raw.column_array("claim_amount_bi"), dtype=np.float64)
     loss_tot_obs = loss_md_obs + loss_bi_obs
 
-    # 1. Évaluation hors pli et calibration d'équilibre par péril (MD et BI séparés)
+    # Évaluation hors pli et calibration d'équilibre par péril (MD et BI séparés).
     peril_oof: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
     engines_fitted: dict[str, TechnicalTariffEngine] = {}
     game_prepared_md: PolicyDataset | None = None
@@ -232,7 +234,7 @@ def main() -> None:
     assert game_prepared_md is not None
     oof_tot_sep = peril_oof["md"][2] + peril_oof["bi"][2]
 
-    # 2. Benchmark PDF Q2 : modèle unique sur périls fusionnés dès l'entrée (N_MD+N_BI, C_MD+C_BI)
+    # Comparaison avec un modèle unique ajusté sur les périls MD et BI fusionnés.
     ds_pool = _pooled_perils_dataset(train_raw)
     folds_pool = prepare_cv_folds(ds_pool, n_splits=N_SPLITS, transformers=_transformers(), random_state=CV_SEED)
     f_pool = _resolve_frequency_model("md", root, "glm")
@@ -262,7 +264,7 @@ def main() -> None:
     )
     save_table(outdir, "tariff_peril_split_vs_pooled", split_vs_pool, show=True)
 
-    # 3. Assemblage final MultiPerilTariffEngine (MD + BI conservés) et export sur les 42 573 polices de game
+    # Assemblage final multi-péril et export des prédictions sur le portefeuille game.
     multi_engine = MultiPerilTariffEngine(
         md_engine=engines_fitted["md"],
         bi_engine=engines_fitted["bi"],
@@ -322,7 +324,6 @@ def main() -> None:
         f"en {time.time() - t0:.1f} s.",
         flush=True,
     )
-
 
 if __name__ == "__main__":
     main()

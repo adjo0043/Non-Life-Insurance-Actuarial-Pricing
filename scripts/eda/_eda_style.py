@@ -15,28 +15,23 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from actuarial_pricing.analytics import GroupedClaimsTable  # noqa: E402
 
-# ==============================================================================
-# 0. PARAMÈTRES DE L'ANALYSE EXPLORATOIRE
-# ==============================================================================
 REFERENCE_YEAR: Final[int] = 2024
 INFLATION_CAP_QUANTILE: Final[float] = 0.95
 RARE_LEVEL_MIN_EXPOSURE: Final[float] = 100.0
 N_QUANTILE_BINS: Final[int] = 8
 
-# Variables véhicule dont on documente les quantiles extrêmes [0,5 % ; 99,5 %] (bornes de QuantileClipper)
+# Colonnes véhicule écrêtées aux quantiles [0,5 % ; 99,5 %] par QuantileClipper.
 VEHICLE_QUANTILE_COLUMNS: Final[tuple[str, ...]] = ("veh_power", "veh_value", "veh_weight")
 
-# Seuils des règles de cohérence entre variables d'une même police (voir audit_record_consistency).
-# Les seuils réglementaires ou techniques sont des repères externes au cours [Hors sources].
-CAR_MAX_PLAUSIBLE_WEIGHT_KG: Final[float] = 5_000.0     # au-delà, poids impossible pour une voiture
-B_LICENCE_MAX_MASS_KG: Final[float] = 3_500.0           # masse maximale autorisée du permis B
-SUPERCAR_POWER_TO_WEIGHT_KW_PER_KG: Final[float] = 0.35  # rapport puissance/poids exceptionnel
-B_LICENCE_MIN_AGE: Final[int] = 18                       # âge minimal du permis B
-ACCOMPANIED_DRIVING_MIN_AGE: Final[int] = 17             # âge minimal de la conduite accompagnée
-MICRO_CLAIM_EUR: Final[float] = 10.0                     # coût unitaire en dessous duquel un sinistre est à vérifier
+# Seuils des règles de cohérence entre variables d'une même police.
+CAR_MAX_PLAUSIBLE_WEIGHT_KG: Final[float] = 5_000.0
+B_LICENCE_MAX_MASS_KG: Final[float] = 3_500.0
+SUPERCAR_POWER_TO_WEIGHT_KW_PER_KG: Final[float] = 0.35
+B_LICENCE_MIN_AGE: Final[int] = 18
+ACCOMPANIED_DRIVING_MIN_AGE: Final[int] = 17
+MICRO_CLAIM_EUR: Final[float] = 10.0  # Seuil de coût unitaire en dessous duquel un sinistre est signalé.
 
-# Variables des analyses univariées de fréquence : (colonne, discrétisation par quantiles ?)
-# driv_m_age dispose d'une figure dédiée pour la fréquence (fig3).
+# Couples (colonne, discrétisation par quantiles) ; driv_m_age a sa propre figure de fréquence.
 ONE_WAY_VARIABLES: Final[tuple[tuple[str, bool], ...]] = (
     ("veh_power", True),
     ("veh_value", True),
@@ -52,14 +47,11 @@ ONE_WAY_VARIABLES: Final[tuple[tuple[str, bool], ...]] = (
     ("driv_y_add_flg", False),
 )
 
-# Variables des analyses univariées de sévérité (inclut driv_m_age, absent de fig3)
+# Inclut driv_m_age, absent des analyses univariées de fréquence.
 SEVERITY_ONE_WAY_VARIABLES: Final[tuple[tuple[str, bool], ...]] = (
     ("driv_m_age", True),
 ) + ONE_WAY_VARIABLES
 
-# ==============================================================================
-# 1. PALETTE & CHARTE GRAPHIQUE
-# ==============================================================================
 PALETTE: Final[dict[str, str]] = {
     "blue": "#0072B2",
     "orange": "#D55E00",
@@ -72,13 +64,13 @@ PALETTE: Final[dict[str, str]] = {
 }
 
 YEAR_PALETTE: Final[dict[int, str]] = {
-    2021: "#0072B2",  # Bleu (Année COVID)
-    2022: "#56B4E9",  # Bleu ciel
-    2023: "#009E73",  # Vert
-    2024: "#D55E00",  # Orange / Vermillon (Année de référence)
+    2021: "#0072B2",  # Année COVID
+    2022: "#56B4E9",
+    2023: "#009E73",
+    2024: "#D55E00",  # Année de référence
 }
 
-# Rampe séquentielle monotone en luminance (2021-2023) + orange saillant pour 2024 + encodage redondant
+# Rampe monotone en luminance (2021-2023), orange saillant pour 2024 et styles redondants.
 YEAR_STYLES: Final[dict[int, dict[str, str]]] = {
     2021: {"color": "#9ECAE1", "marker": "o", "ls": ":", "hatch": ".."},
     2022: {"color": "#4292C6", "marker": "s", "ls": "--", "hatch": "//"},
@@ -86,9 +78,17 @@ YEAR_STYLES: Final[dict[int, dict[str, str]]] = {
     2024: {"color": "#D55E00", "marker": "D", "ls": "-", "hatch": ""},
 }
 
-
 def euro_tick_fmt(val: float, _pos: int | None = None) -> str:
-    """Formate une graduation monétaire en euros ou kilo-euros lisibles (10 €, 1 k€, 2,5 k€)."""
+    """Formate une graduation monétaire en euros ou kilo-euros lisibles.
+
+    Args:
+        val: Valeur numérique à formater.
+        _pos: Position de la graduation transmise par Matplotlib (non utilisée).
+
+    Returns:
+        Chaîne formatée (par exemple `10 €`, `1 k€`, `2,5 k€`), ou chaîne vide
+        si `val` est non positive ou non finie.
+    """
     if not np.isfinite(val) or val <= 0.0:
         return ""
     if val >= 1000.0:
@@ -96,9 +96,16 @@ def euro_tick_fmt(val: float, _pos: int | None = None) -> str:
         return f"{v_k:,.0f} k€" if abs(v_k - round(v_k)) < 1e-6 else f"{v_k:,.1f} k€"
     return f"{val:,.0f} €" if abs(val - round(val)) < 1e-6 else f"{val:,.1f} €"
 
-
 def shorten_bin_label(lbl: str) -> str:
-    """Compacte les libellés d'intervalles numériques ``[a, b)`` en ``a–b`` (avec suffixe ``k``)."""
+    """Compacte un libellé d'intervalle `[a, b)` en `a–b` avec suffixe `k`.
+
+    Args:
+        lbl: Libellé brut de l'intervalle ou de la catégorie.
+
+    Returns:
+        Libellé abrégé si `lbl` représente un intervalle numérique, sinon `lbl`
+        converti en chaîne.
+    """
     m = re.match(r"^\[([^,]+),\s*([^)\]]+)[)\]]$", str(lbl).strip())
     if not m:
         return str(lbl)
@@ -108,6 +115,7 @@ def shorten_bin_label(lbl: str) -> str:
         return str(lbl)
 
     def _fmt(v: float) -> str:
+        """Formate une borne numérique avec suffixe `k` au-delà du millier."""
         if abs(v) >= 1000.0:
             vk = v / 1000.0
             return f"{vk:.0f}k" if abs(vk - round(vk)) < 1e-6 else f"{vk:.1f}k"
@@ -115,9 +123,8 @@ def shorten_bin_label(lbl: str) -> str:
 
     return f"{_fmt(a)}–{_fmt(b)}"
 
-
 def setup_publication_style() -> None:
-    """Configure le style graphique Matplotlib pour une intégration directe dans le rapport."""
+    """Configure les paramètres globaux Matplotlib pour des figures prêtes à l'export."""
     plt.rcParams.update({
         "figure.facecolor": "white",
         "axes.facecolor": "white",
@@ -144,9 +151,13 @@ def setup_publication_style() -> None:
         "savefig.bbox": "tight",
     })
 
-
 def save_figure(fig: plt.Figure, out_path: str) -> None:
-    """Sauvegarde une figure Matplotlib sur disque sans masquer les erreurs d'écriture."""
+    """Enregistre une figure Matplotlib sur disque puis ferme son contexte.
+
+    Args:
+        fig: Figure Matplotlib à sauvegarder.
+        out_path: Chemin du fichier image de destination.
+    """
     parent_dir = os.path.dirname(os.path.abspath(out_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -156,17 +167,21 @@ def save_figure(fig: plt.Figure, out_path: str) -> None:
         plt.close(fig)
     print(f"[SAUVEGARDÉ] {out_path}")
 
-
 def save_table(df: pd.DataFrame | pd.Series, out_path: str, *, index: bool = False) -> None:
-    """Sauvegarde un DataFrame ou une Series Pandas au format CSV (séparateur ';')."""
+    """Enregistre un DataFrame ou une Series Pandas au format CSV (séparateur `;`).
+
+    Args:
+        df: Tableau ou série à exporter.
+        out_path: Chemin du fichier CSV de destination.
+        index: Indique s'il faut inclure l'index dans le fichier CSV.
+    """
     parent_dir = os.path.dirname(os.path.abspath(out_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     df.to_csv(out_path, sep=";", index=index, encoding="utf-8")
 
-
 def _quantile_edges(values: np.ndarray, n_bins: int) -> list[float]:
-    """Bornes [a, b) de classes quantiles d'une variable continue (NaN ignorés)."""
+    """Calcule les bornes `[a, b)` des classes quantiles d'une variable continue."""
     v = values[np.isfinite(values)]
     if v.size == 0:
         return [0.0, 1.0]
@@ -178,9 +193,8 @@ def _quantile_edges(values: np.ndarray, n_bins: int) -> list[float]:
     edges[-1] = float(np.nextafter(edges[-1], np.inf)) + 1e-9 * max(abs(edges[-1]), 1.0)
     return edges
 
-
 def _print_grouped_table(table: GroupedClaimsTable, *, extra: dict[str, np.ndarray] | None = None) -> None:
-    """Affiche un GroupedClaimsTable dans le terminal."""
+    """Affiche un `GroupedClaimsTable` formaté dans la sortie standard."""
     head = (
         f"   {'Groupe':<26} | {'Polices':>9} | {'Expo (AP)':>10} | {'Sin.':>6} | {'Fréq. (%)':>9} | "
         f"{'IC 95 % (%)':>15} | {'Sév. moy (€)':>12} | {'Sév. méd (€)':>12}"
@@ -200,9 +214,14 @@ def _print_grouped_table(table: GroupedClaimsTable, *, extra: dict[str, np.ndarr
             line += f" | {arr[i]:>10.4f}"
         print(line)
 
-
 def export_tables(results: dict[str, object], one_way_freq: list[GroupedClaimsTable], out_dir: str) -> None:
-    """Exporte les tableaux de diagnostics EDA en CSV (séparateur ';', décimale '.')."""
+    """Exporte l'ensemble des tableaux de diagnostics EDA au format CSV.
+
+    Args:
+        results: Dictionnaire de résultats retourné par les audits EDA.
+        one_way_freq: Tableaux univariés de fréquence et sévérité.
+        out_dir: Dossier racine dans lequel créer le sous-dossier `tables`.
+    """
     tab_dir = os.path.join(out_dir, "tables")
     os.makedirs(tab_dir, exist_ok=True)
 

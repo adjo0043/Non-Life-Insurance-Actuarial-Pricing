@@ -1,38 +1,4 @@
-"""GAM de Poisson pour la fréquence, dérivé d'une spécification de GLM.
-
-Le GAM reprend tels quels les facteurs, la géographie, les regroupements de modalités et les
-interactions de la spécification ``GLMSpec`` (même codage que le GLM, appris sur l'échantillon
-d'ajustement) et remplace chaque forme continue par sa partie paramétrique plus une spline cubique
-pénalisée (P-spline) :
-
-    log mu_i = log(e_i) + x_i' beta + sum_j s_j(u_ij) [+ sum_(a,b) ti(u_ia, u_ib)],
-
-où ``u = log(x + shift)`` si la forme du GLM est ``log`` et ``u = x`` sinon. La partie paramétrique est
-la pente de ``u`` (le logarithme standardisé du GLM pour une forme ``log``), et chaque ``s_j`` est
-orthogonale, sur l'échantillon d'ajustement, à la constante et à cette pente (restreintes au
-sous-ensemble où la variable est définie). Quand le lissage devient infini, le GAM retombe donc
-exactement sur le GLM pour les formes ``lin`` et ``log`` (Slide 99) : il ne peut que s'en écarter là
-où les données le justifient.
-
-Les nœuds intérieurs sont la moyenne de nœuds équidistants et de quantiles d'exposition de ``u``
-(``knots="hybrid"``), sur le domaine borné aux quantiles d'exposition 1 % et 99 % : au-delà, la spline
-reste constante et seule la partie paramétrique prolonge l'effet (extrapolation linéaire en ``u``
-dans les queues peu exposées).
-
-L'estimation maximise la log-vraisemblance de Poisson pénalisée par ``sum_j lambda_j beta_j' S_j beta_j``
-(IRLS pénalisé). Les ``lambda_j`` minimisent par défaut le critère UBRE (C_p de Mallows, échelle de
-Poisson connue ``phi = 1``) du modèle de travail, ``RSS + 2 gamma edf`` avec ``gamma = 1.5`` : le
-facteur ``gamma > 1`` corrige la tendance de ces critères à sous-lisser des comptages rares. Le
-critère GCV ``n RSS / (n - gamma edf)^2`` reste disponible. La constante n'étant pas pénalisée, la
-somme des prédictions égale la somme des sinistres observés. L'inférence est quasi-Poisson, avec la
-covariance bayésienne ``(X'WX + S)^{-1}``.
-
-Option ``interaction_smooths`` : chaque interaction continue x continue de la spécification reçoit en
-plus un lissage produit tensoriel ``ti(u_a, u_b)`` (marges B-splines centrées, deux pénalités),
-orthogonal à la colonne d'interaction paramétrique du GLM (ML Slides 111-112).
-
-La comparaison au GLM dont il dérive isole donc l'apport du lissage des variables continues.
-"""
+"""Modèle additif généralisé (GAM) de Poisson pour la fréquence, dérivé d'une spécification de GLM."""
 
 from __future__ import annotations
 
@@ -60,6 +26,7 @@ from actuarial_pricing.modeling.frequency.glm import (
     GLMTerm,
     PoissonGLMFrequencyModel,
     active_mask,
+    learn_spec_fusions,
     numeric_values,
 )
 
@@ -72,35 +39,30 @@ _MIN_DISTINCT_FOR_SMOOTH: Final[int] = 6
 _CRITERIA: Final[tuple[str, ...]] = ("ubre", "gcv")
 _KNOT_MODES: Final[tuple[str, ...]] = ("hybrid", "uniform")
 
-
 def smooth_variables(spec: GLMSpec) -> tuple[str, ...]:
-    """Variables de ``spec`` dont la forme est continue : elles reçoivent une spline dans le GAM."""
+    """Renvoie les variables continues de `spec` qui reçoivent une spline dans le GAM.
+
+    Args:
+        spec: Spécification de GLM de référence.
+
+    Returns:
+        Tuple des noms de variables à forme continue.
+    """
     return tuple(t.variable for t in spec.terms if t.form in CONTINUOUS_FORMS)
 
-
 def _parametric_spec(spec: GLMSpec) -> GLMSpec:
-    """Partie paramétrique du GAM : pente de ``log(x + shift)`` pour une forme ``log``, pente de ``x`` sinon.
-
-    Les facteurs, la géographie, les fusions, les interactions et leurs représentations sont inchangés.
-    """
+    """Construit la spécification paramétrique associée au GAM en conservant les formes linéaires et logarithmiques."""
     terms = tuple(GLMTerm(t.variable, "log" if t.form == "log" else "lin") if t.form in CONTINUOUS_FORMS else t for t in spec.terms)
     return GLMSpec(terms, spec.interactions, spec.interaction_reps)
 
-
-# ---------------------------------------------------------------------------------------------
-# Bases de splines et pénalités
-# ---------------------------------------------------------------------------------------------
-
-
 def _equispaced_knots(x_min: float, x_max: float, n_basis: int, degree: int) -> np.ndarray:
-    """Nœuds équidistants couvrant ``[x_min, x_max]``."""
+    """Construit des nœuds B-splines équidistants couvrant `[x_min, x_max]`."""
     n_intervals = n_basis - degree
     h = (x_max - x_min) / n_intervals
     return x_min + h * np.arange(-degree, n_intervals + degree + 1, dtype=np.float64)
 
-
 def _weighted_quantile(values: np.ndarray, weights: np.ndarray, probs: Sequence[float] | np.ndarray) -> np.ndarray:
-    """Quantiles de ``values`` pondérés par ``weights`` (fonction de répartition empirique interpolée)."""
+    """Calcule les quantiles de `values` pondérés par `weights` par interpolation linéaire."""
     order = np.argsort(values, kind="mergesort")
     v, w = values[order], np.maximum(weights[order], 0.0)
     cum = np.cumsum(w)
@@ -110,20 +72,15 @@ def _weighted_quantile(values: np.ndarray, weights: np.ndarray, probs: Sequence[
     mid = (cum - 0.5 * w) / total
     return np.interp(np.asarray(probs, dtype=np.float64), mid, v)
 
-
 def _domain(u: np.ndarray, w: np.ndarray, boundary: tuple[float, float]) -> tuple[float, float]:
-    """Domaine de la spline : quantiles d'exposition ``boundary`` de ``u`` (min et max à défaut)."""
+    """Détermine les bornes du domaine de la spline à partir des quantiles d'exposition `boundary`."""
     lo, hi = (float(v) for v in _weighted_quantile(u, w, boundary))
     if not hi > lo:
         lo, hi = float(np.min(u)), float(np.max(u))
     return lo, hi
 
-
 def _spline_knots(u: np.ndarray, w: np.ndarray, lo: float, hi: float, n_basis: int, degree: int, mode: str) -> np.ndarray:
-    """Nœuds d'une base B-splines sur ``[lo, hi]`` : équidistants ou hybrides (moyenne avec les quantiles d'exposition).
-
-    Les nœuds extérieurs prolongent l'espacement du premier et du dernier intervalle.
-    """
+    """Calcule les nœuds d'une base B-splines équidistante ou hybride sur `[lo, hi]`."""
     if mode == "uniform":
         return _equispaced_knots(lo, hi, n_basis, degree)
     m = n_basis - degree
@@ -141,40 +98,34 @@ def _spline_knots(u: np.ndarray, w: np.ndarray, lo: float, hi: float, n_basis: i
     right = breaks[-1] + h1 * np.arange(1, degree + 1, dtype=np.float64)
     return np.concatenate([left, breaks, right])
 
-
 def _bspline_basis(x: np.ndarray, knots: np.ndarray, degree: int, x_min: float, x_max: float) -> np.ndarray:
-    """Base B-splines évaluée en ``x`` ramené dans ``[x_min, x_max]``."""
+    """Évalue la base B-splines en `x` ramené dans `[x_min, x_max]`."""
     xc = np.clip(np.asarray(x, dtype=np.float64), x_min, x_max)
     return BSpline.design_matrix(xc, knots, degree, extrapolate=False).toarray()
 
-
 def _difference_penalty(n_basis: int, order: int) -> np.ndarray:
-    """Pénalité des différences d'ordre ``order`` des coefficients."""
+    """Construit la matrice de pénalité aux différences finies d'ordre `order`."""
     d = np.diff(np.eye(n_basis), n=order, axis=0)
     return d.T @ d
 
-
 def _constraint_null_space(constraints: np.ndarray, n_basis: int) -> np.ndarray:
-    """Base des coefficients qui annulent les contraintes linéaires ``constraints``."""
+    """Calcule une base orthogonale de l'espace nul des contraintes linéaires `constraints`."""
     q, r = np.linalg.qr(constraints.T, mode="complete")
     rank = int(np.sum(np.abs(np.diag(r)) > 1e-10 * max(1.0, float(np.abs(r).max()))))
     return q[:, rank:]
 
-
 def _row_kron(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Produit de Kronecker ligne à ligne (base produit tensoriel)."""
+    """Calcule le produit de Kronecker ligne à ligne de deux matrices."""
     return (a[:, :, None] * b[:, None, :]).reshape(a.shape[0], -1)
 
-
 def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
-    """Déviance de Poisson totale."""
+    """Calcule la déviance de Poisson totale."""
     with np.errstate(divide="ignore", invalid="ignore"):
         term = np.where(y > 0.0, y * np.log(y / mu), 0.0)
     return float(2.0 * np.sum(term - (y - mu)))
 
-
 def _cholesky(m: np.ndarray) -> tuple[np.ndarray, bool]:
-    """Factorisation de Cholesky, avec une petite diagonale en cas d'échec numérique."""
+    """Calcule la factorisation de Cholesky avec régularisation diagonale minimale si nécessaire."""
     try:
         return scipy.linalg.cho_factor(m, check_finite=False)
     except np.linalg.LinAlgError:
@@ -182,46 +133,37 @@ def _cholesky(m: np.ndarray) -> tuple[np.ndarray, bool]:
         m[np.diag_indices_from(m)] += 1e-10 * float(np.trace(m)) / m.shape[0]
         return scipy.linalg.cho_factor(m, check_finite=False)
 
-
 @dataclass(frozen=True)
 class _PenaltyBlock:
-    """Pénalité d'un terme lisse sur ses colonnes."""
+    """Bloc de pénalité associé aux colonnes d'un terme lisse."""
 
     cols: slice
     matrix: np.ndarray
 
-
 def _penalty_matrix(p: int, blocks: Sequence[_PenaltyBlock], lambdas: np.ndarray) -> np.ndarray:
-    """Pénalité totale pour des lambdas donnés."""
+    """Assemble la matrice de pénalité totale pour un vecteur de paramètres `lambdas`."""
     s = np.zeros((p, p))
     for blk, lam in zip(blocks, lambdas):
         s[blk.cols, blk.cols] += lam * blk.matrix
     return s
 
-
 def _solve_working(a: np.ndarray, b: np.ndarray, zwz: float, s: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """Résout le système pénalisé de travail ; renvoie coefficients, somme des carrés pondérée et edf."""
+    """Résout le système pénalisé de travail et renvoie coefficients, somme des carrés et `edf`."""
     c = _cholesky(a + s)
     beta = scipy.linalg.cho_solve(c, b, check_finite=False)
     rss = max(zwz - 2.0 * float(beta @ b) + float(beta @ a @ beta), 0.0)
     edf = float(np.trace(scipy.linalg.cho_solve(c, a, check_finite=False)))
     return beta, rss, edf
 
-
 def _criterion_value(rss: float, edf: float, n: int, criterion: str, gamma: float) -> float:
-    """Critère de lissage du modèle de travail.
-
-    ``ubre`` : ``RSS + 2 gamma edf`` (C_p de Mallows à échelle connue ``phi = 1``, à une constante près) ;
-    ``gcv`` : ``n RSS / (n - gamma edf)^2``.
-    """
+    """Évalue le critère de lissage UBRE ou GCV du modèle de travail."""
     if criterion == "gcv":
         return n * rss / max(n - gamma * edf, 1.0) ** 2
     return rss + 2.0 * gamma * edf
 
-
 def _select_lambdas(a: np.ndarray, b: np.ndarray, zwz: float, blocks: Sequence[_PenaltyBlock], log_lambdas: np.ndarray,
                     grid: Sequence[float], n: int, sweeps: int = 2, *, criterion: str = "ubre", gamma: float = 1.5) -> np.ndarray:
-    """Minimise le critère de lissage (UBRE par défaut) terme par terme sur une grille de log10(lambda)."""
+    """Sélectionne les paramètres de lissage en minimisant le critère sur la grille `grid`."""
     p = a.shape[0]
     current = log_lambdas.copy()
     for _ in range(sweeps):
@@ -241,16 +183,16 @@ def _select_lambdas(a: np.ndarray, b: np.ndarray, zwz: float, blocks: Sequence[_
             break
     return current
 
-
 def _pirls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, blocks: Sequence[_PenaltyBlock], grid: Sequence[float],
            max_iter: int, tol: float, *, criterion: str = "ubre", gamma: float = 1.5) -> tuple[np.ndarray, np.ndarray, list[_PenaltyBlock], dict[str, Any]]:
-    """IRLS pénalisé : lambdas choisis par le critère tant qu'ils bougent, puis convergence à lambdas fixés."""
+    """Estime les coefficients et paramètres de lissage par IRLS pénalisé."""
     n, p = x.shape
     log_lam = np.zeros(len(blocks))
     beta = np.zeros(p)
     beta[0] = math.log(float(y.sum()) / float(np.exp(np.clip(offset, -30.0, 30.0)).sum()))
 
     def working(bet: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        """Calcule les quantités du système quadratique de travail en `bet`."""
         eta = np.clip(x @ bet + offset, -30.0, 30.0)
         mu = np.exp(eta)
         z = (eta - offset) + (y - mu) / mu
@@ -274,6 +216,7 @@ def _pirls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, blocks: Sequence[_P
     s = _penalty_matrix(p, blocks, 10.0**log_lam)
 
     def penalized(bet: np.ndarray) -> float:
+        """Calcule la déviance de Poisson pénalisée en `bet`."""
         return _poisson_deviance(y, np.exp(np.clip(x @ bet + offset, -30.0, 30.0))) + float(bet @ s @ bet)
 
     obj = penalized(beta)
@@ -294,39 +237,8 @@ def _pirls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, blocks: Sequence[_P
             break
     return beta, log_lam, blocks, {"a": a, "iterations": iterations, "converged": converged}
 
-
-# ---------------------------------------------------------------------------------------------
-# Modèle
-# ---------------------------------------------------------------------------------------------
-
-
 class PoissonGAMFrequencyModel(FrequencyModel):
-    """GAM de Poisson dérivé d'un GLM : codage paramétrique du GLM, splines pénalisées pour le continu.
-
-    Args:
-        spec: Spécification du GLM de départ.
-        name: Nom du modèle dans les sorties.
-        n_basis: Nombre de fonctions B-splines par variable continue.
-        degree: Degré des B-splines (3 : cubiques).
-        penalty_order: Ordre des différences pénalisées (2 : courbure).
-        log10_lambda_grid: Grille de recherche de log10(lambda).
-        criterion: Critère de choix des lambdas, ``"ubre"`` (défaut) ou ``"gcv"``.
-        gamma: Facteur de parcimonie du critère (>= 1 ; 1.5 par défaut).
-        knots: Placement des nœuds intérieurs, ``"hybrid"`` (défaut : moyenne des nœuds équidistants et
-            des quantiles d'exposition) ou ``"uniform"``.
-        boundary_quantiles: Quantiles d'exposition qui bornent le domaine des splines (au-delà, seule la
-            partie paramétrique prolonge l'effet).
-        interaction_smooths: Si True, ajoute un lissage ``ti`` à chaque interaction continue x continue.
-        n_inter_basis: Nombre de fonctions B-splines de chaque marge d'un ``ti``.
-        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
-        min_level_exposure: Exposition minimale d'une modalité gardée distincte (comme le GLM).
-        max_pirls_iter: Nombre maximal d'itérations de l'IRLS pénalisé.
-        pirls_tol: Tolérance relative sur la déviance pénalisée.
-
-    Raises:
-        TypeError: Si ``spec`` n'est pas une GLMSpec.
-        ValueError: Si un hyperparamètre est invalide.
-    """
+    """GAM de Poisson dérivé d'un GLM avec splines pénalisées sur les variables continues."""
 
     distribution: ClassVar[str] = "poisson"
     link_function: ClassVar[str] = "log"
@@ -351,6 +263,30 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         max_pirls_iter: int = 50,
         pirls_tol: float = 1e-8,
     ) -> None:
+        """Initialise un GAM de Poisson non ajusté à partir d'une spécification de GLM.
+
+        Args:
+            spec: Spécification du GLM de départ.
+            name: Nom du modèle dans les sorties.
+            n_basis: Nombre de fonctions B-splines par variable continue.
+            degree: Degré des B-splines (3 pour des splines cubiques).
+            penalty_order: Ordre des différences pénalisées (2 pour la courbure).
+            log10_lambda_grid: Grille de recherche de `log10(lambda)`.
+            criterion: Critère de sélection des paramètres de lissage (`"ubre"` ou `"gcv"`).
+            gamma: Facteur de parcimonie du critère (`>= 1`).
+            knots: Mode de placement des nœuds intérieurs (`"hybrid"` ou `"uniform"`).
+            boundary_quantiles: Quantiles d'exposition bornant le domaine des splines.
+            interaction_smooths: Si `True`, ajoute un lissage `ti` aux interactions continue-continue.
+            n_inter_basis: Nombre de fonctions B-splines par marge d'un terme `ti`.
+            reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
+            min_level_exposure: Exposition minimale d'une modalité gardée distincte.
+            max_pirls_iter: Nombre maximal d'itérations de l'IRLS pénalisé.
+            pirls_tol: Tolérance relative sur la déviance pénalisée.
+
+        Raises:
+            TypeError: Si `spec` n'est pas une instance de `GLMSpec`.
+            ValueError: Si un hyperparamètre est invalide.
+        """
         if not isinstance(spec, GLMSpec):
             raise TypeError(f"spec must be a GLMSpec, got {type(spec).__name__}")
         self._spec = spec
@@ -386,7 +322,16 @@ class PoissonGAMFrequencyModel(FrequencyModel):
 
     @classmethod
     def from_glm(cls, glm: PoissonGLMFrequencyModel, name: Optional[str] = None, **kwargs: Any) -> PoissonGAMFrequencyModel:
-        """GAM de même spécification et de mêmes réglages de codage qu'un GLM."""
+        """Construit un GAM reprenant la spécification et les réglages de codage d'un GLM.
+
+        Args:
+            glm: Modèle GLM de Poisson servant de référence.
+            name: Nom optionnel du GAM (dérivé de `glm.name` par défaut).
+            **kwargs: Hyperparamètres supplémentaires transmis au constructeur.
+
+        Returns:
+            Nouvelle instance non ajustée de `PoissonGAMFrequencyModel`.
+        """
         hp = glm.hyperparameters
         return cls(glm.spec, name=name or glm.name.replace("GLM", "GAM"), reference_prediction_year=glm.reference_prediction_year,
                    min_level_exposure=float(hp["min_level_exposure"]), **kwargs)
@@ -407,6 +352,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         return smooth_variables(self._spec)
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres du GAM."""
         return {
             "name": self._name,
             "spec": json.dumps(self._spec.to_dict(), sort_keys=True, ensure_ascii=True),
@@ -436,11 +382,9 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         object.__setattr__(clone, "_features", spec.variables)
         return clone
 
-    # --- termes lisses ---------------------------------------------------------------------
-
     @staticmethod
     def _scale_values(variable: str, ds: PolicyDataset, transform: str, shift: float) -> tuple[np.ndarray, np.ndarray]:
-        """Valeurs ``u`` de la variable sur l'échelle de la spline et masque des polices où elle est définie."""
+        """Calcule les valeurs `u` sur l'échelle de la spline et le masque d'activité."""
         x = numeric_values(variable, ds)
         act = active_mask(variable, ds) & np.isfinite(x)
         if transform == "log":
@@ -451,7 +395,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         return u, act
 
     def _learn_smooth(self, variable: str, ds: PolicyDataset, transform: str = "identity", shift: float = 0.0) -> Optional[dict[str, Any]]:
-        """Base, contraintes et pénalité de la spline d'une variable ; None si la variable est trop pauvre."""
+        """Apprend la base, les contraintes et la pénalité d'une spline, ou `None` si la variable est trop pauvre."""
         u, act = self._scale_values(variable, ds, transform, shift)
         ua = u[act]
         if np.unique(ua).size < _MIN_DISTINCT_FOR_SMOOTH:
@@ -474,18 +418,18 @@ class PoissonGAMFrequencyModel(FrequencyModel):
                 "fill": float(np.median(xa)), "u_fill": fill, "null_space": null_space, "penalty": penalty}
 
     def _smooth_basis(self, smooth: Mapping[str, Any], u: np.ndarray) -> np.ndarray:
-        """Colonnes contraintes d'une spline aux valeurs ``u`` (échelle de la spline)."""
+        """Évalue les colonnes contraintes d'une spline aux valeurs `u`."""
         return _bspline_basis(u, smooth["knots"], self._degree, smooth["u_min"], smooth["u_max"]) @ smooth["null_space"]
 
     def _smooth_columns(self, smooth: Mapping[str, Any], ds: PolicyDataset) -> np.ndarray:
-        """Colonnes contraintes d'une spline (ou d'un ``ti``) selon la base apprise."""
+        """Construit les colonnes contraintes d'une spline ou d'un terme tensoriel `ti`."""
         if smooth["kind"] == "ti":
             return self._tensor_columns(smooth, ds)
         u, act = self._scale_values(smooth["variable"], ds, smooth["transform"], smooth["shift"])
         return self._smooth_basis(smooth, np.where(act, u, smooth["u_fill"])) * act[:, None]
 
     def _tensor_marginal(self, ds: PolicyDataset, sm: Mapping[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
-        """Marge centrée d'un ``ti`` : B-splines à ``n_inter_basis`` fonctions sur le domaine de la spline principale."""
+        """Construit une marge B-splines centrée pour un terme produit tensoriel `ti`."""
         u, act = self._scale_values(sm["variable"], ds, sm["transform"], sm["shift"])
         ua = u[act]
         w = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)[act]
@@ -499,16 +443,13 @@ class PoissonGAMFrequencyModel(FrequencyModel):
                                                   "knots": knots, "center": center}
 
     def _marginal_columns(self, marg: Mapping[str, Any], ds: PolicyDataset) -> np.ndarray:
+        """Évalue les colonnes d'une marge centrée sur le jeu de données."""
         u, act = self._scale_values(marg["variable"], ds, marg["transform"], marg["shift"])
         basis = _bspline_basis(np.where(act, u, marg["u_fill"]), marg["knots"], self._degree, marg["u_min"], marg["u_max"])
         return (basis @ marg["center"]) * act[:, None]
 
     def _learn_tensor(self, sa: Mapping[str, Any], sb: Mapping[str, Any], ds: PolicyDataset, par_col: np.ndarray) -> Optional[list[dict[str, Any]]]:
-        """Lissage ``ti(u_a, u_b)`` : produit des marges centrées, orthogonal à la constante, aux effets principaux,
-        au plan bilinéaire ``u_a * u_b`` (espace nul des pénalités) et à la colonne d'interaction paramétrique.
-
-        Renvoie un élément par pénalité (deux, sur les mêmes colonnes), ou None si la base est vide.
-        """
+        """Apprend la base produit tensoriel `ti` et ses deux pénalités marginales, ou `None` si la base est vide."""
         ma, marg_a = self._tensor_marginal(ds, sa)
         mb, marg_b = self._tensor_marginal(ds, sb)
         tensor = _row_kron(ma, mb)
@@ -536,23 +477,26 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         return [dict(base, penalty=pen) for pen in penalties]
 
     def _tensor_columns(self, smooth: Mapping[str, Any], ds: PolicyDataset) -> np.ndarray:
+        """Évalue les colonnes contraintes d'un terme produit tensoriel `ti`."""
         marg_a, marg_b = smooth["margins"]
         return _row_kron(self._marginal_columns(marg_a, ds), self._marginal_columns(marg_b, ds)) @ smooth["null_space"]
 
-    # --- estimation ------------------------------------------------------------------------
-
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Estime les paramètres du GAM par IRLS pénalisé et calcule les diagnostics d'ajustement."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         if float(y.sum()) <= 0.0:
             raise ValueError("no claim in the training sample: cannot fit PoissonGAMFrequencyModel")
         years = self._effective_risk_years(prepared_dataset, fitting=True)
-        par_spec = _parametric_spec(self._spec)
+        # Regroupements appris sur la réponse (`fuse_level`) : réappris sur ce seul échantillon, avec le GLM
+        # paramétrique de même spécification, pour qu'aucun pli de validation n'y contribue.
+        spec = learn_spec_fusions(self._spec, prepared_dataset, make_model=self._fusion_glm)
+        par_spec = _parametric_spec(spec)
         design = GLMDesign.learn(par_spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
         x_par, names_par, slices = design.build(prepared_dataset, years)
         smooths, blocks, cols, names = [], [], [x_par], list(names_par)
         start = x_par.shape[1]
         learned: dict[str, dict[str, Any]] = {}
-        for v in smooth_variables(self._spec):
+        for v in smooth_variables(spec):
             form = par_spec.term(v).form
             transform = "log" if form == "log" else "identity"
             shift = float(design.bases[v]["shift"]) if transform == "log" else 0.0
@@ -569,7 +513,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             names.extend(f"s({v}).{j + 1}" for j in range(k))
             start += k
         if self._interaction_smooths:
-            for a, b in self._spec.interactions:
+            for a, b in spec.interactions:
                 key = f"{a} x {b}"
                 if a not in learned or b not in learned or key not in slices or slices[key].stop - slices[key].start != 1:
                     continue
@@ -627,39 +571,55 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             arr.flags.writeable = False
         return self._fitted_copy(
             prepared_dataset,
-            _design=design, _smooths=tuple(MappingProxyType(s) for s in smooths), _beta=beta, _names=tuple(names),
+            _spec=spec, _design=design, _smooths=tuple(MappingProxyType(s) for s in smooths), _beta=beta, _names=tuple(names),
             _slices=MappingProxyType(slices), _covariance=cov, _stats=MappingProxyType(stats), dispersion=phi,
         )
 
+    def _fusion_glm(self, spec: GLMSpec) -> PoissonGLMFrequencyModel:
+        """Construit le GLM paramétrique utilisé pour apprendre les regroupements `fuse_level`."""
+        return PoissonGLMFrequencyModel(spec, name=f"{self._name}_fusion", reference_prediction_year=self._reference_prediction_year,
+                                        min_level_exposure=self._min_level_exposure)
+
     def _design_matrix(self, dataset: PolicyDataset) -> np.ndarray:
+        """Assemble la matrice de design complète (partie paramétrique et termes lisses)."""
         assert self._design is not None and self._smooths is not None
         x_par, _, _ = self._design.build(dataset, self._effective_risk_years(dataset))
         return np.column_stack([x_par, *(self._smooth_columns(s, dataset) for s in self._smooths)])
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit le nombre attendu de sinistres pour chaque police du jeu de données."""
         assert self._beta is not None
         eta = self._design_matrix(dataset) @ self._beta + self._total_log_offset(dataset)
         return np.exp(np.clip(eta, -30.0, 30.0))
 
     def _require_fitted(self) -> None:
+        """Vérifie que le modèle est ajusté avant d'accéder aux résultats."""
         if not self._is_fitted:
             raise UnfittedModelError(f"{type(self).__name__} must be fitted first")
 
-    # --- résultats -------------------------------------------------------------------------
-
     def diagnostics_summary(self) -> dict[str, Any]:
-        """Effectifs, edf, déviances, dispersion, critères d'information et équilibre."""
+        """Renvoie les diagnostics globaux d'ajustement du GAM.
+
+        Returns:
+            Dictionnaire des effectifs, degrés de liberté effectifs, déviances, dispersion, critères
+            d'information et ratio d'équilibre.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+        """
         self._require_fitted()
         assert self._stats is not None
         return dict(self._stats)
 
     def smooth_summary(self) -> pd.DataFrame:
-        """Pour chaque lissage : edf de la partie non linéaire, log10(lambda) retenu et domaine.
+        """Résume les degrés de liberté effectifs, le lissage retenu et le domaine de chaque spline.
 
         Returns:
-            Tableau ``variable, kind, scale, edf_nonlinear, log10_lambda, n_coefficients, x_min, x_max`` ;
-            ``kind`` vaut ``s`` (spline d'une variable) ou ``ti`` (produit tensoriel d'une interaction),
-            ``scale`` l'échelle de la spline (``identity`` ou ``log``).
+            Tableau contenant `variable`, `kind` (`s` ou `ti`), `scale` (`identity`, `log` ou `tensor`),
+            `edf_nonlinear`, `log10_lambda`, `n_coefficients`, `x_min` et `x_max`.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         self._require_fitted()
         assert self._smooths is not None
@@ -681,10 +641,14 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         )
 
     def coefficient_table(self) -> pd.DataFrame:
-        """Coefficients de la partie paramétrique (sans les coefficients de spline), inférence quasi-Poisson.
+        """Renvoie les coefficients de la partie paramétrique avec inférence quasi-Poisson.
 
         Returns:
-            Tableau ``column, term, beta, relativity, ci_low, ci_high, se_quasipoisson, p_quasipoisson``.
+            Tableau contenant `column`, `term`, `beta`, `relativity`, `ci_low`, `ci_high`,
+            `se_quasipoisson` et `p_quasipoisson`.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         self._require_fitted()
         assert self._beta is not None and self._covariance is not None and self._names is not None and self._slices is not None
@@ -701,18 +665,19 @@ class PoissonGAMFrequencyModel(FrequencyModel):
                              "ci_low": np.exp(beta - _Z95 * se), "ci_high": np.exp(beta + _Z95 * se), "se_quasipoisson": se, "p_quasipoisson": p_q})
 
     def smooth_effect(self, variable: str, grid: Optional[Sequence[float]] = None, *, reference: Optional[float] = None) -> pd.DataFrame:
-        """Effet principal complet (partie paramétrique plus spline) d'une variable lissée, relatif à une référence.
+        """Calcule l'effet principal complet d'une variable lissée relativement à une valeur de référence.
 
         Args:
-            variable: Variable lissée.
-            grid: Valeurs où évaluer l'effet (101 points du domaine d'apprentissage par défaut).
-            reference: Valeur où la relativité vaut 1 (médiane d'apprentissage par défaut).
+            variable: Nom de la variable lissée.
+            grid: Valeurs d'évaluation (101 points sur le domaine d'apprentissage par défaut).
+            reference: Valeur de référence où la relativité vaut 1 (médiane d'apprentissage par défaut).
 
         Returns:
-            Tableau ``x, relativity, ci_low, ci_high`` (intervalles quasi-Poisson à 95 %).
+            Tableau contenant `x`, `relativity`, `ci_low` et `ci_high` (intervalles quasi-Poisson à 95 %).
 
         Raises:
-            KeyError: Si ``variable`` n'est pas lissée.
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+            KeyError: Si `variable` ne correspond pas à un terme lisse.
         """
         self._require_fitted()
         assert self._smooths is not None and self._design is not None and self._beta is not None and self._covariance is not None and self._slices is not None
@@ -724,6 +689,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         p = self._beta.size
 
         def rows(values: np.ndarray) -> np.ndarray:
+            """Construit les lignes de design paramétrique et lissée évaluées en `values`."""
             out = np.zeros((values.size, p))
             out[:, self._slices[variable]] = self._design.continuous_rows(variable, values)
             u = np.log(np.clip(values + sm["shift"], 1e-12, None)) if sm["transform"] == "log" else values
@@ -736,6 +702,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         return pd.DataFrame({"x": xs, "relativity": np.exp(eff), "ci_low": np.exp(eff - _Z95 * se), "ci_high": np.exp(eff + _Z95 * se)})
 
     def _rep_ok(self) -> bool:
+        """Vérifie la validité des hyperparamètres et la cohérence de l'état d'ajustement."""
         bq = getattr(self, "_boundary_quantiles", (0.0, 1.0))
         if not (
             isinstance(getattr(self, "_spec", None), GLMSpec)
@@ -763,6 +730,5 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         elif any(v is not None for v in learned):
             return False
         return super()._rep_ok()
-
 
 GAMFrequencyModel = PoissonGAMFrequencyModel

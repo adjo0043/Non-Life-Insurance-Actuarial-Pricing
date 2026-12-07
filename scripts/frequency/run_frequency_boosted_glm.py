@@ -1,18 +1,9 @@
-"""GLM boosté (GLM sélectionné en offset + gradient boosting de Poisson) pour les périls MD et BI.
+"""Ajuste un GLM boosté de fréquence pour les périls matériel (MD) et corporel (BI).
 
-Usage :
-    python scripts/frequency/run_frequency_boosted_glm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_boosted_glm
-        [--perils md bi] [--jobs 3] [--threads 2] [--backend lightgbm]
-
-``log mu = log e + eta_GLM(x) + f_GBM(x)`` (Slides 86-100). Pour chaque péril, le GLM retenu par
-run_frequency_glm.py est réestimé dans chaque pli de validation croisée sur les seules polices
-d'apprentissage du pli, puis des arbres peu profonds corrigent ses résidus. Grille compacte : profondeur
-d'interaction 1, 2 ou 3, taille minimale des feuilles adaptée au péril, et toute la trajectoire du nombre
-d'arbres, 0 arbre compris (le GLM seul). Le modèle retenu est le plus parcimonieux à moins d'une
-erreur-type appariée du minimum 5-CV (Slides 43, 50) : le GLM seul d'abord, puis la profondeur la plus
-faible, puis le moins d'arbres. Sur BI, peu sinistré, le GLM seul peut donc l'emporter.
-
-Sorties : summary_boosted_glm.csv et game_predictions_boosted_glm_<péril>.csv (aucune autre table ni figure).
+Pour chaque péril, le GLM retenu sert d'offset réestimé dans chaque pli de validation croisée,
+puis un gradient boosting de Poisson corrige ses résidus. La sélection applique la règle de
+parcimonie à une erreur-type appariée (en incluant le GLM seul à 0 arbre) et produit
+`summary_boosted_glm.csv` ainsi que `game_predictions_boosted_glm_<péril>.csv`.
 """
 
 from __future__ import annotations
@@ -57,8 +48,7 @@ from _common import (  # noqa: E402
     write_game_predictions,
 )
 
-# Grilles par péril : BI, quinze fois moins sinistré, appelle des feuilles plus grandes, une pénalité plus forte
-# et une trajectoire plus courte.
+# BI étant beaucoup moins sinistré que MD, sa grille impose des feuilles plus grandes, une pénalité plus forte et moins d'arbres.
 GRIDS: dict[str, dict[str, Any]] = {
     "md": {"depth": (1, 2, 3), "min_leaf": 1000, "min_hessian": 5.0, "reg_lambda": 10.0, "min_category_exposure": 1000.0,
            "trees": (0, *range(50, 1501, 50))},
@@ -73,19 +63,30 @@ MODEL_KEY = "BoostedGLM"
 # Le nombre de fils d'exécution ne change pas le modèle : il reste hors de la clé du cache.
 IGNORED_HYPERPARAMS = frozenset({"n_jobs"})
 
-
 @dataclass(frozen=True)
 class RunOptions:
-    """Options communes à tous les modèles d'un péril (transmises telles quelles aux processus parallèles)."""
+    """Options d'exécution communes aux modèles évalués pour un péril."""
 
     peril: str
     seed: int
     backend: str
     threads: int
 
-
 def boosted_glm(glm: PoissonGLMFrequencyModel, peril: str, depth: int, n_trees: int, *, seed: int, backend: str, threads: int) -> BoostedGLMFrequencyModel:
-    """GLM boosté d'un péril (mêmes réglages dans ce script et dans compare_frequency_models.py)."""
+    """Construit un modèle GLM boosté configuré pour un péril donné.
+
+    Args:
+        glm: Modèle GLM Poisson de référence utilisé comme offset.
+        peril: Code du péril (`md` ou `bi`).
+        depth: Profondeur d'interaction des arbres de boosting.
+        n_trees: Nombre d'arbres à ajouter au GLM.
+        seed: Graine aléatoire pour la reproductibilité.
+        backend: Moteur d'entraînement (`lightgbm` ou `sklearn`).
+        threads: Nombre de fils d'exécution alloués au moteur.
+
+    Returns:
+        Instance non ajustée de `BoostedGLMFrequencyModel`.
+    """
     g = GRIDS[peril]
     return BoostedGLMFrequencyModel(
         glm, ML_FEATURES, n_estimators=n_trees, learning_rate=LEARNING_RATE, interaction_depth=depth,
@@ -95,14 +96,14 @@ def boosted_glm(glm: PoissonGLMFrequencyModel, peril: str, depth: int, n_trees: 
         random_state=seed, n_jobs=threads, include_risk_year=True, backend=backend,
     )
 
-
 def _evaluate_trajectory(depth: int, glm: PoissonGLMFrequencyModel, data: PerilData, cache_dir: Path, opt: RunOptions) -> list[dict]:
-    """Déviances 5-CV de tout le nombre d'arbres d'une profondeur : un GLM et un boosting par pli (cache par point)."""
+    """Évalue en validation croisée 5 plis toute la trajectoire d'arbres pour une profondeur donnée."""
     start = time.time()
     trees = tuple(GRIDS[opt.peril]["trees"])
     key = cache_key(MODEL_KEY, data.peril)
 
     def make(t: int) -> BoostedGLMFrequencyModel:
+        """Instancie le GLM boosté pour un nombre d'arbres donné."""
         return boosted_glm(glm, opt.peril, depth, t, seed=opt.seed, backend=opt.backend, threads=opt.threads)
 
     sigs = {t: build_cv_signature(data.train, make(t), _transformers(), n_splits=N_SPLITS, random_state=CV_SEED,
@@ -113,7 +114,7 @@ def _evaluate_trajectory(depth: int, glm: PoissonGLMFrequencyModel, data: PerilD
         fids = np.full(data.train.size(), -1, dtype=np.int64)
         scores: dict[int, list[float]] = {t: [] for t in trees}
         for k, (tr_f, va_f, va_idx) in enumerate(data.folds):
-            # Le GLM est réestimé sur les seules polices d'apprentissage du pli.
+            # Réestimation du GLM sur les seules polices d'apprentissage du pli pour éviter toute fuite.
             ckpts = make(max(trees)).fit_tree_checkpoints(tr_f, trees)
             preds = BoostedGLMFrequencyModel.predict_checkpoints(ckpts, va_f)
             y_va = np.asarray(va_f.column_array("claim_number"), dtype=np.float64)
@@ -135,11 +136,19 @@ def _evaluate_trajectory(depth: int, glm: PoissonGLMFrequencyModel, data: PerilD
           f"(GLM seul : {rows[0]['dev_cv']:.6f} ; {time.time() - start:.0f} s)", flush=True)
     return rows
 
-
 def select_1se(grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Minimum 5-CV et réglage le plus parcimonieux à moins d'une erreur-type appariée de ce minimum.
+    """Sélectionne le réglage le plus parcimonieux à moins d'une erreur-type appariée du minimum 5-CV.
 
-    La parcimonie s'ordonne ainsi : GLM seul (0 arbre), puis profondeur d'interaction, puis nombre d'arbres.
+    L'ordre de parcimonie privilégie le GLM seul (0 arbre), puis la plus faible profondeur
+    d'interaction, puis le moins d'arbres.
+
+    Args:
+        grid: Tableau des résultats de validation croisée par profondeur et nombre d'arbres.
+        data: Données et découpage en plis du péril évalué.
+
+    Returns:
+        Tuple contenant la grille enrichie des écarts appariés, la ligne du minimum 5-CV et la
+        ligne retenue selon la règle d'une erreur-type.
     """
     fold_cols = [f"pli_{k + 1}" for k in range(len(data.folds))]
     fold_sizes = np.array([len(idx) for _, _, idx in data.folds], dtype=np.float64)
@@ -158,9 +167,17 @@ def select_1se(grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Se
     out["chosen_1se"] = out.index == best_idx
     return out, out.loc[min_idx], out.loc[best_idx]
 
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Réglage, validation croisée et prédictions game du GLM boosté d'un péril."""
+    """Exécute la sélection, la validation croisée et les prédictions du GLM boosté pour un péril.
+
+    Args:
+        data: Données d'apprentissage, de jeu et plis de validation du péril.
+        args: Arguments de ligne de commande.
+        outdir: Répertoire de sortie des tables et prédictions.
+
+    Returns:
+        Dictionnaire de synthèse des métriques et hyperparamètres retenus pour le péril.
+    """
     start, peril = time.time(), data.peril
     cache_dir = resolve_oof_cache_dir(outdir)
     glm = selected_glm(peril, outputs_root(outdir))
@@ -209,14 +226,12 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
           f"T={int(best_min['n_trees'])} ; terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-
 def _default_backend() -> str:
-    """``lightgbm`` s'il est installé, ``sklearn`` sinon."""
+    """Retourne `lightgbm` s'il est disponible, sinon `sklearn`."""
     return "lightgbm" if importlib.util.find_spec("lightgbm") is not None else "sklearn"
 
-
 def main() -> None:
-    """Exécute le GLM boosté pour les périls demandés."""
+    """Lance l'ajustement du GLM boosté pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -236,7 +251,6 @@ def main() -> None:
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_boosted_glm", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

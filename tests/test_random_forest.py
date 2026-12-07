@@ -12,28 +12,33 @@ from _common import ML_FEATURES
 
 PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
 
-
 @pytest.fixture(scope="module")
 def md_split(prepared_md):
-    """Deux sous-échantillons MD disjoints (apprentissage, validation) de taille réduite."""
+    """Construit deux sous-échantillons MD disjoints pour l'apprentissage et la validation.
+
+    Args:
+        prepared_md: Couple `(train, game)` préparé issu de la fixture `prepared_md`.
+
+    Returns:
+        Couple `(train, valid)` de taille réduite.
+    """
     ds = prepared_md[0].for_peril("md")
     idx = np.random.default_rng(0).permutation(ds.size())
     return ds.subset_by_indices(np.sort(idx[:30000])), ds.subset_by_indices(np.sort(idx[30000:45000]))
 
-
 def _rf(**kw) -> PoissonRandomForestFrequencyModel:
+    """Instancie une forêt aléatoire de Poisson préconfigurée pour les tests."""
     params = dict(n_estimators=20, max_features=4, min_samples_leaf=300, min_leaf_exposure=30.0, leaf_prior_gamma=1.0,
                   min_category_exposure=300.0, cat_smooth=50.0, random_state=5, n_jobs=2)
     params.update(kw)
     return PoissonRandomForestFrequencyModel(PHASE, ML_FEATURES, **params)
 
-
 def _claims(ds) -> np.ndarray:
+    """Extrait le vecteur du nombre de sinistres en flottants."""
     return np.asarray(ds.column_array("claim_number"), dtype=np.float64)
 
-
 def test_geography_rare_levels_and_structural_missing(md_split):
-    """Région et province remplacent le code postal, une colonne par variable, âge secondaire absent à 999."""
+    """Vérifie la géographie dérivée, le regroupement des modalités rares et la sentinelle d'absence de `driv_y_age`."""
     train, valid = md_split
     rf = _rf().fit(train)
     be = rf._backend
@@ -51,7 +56,7 @@ def test_geography_rare_levels_and_structural_missing(md_split):
     assert MISSING_SENTINEL not in set(pdp["value"].tolist())
     missing = rf.partial_dependence(valid, "driv_y_age", grid=[np.nan], max_rows=2000)
     assert np.isfinite(missing["annual_frequency"]).all()
-    # Les modalités peu exposées rejoignent la modalité rare, qui sert aussi aux modalités inconnues.
+    # Les modalités peu exposées rejoignent la catégorie rare, utilisée aussi pour les modalités inconnues.
     y = _claims(train)
     expo = np.asarray(train.column_array("admi_risk_exposure"), dtype=np.float64)
     schema = _rf(min_category_exposure=2000.0)._learn_schema(train, y, expo)
@@ -63,9 +68,8 @@ def test_geography_rare_levels_and_structural_missing(md_split):
     for level in make["levels"][:-1]:
         assert expo[labels == level].sum() >= 2000.0
 
-
 def test_oof_encoding_ignores_own_claims(md_split):
-    """L'encodage d'apprentissage d'une police ne dépend pas de ses propres sinistres (Slides 40-42)."""
+    """Vérifie que l'encodage hors pli d'une police ne dépend pas de ses propres sinistres."""
     train, _ = md_split
     model = _rf()
     y = _claims(train)
@@ -78,16 +82,15 @@ def test_oof_encoding_ignores_own_claims(md_split):
     assert oof_cols and two_level
     assert not np.allclose(x[:, oof_cols], full[:, oof_cols])
     np.testing.assert_array_equal(x[:, two_level], full[:, two_level])
-    # Ajouter des sinistres à une police ne change pas son propre encodage hors pli.
+    # Modifier les sinistres d'une police ne doit pas changer son propre encodage hors pli.
     i = int(np.flatnonzero(y == 0)[0])
     y2 = y.copy()
     y2[i] = 5.0
     x2 = model._training_matrix(train, schema, y2, volumes, seed=11)
     np.testing.assert_array_equal(x2[i, oof_cols], x[i, oof_cols])
 
-
 def test_noise_categorical_does_not_dominate(md_split):
-    """Un code postal de pur bruit à 50 modalités reste sans importance et ne dégrade pas la validation."""
+    """Vérifie qu'une variable catégorielle purement aléatoire reste d'importance faible et ne dégrade pas la validation."""
     train, valid = md_split
     rng = np.random.default_rng(3)
     noisy_tr = train._with_col_overrides({"geo_postcode_2digits": rng.integers(10, 60, train.size())})
@@ -104,9 +107,8 @@ def test_noise_categorical_does_not_dominate(md_split):
     dev_clean = mean_poisson_deviance(y, without.predict(valid))
     assert (dev_noise - dev_clean) * y.size < 5.0
 
-
 def test_leaves_balance_and_checkpoints(md_split):
-    """Volume minimal des feuilles, crédibilité des feuilles, équilibre exact et trajectoire identique à fit()."""
+    """Vérifie l'exposition minimale des feuilles, leur crédibilité, l'équilibre global et les points de contrôle."""
     train, valid = md_split
     y = _claims(train)
     ckpts = _rf(n_estimators=20).fit_tree_checkpoints(train, [8, 20])
@@ -124,14 +126,13 @@ def test_leaves_balance_and_checkpoints(md_split):
         assert tree.tree_.weighted_n_node_samples[leaves].min() >= 30.0 * (1.0 - 1e-9)
     half, full = ckpts[20].predict(valid.with_exposure(0.5)), ckpts[20].predict(valid.with_exposure(1.0))
     np.testing.assert_allclose(half, 0.5 * full, rtol=1e-10)
-    # Une crédibilité forte rapproche chaque feuille de la fréquence du tirage : prédictions plus resserrées.
+    # Une crédibilité plus forte resserre les prédictions vers la fréquence moyenne du tirage.
     raw = _rf(leaf_prior_gamma=0.0, n_estimators=8).fit(train).predict_annual_frequency(valid)
     shrunk = _rf(leaf_prior_gamma=50.0, n_estimators=8).fit(train).predict_annual_frequency(valid)
     assert np.std(np.log(shrunk)) < np.std(np.log(raw))
 
-
 def test_oob_path_matches_backend(md_split):
-    """La trajectoire hors sac applique l'équilibre global et finit sur la déviance hors sac du modèle."""
+    """Vérifie la cohérence entre la trajectoire de déviance hors sac et la déviance hors sac finale du modèle."""
     train, _ = md_split
     rf = _rf(n_estimators=15).fit(train)
     path = rf.oob_deviance_path(train)
@@ -142,9 +143,8 @@ def test_oob_path_matches_backend(md_split):
     with pytest.raises(ValueError):
         rf.oob_deviance_path(train.subset_by_indices(np.arange(100)))
 
-
 def test_hyperparameter_contract():
-    """Hyperparamètres invalides refusés ; les nouveaux réglages font partie de la signature du modèle."""
+    """Vérifie l'exposition des hyperparamètres dans la signature du modèle et le rejet des valeurs invalides."""
     hp = dict(_rf().hyperparameters)
     for key in ("min_leaf_exposure", "leaf_prior_gamma", "geo_granularity", "min_category_exposure", "cat_smooth"):
         assert key in hp
@@ -153,9 +153,8 @@ def test_hyperparameter_contract():
         with pytest.raises(ValueError):
             _rf(**bad)
 
-
 def test_select_1se_prefers_large_leaves_then_small_mtry():
-    """La règle 1-ET retient les feuilles les plus grandes, puis le mtry le plus petit, parmi les couples équivalents."""
+    """Vérifie que la règle à une erreur-type retient les feuilles les plus grandes puis le plus petit `mtry`."""
     import pandas as pd
     from types import SimpleNamespace
 
@@ -165,9 +164,9 @@ def test_select_1se_prefers_large_leaves_then_small_mtry():
     data = SimpleNamespace(folds=tuple((None, None, np.arange(100)) for _ in range(5)))
     base = np.array([0.180, 0.181, 0.179, 0.182, 0.180])
     shifts = {
-        (6, 500): np.zeros(5),  # minimum 5-CV
-        (4, 1000): np.array([2e-4, -1e-4, 1e-4, -2e-4, 5e-5]),  # équivalent
-        (2, 1000): np.array([3e-4, -2e-4, 1e-4, -1e-4, 0.0]),  # équivalent, mtry plus petit
+        (6, 500): np.zeros(5),  # minimum en validation croisée
+        (4, 1000): np.array([2e-4, -1e-4, 1e-4, -2e-4, 5e-5]),  # équivalent au minimum
+        (2, 1000): np.array([3e-4, -2e-4, 1e-4, -1e-4, 0.0]),  # équivalent avec mtry plus petit
         (1, 5000): np.full(5, 1e-2),  # nettement moins bon
     }
     rows = []

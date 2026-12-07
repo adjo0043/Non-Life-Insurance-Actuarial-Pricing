@@ -37,32 +37,27 @@ __all__ = [
     "extract_flg_veh_age",
 ]
 
-# Modalité par défaut attribuée aux catégories jamais vues à l'entraînement.
+# Modalité de remplacement pour les catégories rares ou inconnues à l'entraînement.
 UNSEEN_CATEGORY_TOKEN: Final[str] = "_OTHER_OR_UNSEEN_"
 
-
 def _is_int(x: object) -> bool:
-    """Renvoie True si x est un entier et non un booléen."""
+    """Renvoie `True` si `x` est un entier et non un booléen."""
     return isinstance(x, int) and not isinstance(x, bool)
 
-
 def _is_finite_real(x: object) -> bool:
-    """Renvoie True si x est un nombre réel fini (hors booléen)."""
+    """Renvoie `True` si `x` est un réel fini hors booléen."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
-
 def _is_clean_str(x: object) -> bool:
-    """Renvoie True si x est une chaîne non vide sans espaces superflus aux extrémités."""
+    """Renvoie `True` si `x` est une chaîne non vide sans espaces en bordure."""
     return isinstance(x, str) and bool(x) and x == x.strip()
 
-
 def _is_valid_category_set(categories: object) -> bool:
-    """Renvoie True si categories est un frozenset de chaînes propres."""
+    """Renvoie `True` si `categories` est un `frozenset` de chaînes propres."""
     return isinstance(categories, frozenset) and all(_is_clean_str(item) for item in categories)
 
-
 class FeatureTransformer(ABC):
-    """Classe de base pour les transformateurs de variables."""
+    """Classe de base abstraite pour les transformateurs de variables."""
 
     _is_fitted: bool = False
 
@@ -78,10 +73,10 @@ class FeatureTransformer(ABC):
             dataset: Jeu de données d'entraînement non vide.
 
         Returns:
-            Une nouvelle instance ajustée du transformateur.
+            Nouvelle instance ajustée du transformateur.
 
         Raises:
-            TypeError: Si dataset n'est pas un PolicyDataset.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
             EmptyDatasetError: Si le jeu de données est vide.
         """
         if not isinstance(dataset, PolicyDataset):
@@ -113,7 +108,7 @@ class FeatureTransformer(ABC):
         modified_cols: Mapping[str, np.ndarray],
         extra_indicators: Optional[Mapping[str, Optional[np.ndarray]]] = None,
     ) -> PolicyDataset:
-        """Construit le jeu transformé en propageant les colonnes non modifiées et les indicateurs."""
+        """Construit le jeu transformé en propageant les colonnes inchangées et les indicateurs."""
         pre_missing_ycf = source._col_cache.get("flg_missing_ycf")
         if pre_missing_ycf is None:
             source.column_array("flg_missing_ycf")
@@ -142,11 +137,11 @@ class FeatureTransformer(ABC):
             dataset: Jeu de données non vide à transformer.
 
         Returns:
-            Un nouveau PolicyDataset contenant les polices transformées.
+            Nouveau `PolicyDataset` contenant les polices transformées.
 
         Raises:
             UnfittedModelError: Si le transformateur n'a pas encore été ajusté.
-            TypeError: Si dataset n'est pas un PolicyDataset.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
             EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_transform_dataset(dataset)
@@ -169,19 +164,25 @@ class FeatureTransformer(ABC):
 
     @abstractmethod
     def _fit_impl(self, dataset: PolicyDataset) -> Self:
-        """Implémentation interne de l'ajustement propre à chaque sous-classe."""
+        """Implémente l'ajustement interne propre à chaque sous-classe."""
         raise NotImplementedError
 
     @abstractmethod
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
-        """Transforme une police individuelle et renvoie une nouvelle instance."""
+        """Transforme une police individuelle et renvoie une nouvelle instance.
+
+        Args:
+            record: Police à transformer.
+
+        Returns:
+            Nouvelle police transformée.
+        """
         raise NotImplementedError
 
     @abstractmethod
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence interne des attributs du transformateur."""
         raise NotImplementedError
-
 
 # Colonnes numériques explicatives pour lesquelles des médianes de secours sont calculées.
 _FALLBACK_NUMERIC_COLUMNS: Final[tuple[str, ...]] = (
@@ -194,40 +195,35 @@ _FALLBACK_NUMERIC_COLUMNS: Final[tuple[str, ...]] = (
     "cont_seniority",
 )
 
-
-# Variables que UpperBoundCapper sait plafonner, avec la partie de la police qui les porte.
+# Variables plafonnables par UpperBoundCapper et sous-objet porteur sur la police.
 _CAPPABLE_FEATURES: Final[Mapping[str, Optional[str]]] = MappingProxyType({"veh_age": "vehicle", "cont_seniority": None})
-
 
 @dataclass(frozen=True)
 class UpperBoundCapper(FeatureTransformer):
-    """Transformateur qui plafonne des variables entières à une borne supérieure.
-
-    Les indicateurs d'origine (``flg_veh_age`` notamment) sont calculés avant le plafonnement
-    et conservés, si bien que l'information "au-delà de la borne" n'est pas perdue.
+    """Plafonne des variables entières à une borne supérieure en conservant leurs indicateurs pré-plafonnement.
 
     Args:
-        bounds: Borne supérieure de chaque variable plafonnée (``veh_age`` et ``cont_seniority``).
+        bounds: Borne supérieure de chaque variable plafonnée (`veh_age`, `cont_seniority`).
     """
 
     bounds: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({"veh_age": VEHICLE_AGE_CAP}))
     _is_fitted: bool = False
 
     def __post_init__(self) -> None:
-        """Fige les bornes en lecture seule."""
+        """Fige les bornes en lecture seule et vérifie l'invariant de représentation."""
         if isinstance(self.bounds, Mapping) and not isinstance(self.bounds, MappingProxyType):
             object.__setattr__(self, "bounds", MappingProxyType(dict(self.bounds)))
         if not self._rep_ok():
             raise ValueError(f"bounds must map {sorted(_CAPPABLE_FEATURES)} to integers >= 0, got {dict(self.bounds)!r}")
 
     def _rep_ok(self) -> bool:
-        """Chaque variable est plafonnable et chaque borne est un entier positif."""
+        """Vérifie que chaque variable est plafonnable avec une borne entière positive ou nulle."""
         return isinstance(self.bounds, Mapping) and len(self.bounds) > 0 and all(
             k in _CAPPABLE_FEATURES and isinstance(v, int) and not isinstance(v, bool) and v >= 0 for k, v in self.bounds.items()
         )
 
     def _fit_impl(self, dataset: PolicyDataset) -> Self:
-        """Marque le transformateur comme ajusté (les bornes sont fixées à l'avance)."""
+        """Marque le transformateur comme ajusté sans modifier les bornes prédéfinies."""
         return dataclasses.replace(self, _is_fitted=True)
 
     def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
@@ -237,7 +233,12 @@ class UpperBoundCapper(FeatureTransformer):
             dataset: Jeu de données non vide à transformer.
 
         Returns:
-            Nouveau PolicyDataset plafonné.
+            Nouveau `PolicyDataset` plafonné.
+
+        Raises:
+            UnfittedModelError: Si le transformateur n'est pas ajusté.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_transform_dataset(dataset)
         veh_cap = int(self.bounds.get("veh_age", VEHICLE_AGE_CAP))
@@ -267,13 +268,16 @@ class UpperBoundCapper(FeatureTransformer):
         )
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
-        """Renvoie la police avec ses variables ramenées sous leur borne.
+        """Renvoie la police avec ses variables ramenées sous leur borne supérieure.
 
         Args:
             record: Police à transformer.
 
         Returns:
-            Police plafonnée (la même instance si rien ne change).
+            Police plafonnée, ou la même instance si aucune valeur ne dépasse sa borne.
+
+        Raises:
+            TypeError: Si `record` n'est pas un `PolicyRecord`.
         """
         if not isinstance(record, PolicyRecord):
             raise TypeError(f"record must be a PolicyRecord, got {type(record).__name__}")
@@ -290,22 +294,16 @@ class UpperBoundCapper(FeatureTransformer):
                 out = dataclasses.replace(out, **{part: dataclasses.replace(holder, **{feature: bound})})
         return out
 
-
 _CLIPPABLE_VEHICLE_FEATURES: Final[tuple[str, ...]] = ("veh_power", "veh_value", "veh_weight")
-
 
 @dataclass(frozen=True)
 class QuantileClipper(FeatureTransformer):
-    """Transformateur qui ramène des caractéristiques du véhicule entre deux quantiles.
-
-    Les quantiles sont appris sur l'échantillon d'ajustement seul. Une valeur sous le quantile
-    bas, comme un poids ou une puissance nuls, prend la valeur de ce quantile ; une valeur
-    au-dessus du quantile haut prend la valeur du quantile haut.
+    """Écrête des caractéristiques du véhicule entre deux quantiles appris à l'entraînement.
 
     Args:
-        features: Variables traitées, parmi ``veh_power``, ``veh_value`` et ``veh_weight``.
-        lower: Niveau du quantile bas, dans [0, 0.5[.
-        upper: Niveau du quantile haut, dans ]0.5, 1].
+        features: Variables traitées parmi `veh_power`, `veh_value` et `veh_weight`.
+        lower: Niveau du quantile inférieur dans [0, 0.5[.
+        upper: Niveau du quantile supérieur dans ]0.5, 1].
     """
 
     features: tuple[str, ...] = _CLIPPABLE_VEHICLE_FEATURES
@@ -315,12 +313,12 @@ class QuantileClipper(FeatureTransformer):
     _is_fitted: bool = False
 
     def __post_init__(self) -> None:
-        """Vérifie les paramètres."""
+        """Vérifie la validité des paramètres d'écrêtement."""
         if not self._rep_ok():
             raise ValueError(f"invalid QuantileClipper: features={self.features!r}, lower={self.lower!r}, upper={self.upper!r}")
 
     def _rep_ok(self) -> bool:
-        """Variables connues et sans doublon, niveaux ordonnés, bornes présentes une fois ajusté."""
+        """Vérifie les variables, l'ordre des quantiles et la cohérence des bornes apprises."""
         ok = (isinstance(self.features, tuple) and len(self.features) > 0 and len(set(self.features)) == len(self.features)
               and all(f in _CLIPPABLE_VEHICLE_FEATURES for f in self.features)
               and isinstance(self.lower, float) and isinstance(self.upper, float) and 0.0 <= self.lower < 0.5 < self.upper <= 1.0)
@@ -330,7 +328,10 @@ class QuantileClipper(FeatureTransformer):
 
     @property
     def bounds(self) -> Mapping[str, tuple[float, float]]:
-        """Bornes apprises, par variable.
+        """Renvoie les bornes apprises par variable.
+
+        Returns:
+            Dictionnaire en lecture seule associant chaque variable au couple `(borne_basse, borne_haute)`.
 
         Raises:
             UnfittedModelError: Si le transformateur n'est pas ajusté.
@@ -340,7 +341,7 @@ class QuantileClipper(FeatureTransformer):
         return self._bounds
 
     def _fit_impl(self, dataset: PolicyDataset) -> Self:
-        """Apprend les deux quantiles de chaque variable sur l'échantillon d'ajustement."""
+        """Apprend les quantiles inférieur et supérieur de chaque variable sur le jeu d'entraînement."""
         bounds = {}
         for feature in self.features:
             values = np.asarray(dataset.column_array(feature), dtype=np.float64)
@@ -357,7 +358,12 @@ class QuantileClipper(FeatureTransformer):
             dataset: Jeu de données non vide à transformer.
 
         Returns:
-            Nouveau PolicyDataset écrêté aux quantiles.
+            Nouveau `PolicyDataset` écrêté aux quantiles appris.
+
+        Raises:
+            UnfittedModelError: Si le transformateur n'est pas ajusté.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_transform_dataset(dataset)
         src_records = dataset._records
@@ -387,7 +393,11 @@ class QuantileClipper(FeatureTransformer):
             record: Police à transformer.
 
         Returns:
-            Police corrigée (la même instance si rien ne change).
+            Police corrigée, ou la même instance si aucune valeur ne sort des bornes.
+
+        Raises:
+            TypeError: Si `record` n'est pas un `PolicyRecord`.
+            UnfittedModelError: Si le transformateur n'est pas ajusté.
         """
         if not isinstance(record, PolicyRecord):
             raise TypeError(f"record must be a PolicyRecord, got {type(record).__name__}")
@@ -401,14 +411,13 @@ class QuantileClipper(FeatureTransformer):
                 changes[feature] = type(value)(clipped)
         return record if not changes else dataclasses.replace(record, vehicle=dataclasses.replace(vehicle, **changes))
 
-
 @dataclass(frozen=True)
 class DriverAgeCapper(FeatureTransformer):
-    """Transformateur plafonnant l'âge des conducteurs dans l'intervalle [min_age, max_age].
+    """Plafonne l'âge des conducteurs dans l'intervalle `[min_age, max_age]`.
 
     Args:
-        min_age: Âge minimum (par défaut 18 ans).
-        max_age: Âge maximum (par défaut 80 ans).
+        min_age: Âge minimal autorisé (18 ans par défaut).
+        max_age: Âge maximal autorisé (80 ans par défaut).
     """
 
     min_age: int = DRIVER_AGE_CAPPING_BOUNDS[0]
@@ -420,14 +429,18 @@ class DriverAgeCapper(FeatureTransformer):
         return dataclasses.replace(self, _is_fitted=True)
 
     def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
-        """Applique l'écrêtement de l'âge à toutes les polices et conserve l'indicateur d'écrêtement.
+        """Applique l'écrêtement de l'âge aux polices et conserve les indicateurs pré-écrêtement.
 
         Args:
             dataset: Jeu de données non vide à transformer.
 
         Returns:
-            Nouveau PolicyDataset valide avec les âges plafonnés, ``flg_driv_m_age`` et
-            ``flg_driv_y_age`` calculés avant écrêtement.
+            Nouveau `PolicyDataset` avec les âges plafonnés et les indicateurs `flg_driv_m_age` et `flg_driv_y_age` calculés avant écrêtement.
+
+        Raises:
+            UnfittedModelError: Si le transformateur n'est pas ajusté.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_transform_dataset(dataset)
         default_bounds = (self.min_age, self.max_age) == DRIVER_AGE_CAPPING_BOUNDS
@@ -472,17 +485,17 @@ class DriverAgeCapper(FeatureTransformer):
         )
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
-        """Renvoie une nouvelle police avec les âges des conducteurs ramenés dans [min_age, max_age].
+        """Renvoie une nouvelle police avec les âges des conducteurs ramenés dans `[min_age, max_age]`.
 
         Args:
             record: Police à transformer.
 
         Returns:
-            Police avec profil conducteur mis à jour.
+            Police avec profil conducteur mis à jour, ou la même instance si rien ne change.
 
         Raises:
-            TypeError: Si record n'est pas un PolicyRecord.
-            ValueError: Si min_age > max_age.
+            TypeError: Si `record` n'est pas un `PolicyRecord`.
+            ValueError: Si `min_age` dépasse `max_age`.
         """
         if not isinstance(record, PolicyRecord):
             raise TypeError(f"record must be a PolicyRecord, got {type(record).__name__}")
@@ -492,14 +505,13 @@ class DriverAgeCapper(FeatureTransformer):
         return dataclasses.replace(record, driver=capped_driver)
 
     def _rep_ok(self) -> bool:
-        """Vérifie que les bornes d'âge sont cohérentes."""
+        """Vérifie que les bornes d'âge sont entières et ordonnées dans la plage autorisée."""
         if not isinstance(self._is_fitted, bool):
             return False
         if not (_is_int(self.min_age) and _is_int(self.max_age)):
             return False
         lo, hi = DRIVER_AGE_RANGE
         return lo <= self.min_age <= self.max_age <= hi
-
 
 def _select_frequent_categories(
     values: list[str],
@@ -509,7 +521,7 @@ def _select_frequent_categories(
     min_frequency: float,
     min_count: int,
 ) -> frozenset[str]:
-    """Sélectionne les modalités respectant les seuils d'exposition et de fréquence."""
+    """Sélectionne les modalités respectant les seuils d'effectif, d'exposition et de fréquence."""
     n = max(len(values), 1)
     counts: dict[str, int] = {}
     exp_sums: dict[str, float] = {}
@@ -524,26 +536,22 @@ def _select_frequent_categories(
     )
     if kept:
         return kept
-    # Repli sur la modalité principale si les seuils filtrent tout sur un très petit échantillon
+    # Repli sur la modalité principale si les seuils excluent toutes les catégories sur un petit échantillon.
     top_cat = max(counts.keys(), key=lambda c: (exp_sums[c], counts[c]))
     return frozenset({top_cat})
 
-
 @dataclass(frozen=True)
 class CategoryHarmonizer(FeatureTransformer):
-    """Transformateur mémorisant les modalités des variables catégorielles du véhicule.
-
-    Lors de la transformation, toute modalité rare à l'entraînement ou absente (inconnue
-    dans ``game``) est remplacée par ``"_OTHER_OR_UNSEEN_"`` pour éviter les erreurs de prédiction.
+    """Harmonise les modalités catégorielles du véhicule en regroupant les catégories rares ou inconnues sous `_OTHER_OR_UNSEEN_`.
 
     Args:
         known_veh_make: Marques de véhicules retenues à l'entraînement.
         known_veh_fuel: Types de carburant retenus à l'entraînement.
         known_veh_type: Types de carrosserie retenus à l'entraînement.
         known_veh_use: Types d'usage retenus à l'entraînement.
-        min_exposure: Exposition minimale cumulée pour conserver une modalité (par défaut 0.0).
-        min_frequency: Fréquence relative minimale sur ``train`` (par défaut 0.0).
-        min_count: Effectif minimal de polices sur ``train`` (par défaut 1).
+        min_exposure: Exposition cumulée minimale pour conserver une modalité.
+        min_frequency: Fréquence relative minimale pour conserver une modalité.
+        min_count: Effectif minimal de polices pour conserver une modalité.
     """
 
     known_veh_make: frozenset[str] = field(default_factory=frozenset)
@@ -610,13 +618,18 @@ class CategoryHarmonizer(FeatureTransformer):
         )
 
     def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
-        """Remplace par lot les modalités véhicule rares ou inconnues par ``"_OTHER_OR_UNSEEN_"``.
+        """Remplace par lot les modalités véhicule rares ou inconnues par `_OTHER_OR_UNSEEN_`.
 
         Args:
             dataset: Jeu de données non vide à harmoniser.
 
         Returns:
-            Nouveau PolicyDataset dont les modalités inconnues ont été regroupées.
+            Nouveau `PolicyDataset` dont les modalités inconnues ont été regroupées.
+
+        Raises:
+            UnfittedModelError: Si le transformateur n'est pas ajusté.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_transform_dataset(dataset)
         cat_specs = (
@@ -649,17 +662,17 @@ class CategoryHarmonizer(FeatureTransformer):
         return self._build_transformed_dataset(dataset, records, modified_cols)
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
-        """Remplace toute modalité véhicule rare ou inconnue par ``"_OTHER_OR_UNSEEN_"``.
+        """Remplace toute modalité véhicule rare ou inconnue par `_OTHER_OR_UNSEEN_`.
 
         Args:
             record: Police à harmoniser.
 
         Returns:
-            Nouvelle police dont les modalités inconnues ont été regroupées.
+            Nouvelle police dont les modalités inconnues ont été regroupées, ou la même instance si rien ne change.
 
         Raises:
             UnfittedModelError: Si le transformateur n'a pas été ajusté.
-            TypeError: Si record n'est pas un PolicyRecord.
+            TypeError: Si `record` n'est pas un `PolicyRecord`.
         """
         if not self._is_fitted:
             raise UnfittedModelError(
@@ -692,7 +705,7 @@ class CategoryHarmonizer(FeatureTransformer):
         return dataclasses.replace(record, vehicle=harmonized_vehicle)
 
     def _rep_ok(self) -> bool:
-        """Vérifie la cohérence des ensembles de modalités connues et des seuils."""
+        """Vérifie la cohérence des ensembles de modalités connues et des seuils de sélection."""
         if not isinstance(self._is_fitted, bool):
             return False
         if not (_is_finite_real(self.min_exposure) and self.min_exposure >= 0.0):
@@ -713,18 +726,15 @@ class CategoryHarmonizer(FeatureTransformer):
             return all(len(s) > 0 for s in sets)
         return all(len(s) == 0 for s in sets)
 
-
 @dataclass(frozen=True)
 class MissingValueImputer(FeatureTransformer):
-    """Transformateur gérant les valeurs manquantes selon les règles métier du portefeuille.
+    """Impute les valeurs manquantes selon les règles métier du portefeuille, calibrées sur l'échantillon d'entraînement.
 
-    Calibre uniquement sur ``train`` :
-    - la médiane de ``driv_y_age`` uniquement sur les polices où un second conducteur est
-      déclaré (``driv_y_add_flg == 1``) et où ``driv_y_age`` est renseigné ;
-    - la médiane de ``veh_years_claim_free`` (conservée à titre optionnel uniquement : par défaut
-      ``impute_claim_free_years=False`` afin de ne pas écraser ~71 % de valeurs manquantes par une
-      médiane artificielle, l'absence étant portée par l'indicatrice ``flg_missing_ycf``) ;
-    - les médianes de secours des autres variables numériques explicatives.
+    Args:
+        median_claim_free_years: Médiane d'années sans sinistre apprise à l'entraînement.
+        median_young_driver_age: Médiane d'âge des seconds conducteurs déclarés apprise à l'entraînement.
+        fallback_medians: Médianes de secours des autres variables numériques explicatives.
+        impute_claim_free_years: Indique s'il faut imputer `veh_years_claim_free` par sa médiane (`False` par défaut, l'absence étant portée par `flg_missing_ycf`).
     """
 
     median_claim_free_years: Optional[float] = None
@@ -734,12 +744,12 @@ class MissingValueImputer(FeatureTransformer):
     _is_fitted: bool = False
 
     def __post_init__(self) -> None:
-        """Figer le dictionnaire des médianes de secours en lecture seule."""
+        """Fige le dictionnaire des médianes de secours en lecture seule."""
         if isinstance(self.fallback_medians, Mapping) and not isinstance(self.fallback_medians, MappingProxyType):
             object.__setattr__(self, "fallback_medians", MappingProxyType(dict(self.fallback_medians)))
 
     def _fit_impl(self, dataset: PolicyDataset) -> Self:
-        """Calcule les médianes d'imputation uniquement sur le jeu d'entraînement fourni."""
+        """Calcule les médianes d'imputation sur le jeu d'entraînement fourni."""
         ycf_arr = dataset.column_array("veh_years_claim_free")
         valid_ycf = ycf_arr[~np.isnan(ycf_arr)]
         med_ycf = float(np.median(valid_ycf)) if valid_ycf.size > 0 else 0.0
@@ -768,13 +778,18 @@ class MissingValueImputer(FeatureTransformer):
         )
 
     def transform_dataset(self, dataset: PolicyDataset) -> PolicyDataset:
-        """Impute par lot les valeurs manquantes de ``veh_years_claim_free`` et ``driv_y_age``.
+        """Impute par lot les valeurs manquantes de `driv_y_age` et optionnellement de `veh_years_claim_free`.
 
         Args:
             dataset: Jeu de données non vide à imputer.
 
         Returns:
-            Nouveau PolicyDataset avec les valeurs manquantes complétées.
+            Nouveau `PolicyDataset` avec les valeurs manquantes traitées.
+
+        Raises:
+            UnfittedModelError: Si l'imputeur n'est pas ajusté.
+            TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+            EmptyDatasetError: Si le jeu de données est vide.
         """
         self._validate_transform_dataset(dataset)
         assert self.median_claim_free_years is not None
@@ -814,23 +829,17 @@ class MissingValueImputer(FeatureTransformer):
         return self._build_transformed_dataset(dataset, records, modified_cols)
 
     def transform_record(self, record: PolicyRecord) -> PolicyRecord:
-        """Complète ``driv_y_age`` (si ``driv_y_add_flg == True``) et optionnellement ``veh_years_claim_free``.
-
-        Par défaut (``impute_claim_free_years=False``), ``veh_years_claim_free`` n'est pas imputé par la
-        médiane afin d'éviter la distorsion de ~71 % de valeurs manquantes (représentées par ``flg_missing_ycf``).
-        Pour le couple ``(driv_y_add_flg, driv_y_age)``, gère les 3 états de ``driv_y_add_flg``
-        (``False``/0, ``True``/1, ``None``/manquant) et n'impute ``driv_y_age`` par la médiane
-        des seconds conducteurs que lorsque ``driv_y_add_flg`` vaut ``True`` (1).
+        """Impute `driv_y_age` lorsqu'un second conducteur est déclaré et optionnellement `veh_years_claim_free`.
 
         Args:
             record: Police à imputer.
 
         Returns:
-            Nouvelle police avec les valeurs manquantes traitées.
+            Nouvelle police avec les valeurs manquantes traitées, ou la même instance si rien ne change.
 
         Raises:
             UnfittedModelError: Si l'imputeur n'est pas ajusté.
-            TypeError: Si record n'est pas un PolicyRecord.
+            TypeError: Si `record` n'est pas un `PolicyRecord`.
         """
         if not self._is_fitted:
             raise UnfittedModelError(
@@ -860,7 +869,7 @@ class MissingValueImputer(FeatureTransformer):
                     driv_y_add_flg=True,
                 )
         else:
-            # Lorsque driv_y_add_flg vaut False (0) ou None (manquant), driv_y_age n'est pas imputé
+            # Sans second conducteur déclaré (False ou None), un âge secondaire résiduel est effacé plutôt qu'imputé.
             if drv.driv_y_age is not None:
                 new_drv = DriverProfile(
                     driv_m_age=drv.driv_m_age,
@@ -873,7 +882,7 @@ class MissingValueImputer(FeatureTransformer):
         return dataclasses.replace(record, vehicle=new_veh, driver=new_drv)
 
     def _rep_ok(self) -> bool:
-        """Vérifie la validité des médianes stockées."""
+        """Vérifie la validité des médianes stockées et de l'état d'ajustement."""
         if not isinstance(self._is_fitted, bool) or not isinstance(self.impute_claim_free_years, bool):
             return False
         if not isinstance(self.fallback_medians, Mapping):
@@ -893,13 +902,12 @@ class MissingValueImputer(FeatureTransformer):
             return False
         return True
 
-
 def _validate_nonempty_dataset(dataset: PolicyDataset) -> None:
+    """Vérifie que `dataset` est un `PolicyDataset` non vide."""
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:
         raise EmptyDatasetError("Cannot extract indicator features from an empty PolicyDataset.")
-
 
 def extract_flg_driv_m_age(
     dataset: PolicyDataset,
@@ -907,13 +915,7 @@ def extract_flg_driv_m_age(
     min_age: int = DRIVER_AGE_CAPPING_BOUNDS[0],
     max_age: int = DRIVER_AGE_CAPPING_BOUNDS[1],
 ) -> np.ndarray:
-    """Construit l'indicateur ``flg_driv_m_age`` (1.0 si âge < min_age ou > max_age, 0.0 sinon).
-
-    L'indicateur signale les polices dont l'âge du conducteur principal sort strictement
-    de l'intervalle ``[min_age, max_age]`` et sera donc modifié par ``DriverAgeCapper``.
-    Si ``dataset`` a déjà été écrêté par ``DriverAgeCapper.transform_dataset`` et qu'on
-    utilise les bornes par défaut ``[18, 80]``, l'indicateur pré-écrêtement mis en cache
-    est renvoyé directement.
+    """Construit l'indicateur `flg_driv_m_age` signalant un âge de conducteur principal hors de `[min_age, max_age]`.
 
     Args:
         dataset: Jeu de données non vide.
@@ -921,7 +923,12 @@ def extract_flg_driv_m_age(
         max_age: Borne d'âge supérieure.
 
     Returns:
-        Tableau NumPy float64 en lecture seule.
+        Tableau NumPy `float64` en lecture seule (1.0 hors bornes, 0.0 sinon), réutilisant le cache pré-écrêtement si disponible.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `min_age` ou `max_age` ne sont pas des entiers ordonnés.
     """
     _validate_nonempty_dataset(dataset)
     if not (_is_int(min_age) and _is_int(max_age)) or min_age > max_age:
@@ -933,19 +940,13 @@ def extract_flg_driv_m_age(
     flg.flags.writeable = False
     return flg
 
-
 def extract_flg_driv_y_age(
     dataset: PolicyDataset,
     *,
     min_age: int = DRIVER_AGE_CAPPING_BOUNDS[0],
     max_age: int = DRIVER_AGE_CAPPING_BOUNDS[1],
 ) -> np.ndarray:
-    """Construit l'indicateur ``flg_driv_y_age`` (1.0 si driv_y_age < min_age ou > max_age, 0.0 sinon).
-
-    Signale les conducteurs additionnels dont l'âge sera modifié par ``DriverAgeCapper``
-    (par exemple les conducteurs de 16 ou 17 ans ramenés à 18). Vaut 0.0 lorsque
-    ``driv_y_age`` est manquant. Si ``dataset`` a déjà été écrêté avec les bornes par défaut,
-    l'indicateur calculé avant écrêtement et mis en cache est renvoyé.
+    """Construit l'indicateur `flg_driv_y_age` signalant un âge de conducteur additionnel observé hors de `[min_age, max_age]`.
 
     Args:
         dataset: Jeu de données non vide.
@@ -953,7 +954,12 @@ def extract_flg_driv_y_age(
         max_age: Borne d'âge supérieure.
 
     Returns:
-        Tableau NumPy float64 en lecture seule.
+        Tableau NumPy `float64` en lecture seule (1.0 hors bornes, 0.0 sinon ou si absent), réutilisant le cache pré-écrêtement si disponible.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `min_age` ou `max_age` ne sont pas des entiers ordonnés.
     """
     _validate_nonempty_dataset(dataset)
     if not (_is_int(min_age) and _is_int(max_age)) or min_age > max_age:
@@ -966,23 +972,24 @@ def extract_flg_driv_y_age(
     flg.flags.writeable = False
     return flg
 
-
 def extract_flg_veh_age(
     dataset: PolicyDataset,
     *,
     max_veh_age: int = VEHICLE_AGE_CAP,
 ) -> np.ndarray:
-    """Construit l'indicateur ``flg_veh_age`` (1.0 si veh_age > max_veh_age, 0.0 sinon).
-
-    Cohérent avec la borne tarifaire ``veh_age`` dans ``[0, max_veh_age]`` (par défaut
-    ``[0, 25]``) : seuls les véhicules strictement plus âgés que la borne sont signalés.
+    """Construit l'indicateur `flg_veh_age` signalant un âge de véhicule strictement supérieur à `max_veh_age`.
 
     Args:
         dataset: Jeu de données non vide.
-        max_veh_age: Borne supérieure de l'âge du véhicule (par défaut 25 ans).
+        max_veh_age: Borne supérieure de l'âge du véhicule (25 ans par défaut).
 
     Returns:
-        Tableau NumPy float64 en lecture seule.
+        Tableau NumPy `float64` en lecture seule (1.0 au-delà de la borne, 0.0 sinon), réutilisant le cache pré-plafonnement si disponible.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `max_veh_age` n'est pas un entier positif ou nul.
     """
     _validate_nonempty_dataset(dataset)
     if not _is_int(max_veh_age) or max_veh_age < 0:
@@ -994,19 +1001,21 @@ def extract_flg_veh_age(
     flg.flags.writeable = False
     return flg
 
-
 def extract_flg_missing_ycf(dataset: PolicyDataset) -> np.ndarray:
-    """Construit l'indicateur ``flg_missing_ycf`` (1.0 si veh_years_claim_free était manquant, 0.0 sinon).
+    """Construit l'indicateur `flg_missing_ycf` signalant l'absence initiale de `veh_years_claim_free`.
 
     Args:
         dataset: Jeu de données non vide.
 
     Returns:
-        Tableau NumPy float64 en lecture seule.
+        Tableau NumPy `float64` en lecture seule (1.0 si manquant, 0.0 sinon).
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
     """
     _validate_nonempty_dataset(dataset)
     return dataset.column_array("flg_missing_ycf")
-
 
 def extract_capping_and_missingness_indicators(
     dataset: PolicyDataset,
@@ -1021,11 +1030,15 @@ def extract_capping_and_missingness_indicators(
         dataset: Jeu de données non vide.
         min_driver_age: Borne inférieure d'âge conducteur.
         max_driver_age: Borne supérieure d'âge conducteur.
-        max_veh_age: Borne supérieure de l'âge du véhicule (par défaut 25 ans).
+        max_veh_age: Borne supérieure de l'âge du véhicule (25 ans par défaut).
 
     Returns:
-        Dictionnaire en lecture seule contenant ``flg_driv_m_age``, ``flg_driv_y_age``,
-        ``flg_veh_age`` et ``flg_missing_ycf``.
+        Dictionnaire en lecture seule contenant `flg_driv_m_age`, `flg_driv_y_age`, `flg_veh_age` et `flg_missing_ycf`.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si les bornes fournies sont invalides.
     """
     _validate_nonempty_dataset(dataset)
     return MappingProxyType(

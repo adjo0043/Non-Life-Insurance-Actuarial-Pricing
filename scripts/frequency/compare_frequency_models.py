@@ -1,19 +1,9 @@
 """Comparaison uniformisée des modèles de fréquence (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril.
 
-Usage :
-    python scripts/frequency/compare_frequency_models.py -i Data/sample_auto_ulb.csv -o outputs/frequence_comparaison
-    python scripts/frequency/compare_frequency_models.py --fast          # Figures 1, 2, 3 et 5 depuis le cache seul
-    python scripts/frequency/compare_frequency_models.py --with-oot      # Ajoute la validation hors temps
-
-Lit les sorties des scripts individuels (glm_<péril>_spec.json, summary_*.csv, cache OOF,
-game_predictions_*.csv) et génère pour chaque péril :
-    - comparison_<péril>_summary.csv
-    - comparison_<péril>_permutation_importance.csv (hors mode --fast)
-    - fig_compare_<péril>_01_predictive.png
-    - fig_compare_<péril>_02_calibration.png
-    - fig_compare_<péril>_03_local_oof.png
-    - fig_compare_<péril>_04_effects_importance.png (hors mode --fast)
-    - fig_compare_<péril>_05_game.png
+Relit les sorties des scripts individuels (`glm_<péril>_spec.json`, `summary_*.csv`, cache OOF et
+`game_predictions_*.csv`), puis produit par péril les tableaux de synthèse, les importances par
+permutation et les cinq figures comparatives (`--fast` omet le réajustement sur le pli 1 et
+`--with-oot` ajoute la validation hors temps).
 """
 
 from __future__ import annotations
@@ -97,8 +87,7 @@ FILE_TAGS: dict[str, str] = {"GLM+GBM": "boosted_glm"}
 CACHE_NAMES: dict[str, str] = {"GLM+GBM": "BoostedGLM"}
 INK, GREY, GRID, EXPO_BAR = "#191919", "#7a7a7a", "#e6e6e6", "#d9d9d9"
 
-# Hyperparamètres constants repris des scripts individuels (pour garantir la correspondance du cache OOF).
-# Valeurs de repli du GBM quand une colonne manque dans summary_gbm.csv (constantes de run_frequency_gbm.py).
+# Hyperparamètres repris des scripts individuels pour garantir la correspondance des clés du cache OOF.
 _GBM_DEFAULTS: dict[str, Any] = dict(learning_rate=0.02, subsample=0.5, colsample_bytree=0.75, geo_granularity="province_region",
                                      n_jobs=max(1, os.cpu_count() or 1))
 # Le nombre de fils d'exécution ne change pas le modèle : il reste hors de la clé du cache.
@@ -113,54 +102,49 @@ _NN_COMMON = dict(
 )
 _RF_IGNORED = frozenset({"compute_oob", "n_jobs"})
 
-
-# ---------------------------------------------------------------------------------------------
-# Utilitaires métier et proxy de jeu de données
-# ---------------------------------------------------------------------------------------------
-
-
 class _ColumnOverrideDataset(PolicyDataset):
-    """Vue légère d'un PolicyDataset remplaçant une ou plusieurs colonnes sans copier tout le jeu."""
+    """Vue légère d'un `PolicyDataset` remplaçant certaines colonnes sans copier le jeu complet."""
 
     def __init__(self, base: PolicyDataset, overrides: Mapping[str, np.ndarray]) -> None:
+        """Initialise la vue avec le jeu de base et les colonnes de remplacement."""
         object.__setattr__(self, "_base", base)
         object.__setattr__(self, "_overrides", dict(overrides))
 
     def column_array(self, name: str) -> np.ndarray:
-        """Renvoie la colonne remplacée si présente, sinon celle du jeu de base."""
+        """Retourne la colonne remplacée si présente, sinon celle du jeu de base."""
         overrides = object.__getattribute__(self, "_overrides")
         if name in overrides:
             return overrides[name]
         return object.__getattribute__(self, "_base").column_array(name)
 
     def size(self) -> int:
-        """Nombre de polices du jeu sous-jacent."""
+        """Retourne le nombre de polices du jeu sous-jacent."""
         return int(object.__getattribute__(self, "_base").size())
 
     def subset_by_indices(self, indices: Sequence[int] | np.ndarray) -> _ColumnOverrideDataset:
-        """Sous-ensemble par indices en conservant les remplacements."""
+        """Extrait un sous-ensemble par indices en conservant les remplacements."""
         idx = np.asarray(indices)
         base_sub = object.__getattribute__(self, "_base").subset_by_indices(idx)
         overrides = {k: np.asarray(v)[idx] for k, v in object.__getattribute__(self, "_overrides").items()}
         return _ColumnOverrideDataset(base_sub, overrides)
 
     def with_exposure(self, exposure: float) -> _ColumnOverrideDataset:
-        """Renvoie une vue à exposition constante en conservant les remplacements."""
+        """Retourne une vue à exposition constante en conservant les remplacements."""
         base_unit = object.__getattribute__(self, "_base").with_exposure(exposure)
         overrides = dict(object.__getattribute__(self, "_overrides"))
         overrides.pop("admi_risk_exposure", None)
         return _ColumnOverrideDataset(base_unit, overrides)
 
     def with_risk_year(self, year: int) -> _ColumnOverrideDataset:
-        """Renvoie une vue à exercice fixé en conservant les remplacements."""
+        """Retourne une vue à exercice fixé en conservant les remplacements."""
         base_yr = object.__getattribute__(self, "_base").with_risk_year(year)
         overrides = dict(object.__getattribute__(self, "_overrides"))
         overrides.pop("admi_risk_year", None)
         return _ColumnOverrideDataset(base_yr, overrides)
 
     def __getattr__(self, item: str) -> Any:
+        """Délègue l'accès aux autres attributs au jeu de données sous-jacent."""
         return getattr(object.__getattribute__(self, "_base"), item)
-
 
 def _belgian_region(postcode_2digits: np.ndarray) -> np.ndarray:
     """Déduit la région belge (Bruxelles, Flandre, Wallonie) des deux premiers chiffres du code postal."""
@@ -169,9 +153,8 @@ def _belgian_region(postcode_2digits: np.ndarray) -> np.ndarray:
     is_wal = ((pc >= 13) & (pc <= 14)) | ((pc >= 40) & (pc <= 79))
     return np.where(is_bxl, "Bruxelles", np.where(is_wal, "Wallonie", "Flandre")).astype(object)
 
-
 def _null_oof_predictions(ds: PolicyDataset, folds: tuple) -> tuple[np.ndarray, np.ndarray]:
-    """Prédictions hors pli du modèle homogène (fréquence moyenne de chaque pli d'apprentissage)."""
+    """Calcule les prédictions hors pli du modèle homogène (fréquence moyenne de chaque pli d'apprentissage)."""
     y = np.asarray(ds.column_array("claim_number"), dtype=np.float64)
     e = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
     mu, fids = np.empty_like(y), np.empty(y.size, dtype=np.int64)
@@ -181,9 +164,8 @@ def _null_oof_predictions(ds: PolicyDataset, folds: tuple) -> tuple[np.ndarray, 
         fids[val_idx] = k
     return mu, fids
 
-
 def _read_summary_row(root: Path, subdir: str, filename: str, peril: str) -> pd.Series | None:
-    """Relit la ligne d'un péril dans un fichier summary_*.csv s'il existe."""
+    """Relit la ligne d'un péril dans un fichier `summary_*.csv` s'il existe."""
     path = root / subdir / filename
     if not path.exists():
         return None
@@ -194,20 +176,14 @@ def _read_summary_row(root: Path, subdir: str, filename: str, peril: str) -> pd.
     sub = df[df[col].astype(str).str.lower() == peril.lower()]
     return None if sub.empty else sub.iloc[0]
 
-
 def _summary_value(row: pd.Series, column: str, cast: Any, default: Any) -> Any:
-    """Valeur d'une colonne de synthèse convertie par ``cast``, ou ``default`` si elle manque (ancien fichier)."""
+    """Extrait et convertit une colonne d'une ligne de synthèse, ou retourne `default` si elle manque."""
     if column in row.index and pd.notna(row[column]) and str(row[column]).strip() != "":
         return cast(row[column])
     return default
 
-
 def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFrequencyModel:
-    """Reconstruit le GBM retenu par ``run_frequency_gbm.py`` avec tous ses hyperparamètres (cache OOF identique).
-
-    Les colonnes absentes d'un ancien ``summary_gbm.csv`` prennent les valeurs par défaut du script actuel ;
-    la validation croisée est alors recalculée au lieu d'être relue dans le cache.
-    """
+    """Reconstruit le modèle GBM retenu par `run_frequency_gbm.py` à partir de sa ligne de synthèse."""
     monotone = _summary_value(row, "monotone_constraints", lambda v: json.loads(str(v)), {})
     engine = backend or _summary_value(row, "backend", str, "lightgbm")
     return GBMFrequencyModel(
@@ -231,14 +207,12 @@ def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFreq
         backend=engine,  # type: ignore[arg-type]
     )
 
-
 def _as_bool(value: Any) -> bool:
-    """Booléen relu dans un fichier de synthèse (True, "True", 1...)."""
+    """Convertit une valeur lue dans un fichier de synthèse en booléen."""
     return str(value).strip().lower() in ("true", "1", "1.0", "vrai")
 
-
 def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str | None) -> BoostedGLMFrequencyModel:
-    """Reconstruit le GLM boosté retenu par ``run_frequency_boosted_glm.py`` (cache OOF identique)."""
+    """Reconstruit le GLM boosté retenu par `run_frequency_boosted_glm.py` à partir de sa ligne de synthèse."""
     return BoostedGLMFrequencyModel(
         glm,
         ML_FEATURES,
@@ -258,13 +232,8 @@ def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str 
         backend=backend or _summary_value(row, "backend", str, "lightgbm"),
     )
 
-
 def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> dict[str, tuple[FrequencyModel, dict[str, Any]]]:
-    """Reconstruit les modèles retenus par les scripts individuels pour un péril.
-
-    Returns:
-        Dictionnaire ``nom -> (modèle non ajusté, options de cache)`` dans ``MODEL_ORDER``.
-    """
+    """Reconstruit les modèles non ajustés et leurs options de cache pour un péril dans `MODEL_ORDER`."""
     models: dict[str, tuple[FrequencyModel, dict[str, Any]]] = {}
     glm = selected_glm(peril, root)
     models["GLM"] = (glm, {})
@@ -286,7 +255,7 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
 
     rf_row = _read_summary_row(root, MODEL_DIRS["RF"], "summary_rf.csv", peril)
     if rf_row is not None:
-        # Tailles de feuille des plis de validation croisée (réduites par cv_leaf_scale, Slide 46).
+        # Adapte l'exposition minimale par feuille à la taille réduite des plis de validation croisée.
         scale = _summary_value(rf_row, "cv_leaf_scale", float, 1.0)
         rf = PoissonRandomForestFrequencyModel(
             PHASE,
@@ -341,9 +310,8 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
 
     return {name: models[name] for name in MODEL_ORDER if name in models}
 
-
 def _load_game_predictions(peril: str, root: Path, names: Sequence[str]) -> dict[str, np.ndarray]:
-    """Charge les fréquences annuelles prédites sur ``game`` alignées par identifiant de police."""
+    """Charge les fréquences annuelles prédites sur `game`, alignées par identifiant de police."""
     out: dict[str, np.ndarray] = {}
     ref_ids: np.ndarray | None = None
     col = f"frequency_{peril}"
@@ -360,12 +328,6 @@ def _load_game_predictions(peril: str, root: Path, names: Sequence[str]) -> dict
         out[name] = df[col].to_numpy(dtype=np.float64)
     return out
 
-
-# ---------------------------------------------------------------------------------------------
-# Calculs agnostiques (PDP et importance par permutation hors échantillon)
-# ---------------------------------------------------------------------------------------------
-
-
 def _agnostic_pdp(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -375,7 +337,7 @@ def _agnostic_pdp(
     max_rows: int = 20000,
     seed: int = 0,
 ) -> np.ndarray:
-    """Calcule la dépendance partielle de la fréquence annuelle par la même interface pour tout modèle."""
+    """Calcule la dépendance partielle de la fréquence annuelle via l'interface commune des modèles."""
     sub = dataset
     if dataset.size() > max_rows:
         idx = np.sort(np.random.default_rng(seed).choice(dataset.size(), size=max_rows, replace=False))
@@ -388,7 +350,6 @@ def _agnostic_pdp(
         out[k] = float(np.mean(model.predict_annual_frequency(proxy)))
     return out
 
-
 def _agnostic_permutation_importance(
     fitted_models: Mapping[str, FrequencyModel],
     val_dataset: PolicyDataset,
@@ -397,7 +358,7 @@ def _agnostic_permutation_importance(
     n_repeats: int = 3,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Hausse moyenne de déviance de Poisson hors échantillon par permutation de chaque variable brute."""
+    """Mesure la hausse moyenne de déviance de Poisson hors échantillon par permutation de chaque variable."""
     y = np.asarray(val_dataset.column_array("claim_number"), dtype=np.float64)
     n = y.size
     rng = np.random.default_rng(seed)
@@ -416,24 +377,24 @@ def _agnostic_permutation_importance(
             rows.append({"feature": feat, "modele": name, "delta_deviance": float(np.mean(vals)), "delta_sd": float(np.std(vals))})
     return pd.DataFrame(rows)
 
-
-# ---------------------------------------------------------------------------------------------
-# Figures uniformisées (1 à 5)
-# ---------------------------------------------------------------------------------------------
-
-
 def plot_fig1_predictive(
     tag: str,
     summary: pd.DataFrame,
     fold_deltas: Mapping[str, np.ndarray],
     outdir: Path,
 ) -> None:
-    """Figure 1 : gain relatif vs modèle nul (%) et écart apparié au GLM (Delta D +/- 1 ET)."""
+    """Trace le gain relatif par rapport au modèle nul et l'écart apparié au GLM.
+
+    Args:
+        tag: Libellé du péril en majuscules.
+        summary: Tableau de synthèse des métriques hors pli par modèle.
+        fold_deltas: Écarts de déviance par pli face au GLM, indexés par nom de modèle.
+        outdir: Dossier de sortie de la figure.
+    """
     names = list(summary["modele"])
     challengers = [n for n in names if n != "GLM"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.4), gridspec_kw={"width_ratios": [1.0, 1.25]})
 
-    # (a) Gain relatif vs modèle nul
     y_pos = np.arange(len(names))[::-1]
     gains = summary["oof_gain_pct"].to_numpy(dtype=float)
     colors = [MODEL_STYLE[n]["color"] for n in names]
@@ -451,7 +412,6 @@ def plot_fig1_predictive(
     ax1.grid(axis="x", color=GRID, lw=0.8)
     ax1.spines[["top", "right"]].set_visible(False)
 
-    # (b) Écart apparié vs GLM (Delta D +/- 1 ET et +/- 1,96 ET)
     ax2.axvline(0.0, color=INK, lw=1.0, ls="--", label="GLM (référence)")
     if challengers:
         yc = np.arange(len(challengers))[::-1]
@@ -463,7 +423,7 @@ def plot_fig1_predictive(
             se = float(row["et_vs_glm"])
             won = int(row["plis_gagnes_vs_glm"])
             c = MODEL_STYLE[name]["color"]
-            # Points individuels mis à l'échelle totale (K * delta_k)
+            # Met chaque écart de pli à l'échelle totale (K * delta_k) pour le comparer à la somme.
             pts = fold_deltas[name] * fold_deltas[name].size
             jitter = np.linspace(-0.14, 0.14, pts.size)
             ax2.scatter(pts, yi + jitter, color=c, alpha=0.35, s=22, zorder=2)
@@ -489,16 +449,19 @@ def plot_fig1_predictive(
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_01_predictive.png", dpi=150)
     plt.close(fig)
 
-
 def plot_fig2_calibration(
     tag: str,
     exposures: Mapping[str, pd.DataFrame],
     balances: Mapping[str, float],
     outdir: Path,
 ) -> None:
-    """Figure 2 : rapport observé / attendu hors pli par durée d'exposition (test de l'offset log(e)).
+    """Trace le rapport observé sur attendu hors pli selon la durée d'exposition par modèle.
 
-    La légende rappelle l'équilibre global hors pli de chaque modèle (somme observée / somme prédite).
+    Args:
+        tag: Libellé du péril en majuscules.
+        exposures: Tableaux d'équilibre hors pli par tranche d'exposition, par modèle.
+        balances: Équilibre global hors pli (observé sur prédit) de chaque modèle.
+        outdir: Dossier de sortie de la figure.
     """
     names = list(exposures)
     m = len(names)
@@ -529,9 +492,8 @@ def plot_fig2_calibration(
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_02_calibration.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
-
 def _bin_continuous(values: np.ndarray, expo: np.ndarray, *, peril: str, step_md: float, n_bins_bi: int) -> tuple[np.ndarray, list[str]]:
-    """Regroupe une variable continue par pas fixe (MD) ou quantiles d'exposition (BI)."""
+    """Regroupe une variable continue par pas fixe (MD) ou par quantiles d'exposition (BI)."""
     vals = np.asarray(values, dtype=np.float64)
     lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals))
     if peril == "md":
@@ -549,13 +511,18 @@ def _bin_continuous(values: np.ndarray, expo: np.ndarray, *, peril: str, step_md
     labels = [f"{edges[i]:.0f}-{edges[i + 1]:.0f}" for i in range(edges.size - 1)]
     return codes, labels
 
-
 def plot_fig3_local_oof(
     data: PerilData,
     oofs: Mapping[str, np.ndarray],
     outdir: Path,
 ) -> None:
-    """Figure 3 : calibration locale hors pli (Observé vs Prédit) par exercice, âges et région."""
+    """Trace la calibration locale hors pli par exercice, âges et région belge.
+
+    Args:
+        data: Données préparées du péril.
+        oofs: Prédictions hors pli du nombre de sinistres par modèle.
+        outdir: Dossier de sortie de la figure.
+    """
     y = data.claims
     expo = data.exposure
     prep = data.prepared
@@ -615,7 +582,6 @@ def plot_fig3_local_oof(
     fig.savefig(outdir / f"fig_compare_{data.peril}_03_local_oof.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
-
 def plot_fig4_effects_importance(
     data: PerilData,
     fitted_models: Mapping[str, FrequencyModel],
@@ -625,7 +591,16 @@ def plot_fig4_effects_importance(
     *,
     seed: int = 42,
 ) -> None:
-    """Figure 4 : PDP multi-modèles (échelle log partagée) et importance par permutation hors échantillon."""
+    """Trace les dépendances partielles multi-modèles et l'importance par permutation hors échantillon.
+
+    Args:
+        data: Données préparées du péril.
+        fitted_models: Modèles ajustés sur le pli d'entraînement.
+        val_dataset: Échantillon de validation utilisé pour les courbes et les permutations.
+        importance_df: Tableau des hausses de déviance par variable et par modèle.
+        outdir: Dossier de sortie de la figure.
+        seed: Graine aléatoire pour le sous-échantillonnage des dépendances partielles.
+    """
     names = list(fitted_models)
     pdp_items = list(PDP_TERMS.items())
     fig = plt.figure(figsize=(13.2, 7.6))
@@ -674,7 +649,6 @@ def plot_fig4_effects_importance(
     plain_log_axis(pdp_axes[0])
     pdp_axes[0].set_ylabel("Relativité PDP (échelle log)")
 
-    # Rangée inférieure : dot plot horizontal d'importance par permutation (top 10)
     ax_imp = fig.add_subplot(outer[1])
     med_rank = importance_df.groupby("feature")["delta_deviance"].median().sort_values(ascending=False)
     top_feats = list(med_rank.head(10).index)
@@ -700,13 +674,18 @@ def plot_fig4_effects_importance(
     fig.savefig(outdir / f"fig_compare_{data.peril}_04_effects_importance.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
-
 def plot_fig5_game(
     tag: str,
     game_preds: Mapping[str, np.ndarray],
     outdir: Path,
 ) -> None:
-    """Figure 5 : distribution des fréquences annuelles prédites sur ``game`` (moyenne, écart-type, P99)."""
+    """Trace la distribution des fréquences annuelles prédites sur `game` par modèle.
+
+    Args:
+        tag: Libellé du péril en majuscules.
+        game_preds: Vecteurs de fréquences annuelles prédites sur `game`, indexés par modèle.
+        outdir: Dossier de sortie de la figure.
+    """
     if not game_preds:
         return
     names = [n for n in MODEL_ORDER if n in game_preds]
@@ -738,14 +717,17 @@ def plot_fig5_game(
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_05_game.png", dpi=150)
     plt.close(fig)
 
-
-# ---------------------------------------------------------------------------------------------
-# Orchestration par péril
-# ---------------------------------------------------------------------------------------------
-
-
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.DataFrame:
-    """Produit le tableau de synthèse et les 5 figures comparatives d'un péril."""
+    """Calcule la synthèse comparative et génère les figures d'un péril.
+
+    Args:
+        data: Données et plis préparés du péril.
+        args: Arguments issus de la ligne de commande.
+        outdir: Dossier de sortie des tableaux et graphiques.
+
+    Returns:
+        Tableau récapitulatif des performances comparées des modèles pour ce péril.
+    """
     start, peril = time.time(), data.peril
     root = outputs_root(outdir)
     cache_dir = resolve_oof_cache_dir(outdir)
@@ -778,8 +760,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
     rows: list[dict[str, Any]] = []
     fold_deltas_vs_glm: dict[str, np.ndarray] = {}
     for name in names:
-        vs_glm = paired_fold_comparison(fold_totals[name], fold_totals["GLM"])
-        vs_best = paired_fold_comparison(fold_totals[name], fold_totals[best_name])
+        vs_glm = paired_fold_comparison(fold_totals[name], fold_totals["GLM"], min_tolerance=0.0)
+        vs_best = paired_fold_comparison(fold_totals[name], fold_totals[best_name], min_tolerance=0.0)
         fold_deltas_vs_glm[name] = fold_totals[name] - fold_totals["GLM"]
         oof_total = float(fold_totals[name].sum())
         row: dict[str, Any] = {
@@ -810,18 +792,17 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
     summary = pd.DataFrame(rows)
     save_table(outdir, f"comparison_{peril}_summary", summary, show=True)
 
-    # Figures 1, 2, 3 et 5 (sans réentraînement)
     plot_fig1_predictive(data.tag, summary, fold_deltas_vs_glm, outdir)
     plot_fig2_calibration(data.tag, exposures, balances, outdir)
     plot_fig3_local_oof(data, oofs, outdir)
     plot_fig5_game(data.tag, game_preds, outdir)
 
-    # Figure 4 : ajustement unique sur le pli 1 (train -> validation) pour PDP et permutation hors échantillon
+    # Réajuste une fois sur le premier pli pour évaluer PDP et permutation hors échantillon.
     if not args.fast:
         print(f"[{data.tag}] Calcul PDP multi-modèles et importance par permutation (pli 1 hors échantillon)...", flush=True)
         train_f0, valid_f0, _ = data.folds[0]
         fitted_f0 = {name: model.fit(train_f0) for name, (model, _) in models.items()}
-        # Union des variables explicatives effectivement mobilisées par les modèles (pour comparer à périmètre complet)
+        # Union des variables mobilisées par tous les modèles afin de comparer sur un périmètre commun.
         perm_features = list(dict.fromkeys((*ML_FEATURES, *models["GLM"][0].spec.variables)))
         imp_df = _agnostic_permutation_importance(fitted_f0, valid_f0, perm_features, n_repeats=args.perm_repeats, seed=args.seed)
         save_table(outdir, f"comparison_{peril}_permutation_importance", imp_df)
@@ -830,9 +811,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
     print(f"[{data.tag}] comparaison terminée en {time.time() - start:.1f} s.", flush=True)
     return summary
 
-
 def main() -> None:
-    """Lance la comparaison uniformisée sur les périls demandés."""
+    """Exécute la comparaison uniformisée des modèles de fréquence sur les périls demandés."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -853,7 +833,6 @@ def main() -> None:
     frames = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "comparison_all_perils", pd.concat(frames, ignore_index=True), show=True)
     print(f"[TERMINÉ] sorties comparatives dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

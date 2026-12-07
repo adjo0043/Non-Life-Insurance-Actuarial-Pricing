@@ -74,9 +74,8 @@ CV_SEED: int = 42
 BLUE, ORANGE, GREY, LIGHT, GRID = "#2a78d6", "#d55e00", "#8c8c8c", "#56b4e9", "#e6e6e6"
 DECIMAL_COMMA = FuncFormatter(lambda v, _pos: f"{v:.3g}".replace(".", ","))
 
-
 def _transformers() -> list[Any]:
-    """Chaîne standard de prétraitement (strictement identique à celle de la fréquence)."""
+    """Retourne la chaîne standard de prétraitement, identique à celle de la fréquence."""
     return [
         DriverAgeCapper(18, 80),
         QuantileClipper(),
@@ -85,18 +84,29 @@ def _transformers() -> list[Any]:
         MissingValueImputer(),
     ]
 
-
 def apply_transformers(transformers: Sequence[Any], fit_part: Any, *others: Any) -> tuple[Any, ...]:
-    """Ajuste chaque transformateur sur ``fit_part`` puis l'applique à tous les échantillons."""
+    """Ajuste chaque transformateur sur `fit_part` puis l'applique à tous les échantillons.
+
+    Args:
+        transformers: Séquence de transformateurs à ajuster puis appliquer dans l'ordre.
+        fit_part: Jeu de données servant à l'ajustement.
+        *others: Jeux de données supplémentaires transformés avec les mêmes paramètres.
+
+    Returns:
+        Tuple contenant `fit_part` puis `others`, tous transformés.
+    """
     parts = (fit_part, *others)
     for tr in transformers:
         fitted = tr.fit(parts[0])
         parts = tuple(fitted.transform_dataset(p) for p in parts)
     return parts
 
-
 def phase_severity_candidates() -> dict[ModelingPhase, tuple[str, ...]]:
-    """Variables candidates par phase en sévérité (sans ``veh_years_claim_free`` redondante)."""
+    """Retourne les variables candidates par phase en sévérité, sans `veh_years_claim_free`.
+
+    Returns:
+        Dictionnaire associant chaque phase de modélisation à ses variables candidates.
+    """
     return {
         ModelingPhase.PHASE_1_DRIVER_VEHICLE: PHASE_FEATURES[ModelingPhase.PHASE_1_DRIVER_VEHICLE]
         + ("flg_driv_m_age", "flg_driv_y_age", "flg_veh_age"),
@@ -104,23 +114,38 @@ def phase_severity_candidates() -> dict[ModelingPhase, tuple[str, ...]]:
         ModelingPhase.PHASE_3_GEOGRAPHIC: PHASE_FEATURES[ModelingPhase.PHASE_3_GEOGRAPHIC],
     }
 
-
 def outputs_root(outdir: str | Path) -> Path:
-    """Dossier racine des sorties : parent du sous-dossier ``outdir`` d'un script."""
+    """Retourne le dossier racine des sorties, parent de `outdir`.
+
+    Args:
+        outdir: Sous-dossier de sortie d'un script.
+
+    Returns:
+        Chemin résolu du dossier parent de `outdir`.
+    """
     return Path(outdir).resolve().parent
 
-
 def selected_severity_glm(peril: str, outputs: str | Path) -> GammaGLMSeverityModel:
-    """Relit le GLM de sévérité sélectionné par ``run_severity_glm.py`` pour ``peril``."""
+    """Relit le GLM de sévérité sélectionné par `run_severity_glm.py` pour `peril`.
+
+    Args:
+        peril: Nom du péril (`md` ou `bi`).
+        outputs: Dossier racine contenant le sous-dossier des spécifications GLM.
+
+    Returns:
+        Modèle `GammaGLMSeverityModel` chargé depuis le fichier JSON.
+
+    Raises:
+        FileNotFoundError: Si le fichier de spécification du péril est introuvable.
+    """
     path = Path(outputs) / GLM_SEV_DIR / f"sev_glm_{peril}_spec.json"
     if not path.exists():
         raise FileNotFoundError(f"{path} introuvable : exécuter d'abord scripts/severity/run_severity_glm.py")
     return load_severity_glm(path)
 
-
 @dataclass(frozen=True)
 class PerilSeverityData:
-    """Échantillons d'un péril : portefeuille train, plis 5-CV communs, sous-ensemble sinistré et game préparé."""
+    """Données préparées d'un péril (apprentissage, sinistrés, 5 plis communs et jeu `game`)."""
 
     peril: str
     train: PolicyDataset
@@ -133,23 +158,31 @@ class PerilSeverityData:
 
     @property
     def tag(self) -> str:
+        """Retourne le code du péril en majuscules."""
         return self.peril.upper()
 
     @property
     def observed_severity(self) -> np.ndarray:
-        """Coûts moyens unitaires bruts observés sur les polices sinistrées."""
+        """Retourne les coûts moyens unitaires bruts observés sur les polices sinistrées."""
         c = np.asarray(self.claiming.column_array("claim_amount"), dtype=np.float64)
         n = np.asarray(self.claiming.column_array("claim_number"), dtype=np.float64)
         return c / n
 
     @property
     def claim_weights(self) -> np.ndarray:
-        """Poids égaux aux nombres de sinistres sur les polices sinistrées."""
+        """Retourne les nombres de sinistres utilisés comme poids sur les polices sinistrées."""
         return np.asarray(self.claiming.column_array("claim_number"), dtype=np.float64)
 
-
 def load_severity_perils(path: str, perils: Sequence[str]) -> dict[str, PerilSeverityData]:
-    """Charge le portefeuille et prépare les mêmes 5 plis stratifiés que la fréquence pour chaque péril."""
+    """Charge le portefeuille et prépare les 5 plis stratifiés communs pour chaque péril.
+
+    Args:
+        path: Chemin vers le fichier CSV du portefeuille.
+        perils: Périls à charger.
+
+    Returns:
+        Dictionnaire associant chaque péril à son conteneur `PerilSeverityData`.
+    """
     csv_path = Path(path)
     if not csv_path.exists() and not csv_path.is_absolute():
         candidate = Path(__file__).resolve().parents[2] / csv_path
@@ -176,15 +209,18 @@ def load_severity_perils(path: str, perils: Sequence[str]) -> dict[str, PerilSev
         )
     return out
 
-
 def cross_validate_severity(
     model: SeverityModel,
     data: PerilSeverityData,
 ) -> tuple[CrossValidationReport, np.ndarray, np.ndarray, np.ndarray]:
-    """Évalue un ``SeverityModel`` sur les 5 plis communs (cible de validation brute non modifiée).
+    """Évalue un `SeverityModel` sur les 5 plis communs face à la cible brute non modifiée.
+
+    Args:
+        model: Modèle de sévérité à évaluer par validation croisée.
+        data: Données et plis de validation du péril.
 
     Returns:
-        ``(cv_report, oof_claiming_preds, fold_ids_claiming, fold_gamma_deviance_totals)``
+        Tuple `(cv_report, oof_claiming_preds, fold_ids_claiming, fold_gamma_deviance_totals)`.
     """
     n_clm = data.claiming.size()
     oof_clm = np.full(n_clm, np.nan, dtype=np.float64)
@@ -214,9 +250,15 @@ def cross_validate_severity(
     assert np.all(np.isfinite(oof_clm)) and np.all(fids_clm >= 0)
     return build_cv_report(fold_means), oof_clm, fids_clm, np.asarray(fold_totals, dtype=np.float64)
 
-
 def null_severity_oof(data: PerilSeverityData) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Prédictions hors pli et déviances par pli du modèle homogène constant (moyenne du pli)."""
+    """Calcule hors pli les prédictions et déviances du modèle constant (moyenne par pli).
+
+    Args:
+        data: Données et plis de validation du péril.
+
+    Returns:
+        Tuple `(oof_preds, fold_ids, fold_deviance_totals)` sur les polices sinistrées.
+    """
     n_clm = data.claiming.size()
     oof = np.empty(n_clm, dtype=np.float64)
     fids = np.empty(n_clm, dtype=np.int64)
@@ -231,14 +273,22 @@ def null_severity_oof(data: PerilSeverityData) -> tuple[np.ndarray, np.ndarray, 
     totals = weighted_gamma_deviance_totals(data.observed_severity, oof, data.claim_weights, fids)
     return oof, fids, totals
 
-
 def severity_calibration_table(
     claiming_ds: PolicyDataset,
     oof_preds: np.ndarray,
     *,
     n_bins: int = 10,
 ) -> pd.DataFrame:
-    """Table observé / attendu hors pli par tranche quantile de sévérité prédite."""
+    """Construit la table observé/attendu hors pli par tranche quantile de sévérité prédite.
+
+    Args:
+        claiming_ds: Jeu de données restreint aux polices sinistrées.
+        oof_preds: Sévérités prédites hors pli alignées sur `claiming_ds`.
+        n_bins: Nombre maximal de tranches quantiles.
+
+    Returns:
+        DataFrame des ratios observé/attendu par tranche, complété d'une ligne `Total`.
+    """
     y = np.asarray(claiming_ds.column_array("claim_amount"), dtype=np.float64) / np.asarray(
         claiming_ds.column_array("claim_number"), dtype=np.float64
     )
@@ -281,7 +331,6 @@ def severity_calibration_table(
     )
     return pd.DataFrame(rows)
 
-
 def assess_severity(
     name: str,
     cv: CrossValidationReport,
@@ -292,7 +341,20 @@ def assess_severity(
     *,
     null_total_dev: float | None = None,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Construit la ligne de synthèse hors pli d'un modèle de sévérité et sa table de calibration."""
+    """Construit la synthèse hors pli d'un modèle de sévérité et sa table de calibration.
+
+    Args:
+        name: Nom du modèle évalué.
+        cv: Rapport de validation croisée du modèle.
+        oof_claiming: Prédictions hors pli sur les polices sinistrées.
+        fold_totals: Déviances Gamma totales par pli.
+        data: Données du péril.
+        ref_fold_totals: Déviances Gamma totales par pli du modèle de référence.
+        null_total_dev: Déviance Gamma totale du modèle constant, pour le gain relatif.
+
+    Returns:
+        Tuple `(ligne_synthese, table_calibration)`.
+    """
     y = data.observed_severity
     w = data.claim_weights
     w_sum = max(float(np.sum(w)), 1e-12)
@@ -325,13 +387,18 @@ def assess_severity(
         row["oof_gain_pct"] = 100.0 * (1.0 - tot_dev / null_total_dev)
     return row, cal
 
-
 def save_table(outdir: str | Path, name: str, table: pd.DataFrame, show: bool = False) -> None:
-    """Écrit un tableau CSV (séparateur ;) et l'affiche si demandé."""
+    """Enregistre un tableau au format CSV (séparateur `;`) et l'affiche si demandé.
+
+    Args:
+        outdir: Dossier de destination.
+        name: Nom du fichier sans l'extension `.csv`.
+        table: Tableau à exporter.
+        show: Si vrai, imprime le tableau dans la sortie standard.
+    """
     table.to_csv(Path(outdir) / f"{name}.csv", sep=";", index=False, encoding="utf-8")
     if show:
         print(f"\n### {name}\n{table.to_string(index=False, float_format=lambda v: f'{v:.5g}')}", flush=True)
-
 
 def write_game_severity_predictions(
     model: SeverityModel,
@@ -341,7 +408,15 @@ def write_game_severity_predictions(
     *,
     ref_year: int = 2024,
 ) -> None:
-    """Écrit sur game le coût moyen prédit à l'exercice observé et à l'exercice de référence 2024."""
+    """Exporte sur `game` le coût moyen prédit à l'exercice observé et à l'exercice de référence.
+
+    Args:
+        model: Modèle de sévérité ajusté.
+        data: Données du péril contenant le jeu `game`.
+        outdir: Dossier de sortie du fichier CSV.
+        tag: Étiquette du modèle intégrée au nom du fichier.
+        ref_year: Exercice de référence utilisé pour la projection.
+    """
     sev_obs = model.predict(data.game)
     sev_ref = model.predict(data.game.with_risk_year(ref_year))
     pd.DataFrame(
@@ -354,9 +429,12 @@ def write_game_severity_predictions(
         }
     ).to_csv(Path(outdir) / f"game_predictions_sev_{tag}_{data.peril}.csv", sep=";", index=False, encoding="utf-8")
 
-
 def plain_log_axis(ax: plt.Axes) -> None:
-    """Axe logarithmique lisible en notation décimale française."""
+    """Formate l'axe des ordonnées en échelle logarithmique avec virgule décimale.
+
+    Args:
+        ax: Axe Matplotlib à configurer.
+    """
     ax.set_yscale("log")
     low, high = ax.get_ylim()
     subs = (1.0, 2.0, 5.0) if high / max(low, 1e-12) > 8.0 else (1.0, 1.25, 1.5, 2.0, 3.0, 5.0)

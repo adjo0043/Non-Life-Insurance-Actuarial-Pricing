@@ -1,10 +1,8 @@
 """Comparaison uniformisée des modèles de sévérité (Baseline, GLM Gamma, GLM LogNormal, GAM et Composite GPD en MD).
 
-Lit les spécifications retenues dans ``severite_glm`` et ``severite_gam``, évalue tous les candidats sur les
-mêmes 5 plis stratifiés (graine 42), identifie le modèle parcimonieux retenu selon la règle 1-ET et génère :
-- comparison_sev_<péril>_summary.csv et comparison_sev_all_perils.csv
-- best_severity_<péril>_choice.json
-- fig_compare_sev_<péril>_01_predictive.png et fig_compare_sev_<péril>_02_calibration.png
+Lit les spécifications retenues dans `severite_glm` et `severite_gam`, évalue tous les candidats sur les
+mêmes 5 plis stratifiés, sélectionne le modèle le plus parcimonieux selon la règle 1-ET et génère les
+tableaux récapitulatifs, le choix JSON et les figures de diagnostic.
 """
 
 from __future__ import annotations
@@ -72,8 +70,8 @@ COMPLEXITY_RANK: dict[str, int] = {
     "Composite_GPD": 4,
 }
 
-
 def _read_gam_lambda(root: Path, peril: str) -> float:
+    """Lit le paramètre de lissage du GAM retenu pour `peril`, avec repli par défaut."""
     path = root / "severite_gam" / "summary_sev_gam.csv"
     if path.exists():
         df = pd.read_csv(path, sep=";", encoding="utf-8")
@@ -82,8 +80,16 @@ def _read_gam_lambda(root: Path, peril: str) -> float:
             return float(sub.iloc[0]["smoothing_lambda"])
     return 10.0 if peril == "md" else 50.0
 
-
 def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, SeverityModel]:
+    """Construit le dictionnaire des modèles de sévérité candidats pour un péril.
+
+    Args:
+        data: Données du péril à modéliser.
+        root: Dossier racine des sorties contenant les spécifications GLM et GAM.
+
+    Returns:
+        Dictionnaire associant chaque nom de candidat à son instance `SeverityModel`.
+    """
     peril = data.peril
     glm = selected_severity_glm(peril, root)
     hp = dict(glm.hyperparameters)
@@ -129,8 +135,14 @@ def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, Sev
         models["Composite_GPD"] = CompositeSplicedSeverityModel(glm, threshold_quantile=0.95)
     return models
 
-
 def plot_predictive_comparison(tag: str, summary: pd.DataFrame, outdir: Path) -> None:
+    """Trace et sauvegarde la comparaison prédictive hors pli des modèles de sévérité.
+
+    Args:
+        tag: Étiquette du péril en majuscules (`MD` ou `BI`).
+        summary: Tableau récapitulatif des performances hors pli par modèle.
+        outdir: Dossier de sortie de la figure PNG.
+    """
     names = list(summary["modele"])
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.2))
     y_pos = np.arange(len(names))[::-1]
@@ -164,8 +176,14 @@ def plot_predictive_comparison(tag: str, summary: pd.DataFrame, outdir: Path) ->
     fig.savefig(outdir / f"fig_compare_sev_{tag.lower()}_01_predictive.png", dpi=150)
     plt.close(fig)
 
-
 def plot_calibration_comparison(tag: str, calibrations: dict[str, pd.DataFrame], outdir: Path) -> None:
+    """Trace et sauvegarde les courbes de calibration hors pli (ratios O/E) par modèle.
+
+    Args:
+        tag: Étiquette du péril en majuscules (`MD` ou `BI`).
+        calibrations: Tables de calibration par modèle.
+        outdir: Dossier de sortie de la figure PNG.
+    """
     names = list(calibrations)
     fig, axes = plt.subplots(1, len(names), figsize=(2.6 * len(names), 3.6), sharey=True, squeeze=False)
     for idx, name in enumerate(names):
@@ -188,8 +206,17 @@ def plot_calibration_comparison(tag: str, calibrations: dict[str, pd.DataFrame],
     fig.savefig(outdir / f"fig_compare_sev_{tag.lower()}_02_calibration.png", dpi=150)
     plt.close(fig)
 
-
 def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -> pd.DataFrame:
+    """Évalue tous les candidats d'un péril, applique la règle 1-ET et exporte les résultats.
+
+    Args:
+        data: Données et plis de validation du péril.
+        args: Arguments de la ligne de commande.
+        outdir: Dossier de sortie des tableaux, choix JSON et figures.
+
+    Returns:
+        Tableau récapitulatif des métriques hors pli pour le péril.
+    """
     start = time.time()
     peril, tag = data.peril, data.tag
     root = outputs_root(outdir)
@@ -221,8 +248,10 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
         rows.append(row)
         calibrations[name] = cal
 
-    # Règle 1-ET : privilégie GLM/GAM parcimonieux parmi les modèles à moins de 1 ET du meilleur (hors Baseline constant sauf en BI si justifié)
-    non_trivial = [n for n in eligible_1se if n != "Baseline"] or eligible_1se
+    # Règle 1-ET : retient le modèle le plus parcimonieux à moins de 1 ET du meilleur. La constante
+    # est écartée en MD (effet exercice marqué), mais admise en BI où le faible effectif ne révèle
+    # pas d'effet exercice significatif (test de Kruskal-Wallis non significatif).
+    non_trivial = [n for n in eligible_1se if n != "Baseline" or peril == "bi"] or eligible_1se
     chosen_1se = min(non_trivial, key=lambda n: (COMPLEXITY_RANK.get(n, 99), float(evals[n][2].sum())))
     for r in rows:
         r["retenu_1se"] = r["modele"] == chosen_1se
@@ -249,8 +278,8 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     print(f"[{tag}] Comparaison sévérité terminée en {time.time() - start:.1f} s -> retenu 1-ET : {chosen_1se}.", flush=True)
     return summary_df
 
-
 def main() -> None:
+    """Exécute la comparaison des modèles de sévérité sur les périls demandés et exporte la synthèse."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -266,7 +295,6 @@ def main() -> None:
     frames = [run_peril(perils_data[p], args, outdir) for p in args.perils]
     save_table(outdir, "comparison_sev_all_perils", pd.concat(frames, ignore_index=True), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
-
 
 if __name__ == "__main__":
     main()

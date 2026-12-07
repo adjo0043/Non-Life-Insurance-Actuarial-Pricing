@@ -1,4 +1,4 @@
-"""Tests unitaires et d'intégration des modèles de sévérité (GLM, GAM, Composite GPD) et de MultiPerilTariffEngine."""
+"""Tests des modèles de sévérité (GLM, GAM, composite GPD) et du moteur tarifaire multipéril."""
 
 from __future__ import annotations
 
@@ -32,9 +32,8 @@ SEV_FEATS_MD = (
 )
 SEV_FEATS_BI = ("driv_m_age", "veh_type", "geo_postcode_2digits")
 
-
 def test_gamma_and_lognormal_glm_severity_balance_and_persistence(portfolio, prepared_md, tmp_path):
-    """Vérifie l'immuabilité, l'équilibre global exact (Gamma, LogNormal, ratio, pénalisé) et la persistance JSON."""
+    """Vérifie l'immuabilité, l'équilibre global des variantes GLM de sévérité et leur persistance JSON."""
     train_prep, game_prep = prepared_md
     clm_md = train_prep.for_peril("md").filter_positive_claims()
     obs_total_md = float(np.sum(clm_md.column_array("claim_amount")))
@@ -62,13 +61,12 @@ def test_gamma_and_lognormal_glm_severity_balance_and_persistence(portfolio, pre
     assert any(t.startswith("admi_risk_year[") for t in coef_df["term"])
     assert any(t.startswith("geo_postcode_2digits[") for t in coef_df["term"])
 
-    # Persistance JSON exacte
     spec_file = tmp_path / "sev_glm_md.json"
     fitted_gamma.to_json(spec_file)
     reloaded = load_severity_glm(spec_file).fit(train_prep)
     np.testing.assert_allclose(reloaded.predict(game_prep), fitted_gamma.predict(game_prep), rtol=1e-10)
 
-    # LogNormal (Slide 14), Ratio S / veh_value (Slide 16) et Winsorisation recalibrée
+    # Variantes LogNormal, ratio sur la valeur du véhicule et winsorisation recalibrée.
     for kw in (
         {"distribution_family": "lognormal"},
         {"model_value_ratio": True},
@@ -80,9 +78,8 @@ def test_gamma_and_lognormal_glm_severity_balance_and_persistence(portfolio, pre
         p_game = m.predict(game_prep)
         assert np.all(np.isfinite(p_game)) and np.all(p_game > 0.0)
 
-
 def test_gam_severity_immutability_balance_and_bi_support(portfolio, standard_transformers):
-    """Vérifie que GAMSeverityModel s'ajuste sans violer l'immuabilité sur MD et BI et prédit sur game."""
+    """Vérifie l'immuabilité, l'équilibre global et les effets lissés de `GAMSeverityModel` sur MD et BI."""
     from _common import apply_transformers
 
     train_raw, game_raw = portfolio
@@ -111,9 +108,8 @@ def test_gam_severity_immutability_balance_and_bi_support(portfolio, standard_tr
         eff = gam_fit.smooth_effect(tr_p, "driv_m_age", [25.0, 45.0, 65.0], reference=45.0)
         assert eff.loc[eff["x"] == 45.0, "relativity"].iloc[0] == pytest.approx(1.0)
 
-
 def test_composite_gpd_and_multiperil_tariff_engine(portfolio, standard_transformers):
-    """Vérifie l'architecture composite (Slide 14) et l'additivité MD + BI de MultiPerilTariffEngine (Slide 25)."""
+    """Vérifie la sévérité composite GPD et l'additivité MD + BI de `MultiPerilTariffEngine`."""
     from _common import apply_transformers
 
     train_raw, game_raw = portfolio
@@ -128,7 +124,7 @@ def test_composite_gpd_and_multiperil_tariff_engine(portfolio, standard_transfor
     comp_md = CompositeSplicedSeverityModel(glm_md, threshold_quantile=0.95).fit(tr_md)
     attr_m, prop_m, exc_m = comp_md.components
 
-    # Équivalence exacte entre CompositeSplicedSeverityModel et TechnicalTariffEngine à 3 composantes sévérité
+    # Vérifie l'équivalence entre CompositeSplicedSeverityModel et le moteur tarifaire à trois composantes.
     eng_md = TechnicalTariffEngine(
         freq_model=f_md,
         sev_model=attr_m,
@@ -162,10 +158,31 @@ def test_composite_gpd_and_multiperil_tariff_engine(portfolio, standard_transfor
         rtol=1e-12,
     )
 
-    # Validation croisée standard sur cible de validation non altérée par min_severity_floor
+    # La validation croisée évalue la cible réelle sans altération par min_severity_floor.
     cv_rep = cross_validate_model(
         BaselineMeanSeverityModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, min_severity_floor=10.0),
         tr_bi,
         n_splits=3,
     )
     assert cv_rep._rep_ok() and cv_rep.mean_score > 0.0
+
+def test_resolve_severity_model_baseline_and_unknown(tmp_path):
+    """Vérifie la résolution des modèles de référence de sévérité et le rejet des familles inconnues."""
+    import sys
+    from pathlib import Path
+
+    pricing_dir = str(Path(__file__).resolve().parents[1] / "scripts" / "pricing")
+    if pricing_dir not in sys.path:
+        sys.path.insert(0, pricing_dir)
+    from run_game_tariff import _resolve_severity_model
+
+    base_model, base_label = _resolve_severity_model("bi", tmp_path, "baseline")
+    assert isinstance(base_model, BaselineMeanSeverityModel) and base_label == "Baseline"
+
+    ann_model, ann_label = _resolve_severity_model("bi", tmp_path, "baseline_annuel")
+    assert isinstance(ann_model, GammaGLMSeverityModel) and ann_label == "Baseline_Annuel"
+
+    with pytest.raises(ValueError):
+        _resolve_severity_model("bi", tmp_path, "composite_gpd")
+    with pytest.raises(ValueError):
+        _resolve_severity_model("md", tmp_path, "inexistant")

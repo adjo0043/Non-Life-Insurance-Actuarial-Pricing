@@ -1,13 +1,4 @@
-"""Audit comparatif des quatre variables cibles de sinistralité : Dommages Matériels (MD) vs Corporels (BI).
-
-Ce script est dédié à la comparaison de périmètre entre garanties RC matérielle (TPL_MD) et RC
-corporelle (TPL_BI) : comptages, co-occurrence, fréquences annuelles (IC exact de Garwood à 95 %),
-distributions de sévérité et dépendance des sinistres mixtes. L'analyse des valeurs extrêmes
-TPL_MD (Mean Excess, Hill, stabilité GPD) est centralisée dans ``scripts/severity/run_severity_threshold.py``.
-
-Usage :
-    python scripts/eda/inspect_target_claims.py -i Data/sample_auto_ulb.csv -o outputs/figures_targets_inspect
-"""
+"""Compare les quatre variables cibles de sinistralité matérielle (MD) et corporelle (BI)."""
 
 from __future__ import annotations
 
@@ -43,9 +34,18 @@ _TARGET_COLS: tuple[str, ...] = (
     "claim_amt_cut_tpl_bi",
 )
 
-
 def load_and_prepare_data(filepath: str) -> tuple[pd.DataFrame, PolicyDataset]:
-    """Charge le portefeuille via PolicyDataset.from_csv_file et aligne les 4 cibles MD & BI."""
+    """Charge le fichier CSV via `PolicyDataset` et prépare les quatre variables cibles MD et BI.
+
+    Args:
+        filepath: Chemin vers le fichier CSV du portefeuille (absolu ou relatif à la racine du projet).
+
+    Returns:
+        Couple `(df, train_ds)` regroupant le tableau complet typé et le jeu d'apprentissage `PolicyDataset`.
+
+    Raises:
+        SystemExit: Si le fichier est introuvable ou si des colonnes cibles manquent.
+    """
     if not os.path.exists(filepath):
         candidate = _PROJECT_ROOT / filepath
         if not os.path.isabs(filepath) and candidate.exists():
@@ -100,9 +100,18 @@ def load_and_prepare_data(filepath: str) -> tuple[pd.DataFrame, PolicyDataset]:
 
     return df, train_ds
 
-
 def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
-    """Calcule et affiche les statistiques comparatives des 4 variables cibles MD vs BI sur train."""
+    """Calcule et affiche les statistiques comparatives des cibles MD et BI sur la partition `train`.
+
+    Args:
+        df: Tableau complet contenant la colonne `purpose`, l'exposition et les quatre variables cibles.
+
+    Returns:
+        Sous-tableau filtré sur la partition `train` après contrôle d'intégrité.
+
+    Raises:
+        ValueError: Si une colonne cible contient des valeurs manquantes sur la partition `train`.
+    """
     print("\n" + "=" * 94)
     print("2. CONTRÔLE DU PARTITIONNEMENT (train vs game) & INVARIANTS LOGIQUES")
     print("=" * 94)
@@ -230,14 +239,19 @@ def inspect_targets_statistics(df: pd.DataFrame) -> pd.DataFrame:
     )
     return df_train
 
-
 def set_plot_style() -> None:
-    """Configure la charte graphique unifiée pour les graphiques de diagnostic des cibles."""
+    """Configure la charte graphique utilisée pour les figures de diagnostic des cibles."""
     setup_publication_style()
 
-
 def build_target_claims_dataframe(train_ds: PolicyDataset) -> pd.DataFrame:
-    """Construit le DataFrame cible MD/BI directement depuis ``train_ds``."""
+    """Construit le tableau des variables cibles MD et BI à partir d'un `PolicyDataset`.
+
+    Args:
+        train_ds: Jeu d'apprentissage contenant l'exposition, l'année de risque et les sinistres MD/BI.
+
+    Returns:
+        DataFrame regroupant les colonnes d'exposition, d'année et de sinistralité matérielle et corporelle.
+    """
     return pd.DataFrame({
         "admi_risk_year": train_ds.column_array("admi_risk_year").astype(int),
         "admi_risk_exposure": train_ds.column_array("admi_risk_exposure").astype(float),
@@ -247,9 +261,16 @@ def build_target_claims_dataframe(train_ds: PolicyDataset) -> pd.DataFrame:
         "claim_amt_cut_tpl_bi": train_ds.column_array("claim_amount_bi").astype(float),
     })
 
-
 def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str | Path) -> str:
-    """Figure 1 : Comptages MD vs BI et co-occurrence MD x BI (1x2)."""
+    """Trace la distribution des comptages MD et BI ainsi que leur co-occurrence.
+
+    Args:
+        df_train: Tableau d'apprentissage contenant les comptages matériels et corporels.
+        outdir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin du fichier image sauvegardé.
+    """
     fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.2, 5.2))
     plt.subplots_adjust(wspace=0.28)
 
@@ -288,9 +309,16 @@ def plot_fig1_counts_and_cooccurrence(df_train: pd.DataFrame, outdir: str | Path
     save_figure(fig, outpath)
     return outpath
 
-
 def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str | Path) -> str:
-    """Figure 2 : Distribution MD (<= P99) et évolution annuelle MD vs BI (1x2)."""
+    """Trace la distribution de sévérité MD et l'évolution annuelle des coûts moyens MD et BI.
+
+    Args:
+        df_train: Tableau d'apprentissage contenant les montants, comptages et années de risque.
+        outdir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin du fichier image sauvegardé.
+    """
     pos_md = df_train[df_train["claim_nb_tpl_md"] >= 1]
     s_md = (pos_md["claim_amt_cut_tpl_md"] / pos_md["claim_nb_tpl_md"]).dropna().to_numpy(dtype=np.float64)
     s_md = s_md[s_md > 0]
@@ -334,9 +362,16 @@ def plot_fig2_severity_distributions(df_train: pd.DataFrame, outdir: str | Path)
     save_figure(fig, outpath)
     return outpath
 
-
 def plot_fig3_mixed_claims_dependence(df_train: pd.DataFrame, outdir: str | Path) -> str:
-    """Figure 3 : Sinistres mixtes MD & BI avec diagonale de parité y = x."""
+    """Trace le nuage de points des coûts matériels et corporels pour les sinistres mixtes.
+
+    Args:
+        df_train: Tableau d'apprentissage contenant les comptages et montants MD et BI.
+        outdir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin du fichier image sauvegardé.
+    """
     both = df_train[(df_train["claim_nb_tpl_md"] >= 1) & (df_train["claim_nb_tpl_bi"] >= 1)]
     fig, ax = plt.subplots(figsize=(6.8, 5.6))
 
@@ -365,9 +400,16 @@ def plot_fig3_mixed_claims_dependence(df_train: pd.DataFrame, outdir: str | Path
     save_figure(fig, outpath)
     return outpath
 
-
 def plot_all_target_claim_figures(df_train: pd.DataFrame, outdir: str | Path) -> tuple[str, str, str]:
-    """Génère les 3 figures harmonisées d'audit des cibles MD vs BI."""
+    """Génère l'ensemble des trois figures d'audit des variables cibles MD et BI.
+
+    Args:
+        df_train: Tableau d'apprentissage contenant les variables cibles MD et BI.
+        outdir: Dossier de sortie où enregistrer les figures.
+
+    Returns:
+        Triplet des chemins des trois images générées.
+    """
     os.makedirs(str(outdir), exist_ok=True)
     return (
         plot_fig1_counts_and_cooccurrence(df_train, outdir),
@@ -375,9 +417,8 @@ def plot_all_target_claim_figures(df_train: pd.DataFrame, outdir: str | Path) ->
         plot_fig3_mixed_claims_dependence(df_train, outdir),
     )
 
-
 def main() -> None:
-    """Point d'entrée CLI pour l'inspection statistique et visuelle des 4 variables cibles MD vs BI."""
+    """Exécute en ligne de commande l'audit statistique et visuel des cibles MD et BI."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -404,7 +445,6 @@ def main() -> None:
             print(f"  [OK] Figure {idx} sauvegardée : {outpath}")
 
     print("\n" + "=" * 94)
-
 
 if __name__ == "__main__":
     main()

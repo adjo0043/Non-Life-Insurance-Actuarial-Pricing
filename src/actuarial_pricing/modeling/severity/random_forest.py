@@ -16,16 +16,15 @@ __all__ = ["RandomForestSeverityModel"]
 
 _RF_CRITERIA: Final[frozenset[str]] = frozenset({"poisson", "squared_error"})
 
-
 def _is_int(x: object, minimum: int = 0) -> bool:
+    """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
+    """Vérifie que `x` est un réel fini compris dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and x <= high
-
 
 class RandomForestSeverityModel(SeverityModel):
     """Modèle de forêt aléatoire (Random Forest) pour la sévérité des sinistres."""
@@ -58,12 +57,13 @@ class RandomForestSeverityModel(SeverityModel):
             min_samples_leaf: Nombre minimal d'observations par feuille (>= 1).
             max_features: Proportion de variables considérées à chaque coupure dans (0.0, 1.0].
             bootstrap: Active le ré-échantillonnage bootstrap si True.
-            criterion: Critère de coupure (``"squared_error"`` ou ``"poisson"``).
+            criterion: Critère de coupure (`"squared_error"` ou `"poisson"`).
             random_state: Graine aléatoire (>= 0 ou None).
-            include_risk_year: Inclut ``admi_risk_year`` comme contrôle temporel si True.
-            reference_prediction_year: Année de référence utilisée en prédiction sur ``game``.
+            include_risk_year: Inclut `admi_risk_year` comme contrôle temporel si True.
+            reference_prediction_year: Année de référence utilisée en prédiction sur `game`.
             base_model: Modèle d'une phase précédente utilisé en offset.
-            model_value_ratio: Si True, modélise le ratio ``severite / veh_value``.
+            model_value_ratio: Modélise le ratio `severite / veh_value` si True.
+            min_severity_floor: Plancher minimal appliqué aux prédictions de sévérité.
 
         Raises:
             ValueError: Si un hyperparamètre est invalide.
@@ -85,10 +85,11 @@ class RandomForestSeverityModel(SeverityModel):
         assert self._rep_ok()
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres spécifiques à la forêt aléatoire."""
         return {"n_estimators": self._n_estimators, "max_depth": self._max_depth, "min_samples_leaf": self._min_samples_leaf, "max_features": self._max_features, "bootstrap": self._bootstrap, "criterion": self._criterion, "random_state": self._random_state}
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste la forêt aléatoire sur les polices sinistrées (claim_number >= 1) pondérées par claim_number."""
+        """Ajuste la forêt aléatoire sur les polices sinistrées (`claim_number >= 1`) pondérées par `claim_number`."""
         raise NotImplementedError("À implémenter dans la phase de modélisation")
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:

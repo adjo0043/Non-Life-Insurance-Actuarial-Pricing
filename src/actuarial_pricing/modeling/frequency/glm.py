@@ -1,23 +1,4 @@
-"""GLM de Poisson pour la fréquence des sinistres : modèle et sélection par phases.
-
-Le modèle est décrit par une spécification : une liste de termes (variable, forme fonctionnelle,
-regroupement de modalités) et d'interactions d'ordre deux. Les éléments de la matrice de design
-(centres, échelles, nœuds, modalités, référence) sont appris sur l'échantillon d'ajustement puis
-réappliqués tels quels en prédiction. L'estimation est le maximum de vraisemblance de Poisson à lien
-logarithmique avec ``log(e_i)`` en offset (IRLS) ; l'inférence est quasi-Poisson.
-
-La sélection suit la modélisation par phases : à partir d'une base qui contient l'exercice, la phase I
-(conducteur et véhicule), puis la phase II (contrat et historique), puis la phase III (géographie)
-ajoutent une variable à la fois, chaque variable restante de la phase étant essayée sous toutes ses
-formes ; une variable définie sur un sous-ensemble (âge du conducteur additionnel) entre au besoin en
-bloc avec son indicatrice parente. Un retrait pas à pas, la révision des formes et la fusion des
-modalités suivent, puis une réentrée des variables écartées (facteurs aussi essayés pré-fusionnés) et
-enfin les interactions d'ordre deux : pente standardisée, logarithme si l'effet principal est ``log``
-ou charnière des jeunes conducteurs, sans l'exercice par défaut (les pentes tarifaires mettent en
-commun tous les exercices). Chaque décision applique la règle d'un écart-type sur les mêmes plis de
-validation croisée : parmi le modèle courant et ses candidats, on retient le plus simple dont la
-déviance hors pli totale reste à moins d'une erreur-type appariée de la meilleure.
-"""
+"""GLM de Poisson pour la fréquence des sinistres et sélection par phases."""
 
 from __future__ import annotations
 
@@ -57,15 +38,16 @@ __all__ = [
     "SelectionResult",
     "active_mask",
     "annual_stability",
+    "closest_pair_stat",
+    "learn_fusion",
+    "learn_spec_fusions",
     "load_glm",
+    "merge_groups",
     "numeric_values",
     "phase_variables",
 ]
 
-# ---------------------------------------------------------------------------------------------
 # Registre des variables
-# ---------------------------------------------------------------------------------------------
-
 _YEAR: Final[str] = "admi_risk_year"
 _GEO: Final[str] = "geo_postcode_2digits"
 _MISSING: Final[str] = "manquant"
@@ -78,9 +60,7 @@ _FLAG_OF: Final[Mapping[str, str]] = MappingProxyType(
         "flg_missing_ycf": "veh_years_claim_free",
     }
 )
-# Terme dont la présence conditionne celle d'un autre : une variable définie sur un sous-ensemble
-# (l'âge du conducteur additionnel n'existe que s'il est déclaré, les années sans sinistre que si
-# elles sont renseignées) ou une indicatrice de borne qui corrige l'effet de sa variable.
+# Variable conditionnelle à un terme parent (sous-ensemble actif ou indicatrice de borne).
 _PARENT: Final[Mapping[str, str]] = MappingProxyType(
     {
         "driv_y_age": "driv_y_add_flg",
@@ -91,7 +71,7 @@ _PARENT: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 CONTINUOUS_FORMS: Final[tuple[str, ...]] = ("lin", "log", "quad", "ns3", "ns4", "ns5")
-# Quantiles des nœuds des splines cubiques naturelles à 3, 4 et 5 nœuds (Harrell).
+# Quantiles des nœuds des splines cubiques naturelles à 3, 4 et 5 nœuds.
 _KNOT_PROBS: Final[Mapping[str, tuple[float, ...]]] = MappingProxyType(
     {
         "ns3": (0.10, 0.50, 0.90),
@@ -122,18 +102,16 @@ _WALLONIA: Final[frozenset[str]] = frozenset({"Brabant wallon", "Liège", "Namur
 _Z95: Final[float] = 1.959963984540054
 # Nombre maximal de décisions par étape de la sélection (garde-fou).
 _MAX_ROUNDS: Final[int] = 100
-# Représentations à un degré de liberté d'une variable continue dans une interaction (Slides 32-33) :
-# pente standardisée (défaut), logarithme standardisé (cohérent avec un effet principal ``log``) ou
-# charnière ``max(0, h - x)`` qui concentre l'interaction sur les petites valeurs (jeunes conducteurs).
+# Représentations à un degré de liberté d'une variable continue dans une interaction :
+# pente standardisée, logarithme standardisé (`log`) ou charnière `max(0, h - x)`.
 INTERACTION_REPS: Final[tuple[str, ...]] = ("slope", "log", "hinge")
 _HINGES: Final[Mapping[str, float]] = MappingProxyType({"driv_m_age": 30.0})
 
-
 def phase_variables() -> dict[ModelingPhase, tuple[str, ...]]:
-    """Variables candidates de chaque phase, indicatrices comprises (rattachées à la variable signalée).
+    """Renvoie les variables candidates de chaque phase, indicatrices comprises.
 
     Returns:
-        Dictionnaire phase -> variables, dans l'ordre du registre des phases.
+        Dictionnaire associant chaque phase à son tuple de variables.
     """
     out: dict[ModelingPhase, tuple[str, ...]] = {}
     for phase in sorted(ModelingPhase, key=lambda p: p.value):
@@ -142,9 +120,8 @@ def phase_variables() -> dict[ModelingPhase, tuple[str, ...]]:
         out[phase] = tuple(base) + flags
     return out
 
-
 def _kind(variable: str) -> str:
-    """Nature d'une variable : ``year``, ``geo``, ``categorical``, ``binary`` ou ``continuous``."""
+    """Détermine la nature d'une variable (`year`, `geo`, `categorical`, `binary` ou `continuous`)."""
     if variable == _YEAR:
         return "year"
     if variable == _GEO:
@@ -157,9 +134,8 @@ def _kind(variable: str) -> str:
         return "continuous"
     raise ValueError(f"unknown GLM variable {variable!r}")
 
-
 def _allowed_forms(variable: str) -> tuple[str, ...]:
-    """Formes admises pour une variable."""
+    """Renvoie les formes fonctionnelles admises pour une variable."""
     kind = _kind(variable)
     if kind == "geo":
         return _GEO_FORMS
@@ -167,68 +143,80 @@ def _allowed_forms(variable: str) -> tuple[str, ...]:
         return CONTINUOUS_FORMS + ("factor",)
     return ("factor",)
 
-
 def _is_factor(term: GLMTerm) -> bool:
-    """Vrai si le terme est codé par des indicatrices de modalités."""
+    """Indique si le terme est codé par des indicatrices de modalités."""
     return term.form == "factor" or term.form in _GEO_FORMS
 
-
-# ---------------------------------------------------------------------------------------------
 # Spécification
-# ---------------------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class GLMTerm:
-    """Effet principal d'une variable.
+    """Effet principal d'une variable dans un GLM de fréquence.
 
     Args:
         variable: Colonne du jeu de données.
-        form: Forme fonctionnelle (``lin``, ``log``, ``quad``, ``ns3``, ``ns4``, ``ns5``, ``factor``,
-            ou ``region``, ``province``, ``postcode`` pour la géographie).
-        groups: Fusions de modalités, couples ``(modalité, groupe)`` ; une modalité absente reste seule.
+        form: Forme fonctionnelle (`lin`, `log`, `quad`, `ns3`, `ns4`, `ns5`, `factor`,
+            ou `region`, `province`, `postcode` pour la géographie).
+        groups: Fusions de modalités sous forme de couples `(modalité, groupe)`.
+        fuse_level: Seuil de significativité pour apprendre les fusions par tests de Wald
+            quasi-Poisson sur chaque échantillon d'apprentissage ; `groups` conserve alors
+            les groupes appris sur l'ensemble d'entraînement à titre descriptif.
+
+    Raises:
+        ValueError: Si la forme, les groupes ou `fuse_level` sont invalides.
     """
 
     variable: str
     form: str
     groups: tuple[tuple[str, str], ...] = ()
+    fuse_level: Optional[float] = None
 
     def __post_init__(self) -> None:
+        """Valide la forme, les groupes et le seuil de fusion du terme."""
         if self.form not in _allowed_forms(self.variable):
             raise ValueError(f"form {self.form!r} is not allowed for {self.variable!r}")
         if self.groups and not _is_factor(self):
             raise ValueError(f"groups are only allowed on factor terms, got {self!r}")
+        if self.fuse_level is not None:
+            if not _is_factor(self):
+                raise ValueError(f"fuse_level is only allowed on factor terms, got {self!r}")
+            if not 0.0 < float(self.fuse_level) < 1.0:
+                raise ValueError(f"fuse_level must lie in (0, 1), got {self.fuse_level!r}")
+            object.__setattr__(self, "fuse_level", float(self.fuse_level))
         object.__setattr__(self, "groups", tuple(sorted((str(a), str(b)) for a, b in self.groups)))
 
     @property
     def label(self) -> str:
-        """Libellé court ``variable:forme``."""
+        """Libellé court au format `variable:forme`."""
         return f"{self.variable}:{self.form}"
 
     def group_map(self) -> dict[str, str]:
-        """Dictionnaire modalité -> groupe."""
+        """Construit la correspondance entre modalités brutes et groupes fusionnés.
+
+        Returns:
+            Dictionnaire associant chaque modalité à son groupe.
+        """
         return dict(self.groups)
 
-
 def _rep_allowed(term: GLMTerm, rep: str) -> bool:
-    """Vrai si ``rep`` est une représentation admise de ``term`` dans une interaction."""
+    """Indique si `rep` est une représentation admise de `term` dans une interaction."""
     if rep == "slope":
         return True
     if term.form not in CONTINUOUS_FORMS:
         return False
     return rep == "log" or (rep == "hinge" and term.variable in _HINGES)
 
-
 @dataclass(frozen=True)
 class GLMSpec:
-    """Spécification d'un GLM de fréquence : effets principaux et interactions d'ordre deux.
+    """Spécification d'un GLM de fréquence avec effets principaux et interactions d'ordre deux.
 
     Args:
-        terms: Un terme au plus par variable.
+        terms: Tuple de termes contenant au plus un terme par variable.
         interactions: Couples de variables présentes parmi les termes.
-        interaction_reps: Représentations non standard des variables continues d'une interaction,
-            quadruplets ``(a, b, rep_a, rep_b)`` pris dans ``INTERACTION_REPS`` ; une interaction absente
-            de la liste croise les pentes standardisées (``slope``) ou les indicatrices des facteurs.
+        interaction_reps: Quadruplets `(a, b, rep_a, rep_b)` issus de `INTERACTION_REPS`
+            précisant les représentations non standard des variables continues en interaction.
+
+    Raises:
+        ValueError: Si la spécification est vide, duplique une variable ou viole une contrainte.
     """
 
     terms: tuple[GLMTerm, ...]
@@ -236,6 +224,7 @@ class GLMSpec:
     interaction_reps: tuple[tuple[str, str, str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        """Valide et normalise les termes, dépendances parent-enfant et interactions."""
         terms = tuple(sorted(self.terms, key=lambda t: t.variable))
         variables = [t.variable for t in terms]
         if not terms:
@@ -265,7 +254,15 @@ class GLMSpec:
         object.__setattr__(self, "interaction_reps", tuple((a, b, *reps[(a, b)]) for a, b in pairs if (a, b) in reps))
 
     def reps(self, a: str, b: str) -> tuple[str, str]:
-        """Représentations de ``a`` et ``b`` dans leur interaction (``slope`` par défaut)."""
+        """Renvoie les représentations de `a` et `b` dans leur interaction.
+
+        Args:
+            a: Nom de la première variable.
+            b: Nom de la seconde variable.
+
+        Returns:
+            Couple `(rep_a, rep_b)`, par défaut `("slope", "slope")`.
+        """
         for x, y, rx, ry in self.interaction_reps:
             if (x, y) == (a, b):
                 return rx, ry
@@ -275,15 +272,25 @@ class GLMSpec:
 
     @property
     def variables(self) -> tuple[str, ...]:
-        """Variables des effets principaux."""
+        """Variables des effets principaux de la spécification."""
         return tuple(t.variable for t in self.terms)
 
     def term(self, variable: str) -> GLMTerm:
-        """Terme d'une variable."""
+        """Renvoie le terme associé à une variable.
+
+        Args:
+            variable: Nom de la variable recherchée.
+
+        Returns:
+            Terme correspondant dans la spécification.
+
+        Raises:
+            StopIteration: Si la variable est absente de la spécification.
+        """
         return next(t for t in self.terms if t.variable == variable)
 
     def _kept_reps(self, terms: Sequence[GLMTerm], pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, str, str, str], ...]:
-        """Représentations encore valides pour de nouveaux termes et de nouvelles interactions."""
+        """Filtre les représentations d'interaction encore valides pour les nouveaux termes."""
         by_var = {t.variable: t for t in terms}
         kept = []
         for a, b, ra, rb in self.interaction_reps:
@@ -292,12 +299,27 @@ class GLMSpec:
         return tuple(kept)
 
     def with_term(self, term: GLMTerm) -> GLMSpec:
-        """Ajoute ou remplace le terme de ``term.variable`` (les représentations devenues invalides retombent sur la pente)."""
+        """Ajoute ou remplace le terme d'une variable dans la spécification.
+
+        Args:
+            term: Nouveau terme à insérer.
+
+        Returns:
+            Nouvelle spécification mise à jour, les représentations devenues invalides
+            revenant à la pente standardisée.
+        """
         terms = tuple(t for t in self.terms if t.variable != term.variable) + (term,)
         return GLMSpec(terms, self.interactions, self._kept_reps(terms, self.interactions))
 
     def without(self, variable: str) -> GLMSpec:
-        """Retire une variable, les termes qui en dépendent et leurs interactions."""
+        """Retire une variable, ses termes dépendants et leurs interactions.
+
+        Args:
+            variable: Nom de la variable à supprimer.
+
+        Returns:
+            Nouvelle spécification sans la variable ni ses dépendances.
+        """
         removed = {variable}
         changed = True
         while changed:
@@ -311,34 +333,64 @@ class GLMSpec:
         return GLMSpec(terms, inter, self._kept_reps(terms, inter))
 
     def with_interaction(self, a: str, b: str, reps: tuple[str, str] = ("slope", "slope")) -> GLMSpec:
-        """Ajoute l'interaction entre deux variables présentes, avec les représentations ``reps`` de ``a`` et ``b``."""
+        """Ajoute une interaction d'ordre deux entre deux variables présentes.
+
+        Args:
+            a: Nom de la première variable.
+            b: Nom de la seconde variable.
+            reps: Représentations respectives de `a` et `b` dans l'interaction.
+
+        Returns:
+            Nouvelle spécification enrichie de l'interaction.
+        """
         return GLMSpec(self.terms, self.interactions + ((a, b),), self.interaction_reps + ((a, b, *reps),))
 
     def to_dict(self) -> dict[str, Any]:
-        """Représentation sérialisable (``interaction_reps`` n'est écrit que s'il est non vide)."""
-        out: dict[str, Any] = {
-            "terms": [{"variable": t.variable, "form": t.form, "groups": [list(g) for g in t.groups]} for t in self.terms],
-            "interactions": [list(p) for p in self.interactions],
-        }
+        """Sérialise la spécification en dictionnaire JSON-compatible.
+
+        Returns:
+            Dictionnaire contenant `terms`, `interactions` et, si non vide, `interaction_reps`.
+        """
+        terms: list[dict[str, Any]] = []
+        for t in self.terms:
+            item: dict[str, Any] = {"variable": t.variable, "form": t.form, "groups": [list(g) for g in t.groups]}
+            if t.fuse_level is not None:
+                item["fuse_level"] = t.fuse_level
+            terms.append(item)
+        out: dict[str, Any] = {"terms": terms, "interactions": [list(p) for p in self.interactions]}
         if self.interaction_reps:
             out["interaction_reps"] = [list(r) for r in self.interaction_reps]
         return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> GLMSpec:
-        """Reconstruit une spécification depuis ``to_dict`` (les fichiers sans ``interaction_reps`` restent lisibles)."""
+        """Reconstruit une spécification à partir d'un dictionnaire issu de `to_dict`.
+
+        Args:
+            data: Dictionnaire sérialisé de la spécification.
+
+        Returns:
+            Instance `GLMSpec` reconstruite.
+        """
         terms = tuple(
-            GLMTerm(str(t["variable"]), str(t["form"]), tuple((str(a), str(b)) for a, b in t.get("groups", ())))
+            GLMTerm(str(t["variable"]), str(t["form"]), tuple((str(a), str(b)) for a, b in t.get("groups", ())),
+                    None if t.get("fuse_level") is None else float(t["fuse_level"]))
             for t in data["terms"]
         )
         reps = tuple(tuple(str(v) for v in r) for r in data.get("interaction_reps", ()))
         return cls(terms, tuple((str(a), str(b)) for a, b in data.get("interactions", ())), reps)  # type: ignore[arg-type]
 
     def describe(self) -> str:
-        """Description en une ligne."""
+        """Formate la spécification sur une seule ligne lisible.
+
+        Returns:
+            Chaîne décrivant les effets principaux, fusions et interactions.
+        """
         parts = []
         for t in self.terms:
             groups = f" ({len({g for _, g in t.groups})} groupes fusionnés)" if t.groups else ""
+            if t.fuse_level is not None:
+                groups = f" (fusion apprise par pli, {len({g for _, g in t.groups})} groupes fusionnés sur train)"
             parts.append(f"{t.label}{groups}")
         for a, b in self.interactions:
             ra, rb = self.reps(a, b)
@@ -347,42 +399,41 @@ class GLMSpec:
             parts.append(f"{la} x {lb}")
         return " + ".join(parts)
 
-
-# ---------------------------------------------------------------------------------------------
 # Construction de la matrice de design
-# ---------------------------------------------------------------------------------------------
-
-
 class _FormUnavailable(ValueError):
-    """La forme ne peut pas être construite sur cet échantillon (nœuds confondus, variable constante)."""
-
+    """Exception levée lorsqu'une forme ne peut pas être construite sur l'échantillon."""
 
 def _province(prefix: np.ndarray) -> np.ndarray:
-    """Province belge déduite des deux premiers chiffres du code postal."""
+    """Associe chaque préfixe postal à deux chiffres à sa province belge."""
     p = np.asarray(prefix, dtype=np.int64)
     out = np.full(p.shape, "inconnue", dtype=object)
     for lo, hi, name in _PROVINCES:
         out[(p >= lo) & (p <= hi)] = name
     return out
 
-
 def _region(prefix: np.ndarray) -> np.ndarray:
-    """Région belge (Bruxelles, Flandre, Wallonie) déduite du code postal."""
+    """Associe chaque préfixe postal à deux chiffres à sa région belge."""
     prov = _province(prefix)
     return np.where(prov == "Bruxelles", "Bruxelles", np.where(np.isin(prov, list(_WALLONIA)), "Wallonie", "Flandre")).astype(object)
 
-
 def active_mask(variable: str, ds: PolicyDataset) -> np.ndarray:
-    """Polices sur lesquelles une variable est définie (sous-ensemble signalé par son terme parent)."""
+    """Renvoie le masque booléen des polices où la variable est définie.
+
+    Args:
+        variable: Nom de la variable.
+        ds: Jeu de données des polices.
+
+    Returns:
+        Tableau booléen indiquant les polices appartenant au sous-ensemble actif.
+    """
     if variable == "driv_y_age":
         return np.asarray(ds.column_array("driv_y_add_flg"), dtype=np.float64) == 1.0
     if variable == "veh_years_claim_free":
         return np.asarray(ds.column_array("flg_missing_ycf"), dtype=np.float64) == 0.0
     return np.ones(ds.size(), dtype=bool)
 
-
 def _labels(term: GLMTerm, ds: PolicyDataset, years: np.ndarray) -> np.ndarray:
-    """Modalités brutes (avant fusion) d'un terme codé en facteur."""
+    """Extrait les modalités brutes avant fusion d'un terme codé en facteur."""
     v = term.variable
     kind = _kind(v)
     if kind == "year":
@@ -403,14 +454,20 @@ def _labels(term: GLMTerm, ds: PolicyDataset, years: np.ndarray) -> np.ndarray:
     out[ok] = np.round(x[ok]).astype(np.int64).astype(str)
     return out
 
-
 def numeric_values(variable: str, ds: PolicyDataset) -> np.ndarray:
-    """Valeurs numériques d'une variable continue."""
+    """Extrait les valeurs numériques en flottant d'une variable continue.
+
+    Args:
+        variable: Nom de la variable numérique.
+        ds: Jeu de données des polices.
+
+    Returns:
+        Vecteur `float64` des valeurs de la variable.
+    """
     return np.asarray(ds.column_array(variable), dtype=np.float64)
 
-
 def _rcs(z: np.ndarray, knots: np.ndarray) -> np.ndarray:
-    """Base de spline cubique naturelle (linéaire au-delà des nœuds extrêmes), pente comprise."""
+    """Construit la base d'une spline cubique naturelle incluant la pente linéaire."""
     k = knots.size
     t_last, t_prev, t_first = knots[-1], knots[-2], knots[0]
     cols = [z]
@@ -425,9 +482,8 @@ def _rcs(z: np.ndarray, knots: np.ndarray) -> np.ndarray:
         cols.append(col / scale)
     return np.column_stack(cols)
 
-
 def _continuous_raw(form: str, z: np.ndarray, zlog: np.ndarray, knots: Optional[np.ndarray]) -> np.ndarray:
-    """Colonnes d'une forme continue sur l'échelle standardisée."""
+    """Évalue les colonnes d'une forme continue sur l'échelle standardisée."""
     if form == "lin":
         return z[:, None]
     if form == "log":
@@ -437,9 +493,8 @@ def _continuous_raw(form: str, z: np.ndarray, zlog: np.ndarray, knots: Optional[
     assert knots is not None
     return _rcs(z, knots)
 
-
 def _learn_term(term: GLMTerm, ds: PolicyDataset, years: np.ndarray, exposure: np.ndarray, min_level_exposure: float, reference_year: int) -> dict[str, Any]:
-    """Apprend les éléments de codage d'un terme sur l'échantillon d'ajustement."""
+    """Apprend les paramètres de codage d'un terme sur l'échantillon d'ajustement."""
     if _is_factor(term):
         labels = _labels(term, ds, years)
         gmap = term.group_map()
@@ -493,23 +548,20 @@ def _learn_term(term: GLMTerm, ds: PolicyDataset, years: np.ndarray, exposure: n
     basis["origin"] = _continuous_columns(basis, np.array([center]))[0]
     return basis
 
-
 def _continuous_columns(basis: Mapping[str, Any], x: np.ndarray) -> np.ndarray:
-    """Colonnes non centrées d'un terme continu."""
+    """Calcule les colonnes non centrées d'un terme continu."""
     z = (x - basis["center"]) / basis["scale"]
     zlog = (np.log(np.clip(x + basis["shift"], 1e-12, None)) - basis["log_center"]) / basis["log_scale"]
     return _continuous_raw(basis["form"], z, zlog, basis["knots"])
 
-
 def _factor_codes(basis: Mapping[str, Any], labels: np.ndarray) -> np.ndarray:
-    """Indice de colonne (0 = référence) de chaque police pour un terme en facteur."""
+    """Mappe chaque modalité vers son indice de colonne (0 pour la référence)."""
     gmap = basis["groups"]
     pos = {lev: i + 1 for i, lev in enumerate(basis["levels"])}
     return np.array([pos.get(gmap.get(str(lab), str(lab)), 0) for lab in labels], dtype=np.int64)
 
-
 def _term_block(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...]]:
-    """Colonnes d'un effet principal selon le codage appris."""
+    """Construit les colonnes et les noms d'un effet principal selon son codage appris."""
     if basis["kind"] == "factor":
         codes = _factor_codes(basis, _labels(term, ds, years))
         mat = np.zeros((codes.size, len(basis["levels"])))
@@ -523,16 +575,9 @@ def _term_block(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, year
     suffix = ("",) if mat.shape[1] == 1 else tuple(f".{j + 1}" for j in range(mat.shape[1]))
     return mat, tuple(f"{term.variable}:{basis['form']}{s}" for s in suffix)
 
-
 def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, years: np.ndarray,
                      rep: str = "slope") -> tuple[np.ndarray, tuple[str, ...]]:
-    """Représentation d'un terme dans une interaction : indicatrices d'un facteur ou une colonne continue.
-
-    Pour une variable continue, ``rep`` choisit la colonne (nulle hors du sous-ensemble actif) :
-    ``slope`` la pente standardisée ``(x - médiane) / écart-type`` ; ``log`` le logarithme standardisé
-    ``(log(x + shift) - log(médiane + shift)) / écart-type`` du même domaine que l'effet principal
-    ``log`` ; ``hinge`` la charnière ``max(0, h - x) / écart-type`` (``h`` = 30 ans pour ``driv_m_age``).
-    """
+    """Construit la représentation d'un terme pour une interaction d'ordre deux."""
     if basis["kind"] == "factor":
         return _term_block(term, basis, ds, years)
     x = numeric_values(term.variable, ds)
@@ -550,30 +595,53 @@ def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset,
         label = f"{term.variable}:pente"
     return np.where(active, col, 0.0)[:, None], (label,)
 
-
 def _interaction_block(a: tuple[np.ndarray, tuple[str, ...]], b: tuple[np.ndarray, tuple[str, ...]]) -> tuple[np.ndarray, tuple[str, ...]]:
-    """Produits deux à deux des colonnes de deux termes."""
+    """Calcule les produits deux à deux des colonnes de deux termes."""
     (ma, na), (mb, nb) = a, b
     cols = [ma[:, i] * mb[:, j] for i in range(ma.shape[1]) for j in range(mb.shape[1])]
     names = tuple(f"{x} x {y}" for x in na for y in nb)
     return np.column_stack(cols), names
 
-
 @dataclass(frozen=True)
 class GLMDesign:
-    """Codage appris d'une spécification : bases des termes (centres, échelles, nœuds, modalités, référence)."""
+    """Codage appris d'une spécification GLM pour construire la matrice de design.
+
+    Args:
+        spec: Spécification du GLM.
+        bases: Dictionnaire associant chaque variable à sa base de codage apprise.
+    """
 
     spec: GLMSpec
     bases: Mapping[str, Mapping[str, Any]]
 
     @classmethod
     def learn(cls, spec: GLMSpec, ds: PolicyDataset, years: np.ndarray, min_level_exposure: float, reference_year: int) -> GLMDesign:
+        """Apprend les bases de codage de tous les termes d'une spécification.
+
+        Args:
+            spec: Spécification du GLM.
+            ds: Jeu de données d'ajustement.
+            years: Exercices effectifs associés aux polices.
+            min_level_exposure: Exposition minimale pour conserver une modalité distincte.
+            reference_year: Exercice de référence du facteur annuel.
+
+        Returns:
+            Instance `GLMDesign` contenant les bases apprises.
+        """
         exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
         bases = {t.variable: MappingProxyType(_learn_term(t, ds, years, exposure, min_level_exposure, reference_year)) for t in spec.terms}
         return cls(spec, MappingProxyType(bases))
 
     def build(self, ds: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
-        """Matrice de design (constante en première colonne), noms et blocs par terme."""
+        """Construit la matrice de design avec la constante en première colonne.
+
+        Args:
+            ds: Jeu de données à encoder.
+            years: Exercices effectifs associés aux polices.
+
+        Returns:
+            Triplet `(matrice, noms_colonnes, tranches_par_terme)`.
+        """
         blocks: list[np.ndarray] = [np.ones((ds.size(), 1))]
         names: list[str] = ["(constante)"]
         slices: dict[str, slice] = {}
@@ -592,36 +660,40 @@ class GLMDesign:
         return np.column_stack(blocks), tuple(names), slices
 
     def continuous_rows(self, variable: str, x: np.ndarray) -> np.ndarray:
-        """Colonnes centrées de l'effet principal continu de ``variable`` évaluées aux valeurs ``x``."""
+        """Évalue les colonnes centrées d'un effet principal continu sur une grille de valeurs.
+
+        Args:
+            variable: Nom de la variable continue.
+            x: Valeurs auxquelles évaluer la base.
+
+        Returns:
+            Matrice des colonnes centrées évaluées en `x`.
+
+        Raises:
+            KeyError: Si `variable` n'est pas un terme continu de la spécification.
+        """
         basis = self.bases[variable]
         if basis["kind"] != "continuous":
             raise KeyError(f"{variable!r} is not a continuous term")
         return _continuous_columns(basis, np.asarray(x, dtype=np.float64)) - basis["origin"]
 
-
-# ---------------------------------------------------------------------------------------------
 # Estimation
-# ---------------------------------------------------------------------------------------------
-
-
 def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
-    """Déviance de Poisson totale."""
+    """Calcule la déviance de Poisson totale."""
     with np.errstate(divide="ignore", invalid="ignore"):
         term = np.where(y > 0.0, y * np.log(y / mu), 0.0)
     return float(2.0 * np.sum(term - (y - mu)))
 
-
 def _solve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Résout ``a x = b`` (Cholesky, moindres carrés en secours)."""
+    """Résout le système linéaire `a x = b` par Cholesky ou moindres carrés en secours."""
     try:
         return scipy.linalg.cho_solve(scipy.linalg.cho_factor(a, check_finite=False), b, check_finite=False)
     except (np.linalg.LinAlgError, scipy.linalg.LinAlgError):
         return np.linalg.lstsq(a, b, rcond=None)[0]
 
-
 @dataclass(frozen=True)
 class _Fit:
-    """Résultat d'un ajustement IRLS."""
+    """Résultat interne d'un ajustement IRLS."""
 
     beta: np.ndarray
     mu: np.ndarray
@@ -629,15 +701,11 @@ class _Fit:
     iterations: int
     converged: bool
 
-
 def _irls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, *, ridge: float, beta0: Optional[np.ndarray] = None, max_iter: int = 50, tol: float = 1e-10) -> _Fit:
-    """Maximum de vraisemblance de Poisson à lien log par IRLS, avec un léger terme de stabilisation.
-
-    Le terme ``ridge * ||beta||^2`` (constante exclue) garantit l'existence de l'estimateur quand une
-    modalité n'a aucun sinistre ; la constante n'étant pas pénalisée, l'équilibre global est exact.
-    """
+    """Estime les coefficients du GLM de Poisson à lien log par IRLS avec pénalité ridge hors constante."""
     p = x.shape[1]
     pen = np.full(p, float(ridge))
+    # La constante n'est pas pénalisée afin de préserver l'équilibre global.
     pen[0] = 0.0
     if beta0 is None:
         beta = np.zeros(p)
@@ -670,27 +738,21 @@ def _irls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, *, ridge: float, bet
     info = x.T @ (x * mu[:, None]) + np.diag(pen)
     return _Fit(beta, mu, info, it, converged)
 
-
-# ---------------------------------------------------------------------------------------------
 # Modèle
-# ---------------------------------------------------------------------------------------------
-
-
 class PoissonGLMFrequencyModel(FrequencyModel):
-    """GLM de Poisson à lien logarithmique, ``log(e_i)`` en offset, inférence quasi-Poisson.
+    """GLM de Poisson à lien logarithmique avec offset d'exposition et inférence Huber-White.
 
     Args:
         spec: Spécification des termes et interactions.
         name: Nom du modèle dans les sorties.
-        reference_prediction_year: Exercice appliqué aux polices d'un exercice absent de l'apprentissage.
-        min_level_exposure: Exposition minimale (années-police) d'une modalité gardée distincte ;
-            les modalités plus rares rejoignent la référence (même seuil que le prétraitement commun).
-        ridge: Terme de stabilisation numérique de l'IRLS (constante exclue).
+        reference_prediction_year: Exercice appliqué aux exercices absents de l'apprentissage.
+        min_level_exposure: Exposition minimale en années-police d'une modalité gardée distincte.
+        ridge: Terme de stabilisation numérique de l'IRLS hors constante.
         max_iter: Nombre maximal d'itérations IRLS.
         tol: Tolérance relative sur la déviance pénalisée.
 
     Raises:
-        TypeError: Si ``spec`` n'est pas une GLMSpec.
+        TypeError: Si `spec` n'est pas une instance de `GLMSpec`.
         ValueError: Si un hyperparamètre est invalide.
     """
 
@@ -708,6 +770,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         max_iter: int = 50,
         tol: float = 1e-10,
     ) -> None:
+        """Initialise le modèle GLM avec sa spécification et ses réglages."""
         if not isinstance(spec, GLMSpec):
             raise TypeError(f"spec must be a GLMSpec, got {type(spec).__name__}")
         self._spec = spec
@@ -721,6 +784,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         self._names: Optional[tuple[str, ...]] = None
         self._slices: Optional[Mapping[str, slice]] = None
         self._covariance: Optional[np.ndarray] = None
+        self._robust_covariance: Optional[np.ndarray] = None
         self._stats: Optional[Mapping[str, Any]] = None
         self.dispersion: Optional[float] = None
         super().__init__(
@@ -733,20 +797,29 @@ class PoissonGLMFrequencyModel(FrequencyModel):
 
     @property
     def spec(self) -> GLMSpec:
-        """Spécification du modèle."""
+        """Spécification des termes et interactions du modèle."""
         return self._spec
 
     @property
     def name(self) -> str:
-        """Nom du modèle."""
+        """Nom du modèle utilisé dans les sorties."""
         return self._name
 
     def with_spec(self, spec: GLMSpec, name: Optional[str] = None) -> PoissonGLMFrequencyModel:
-        """Modèle non ajusté de même réglage pour une autre spécification."""
+        """Crée un modèle non ajusté partageant les mêmes réglages pour une autre spécification.
+
+        Args:
+            spec: Nouvelle spécification du GLM.
+            name: Nom optionnel du nouveau modèle (conserve le nom courant si `None`).
+
+        Returns:
+            Instance non ajustée de `PoissonGLMFrequencyModel`.
+        """
         return PoissonGLMFrequencyModel(spec, name=self._name if name is None else name, reference_prediction_year=self._reference_prediction_year,
                                         min_level_exposure=self._min_level_exposure, ridge=self._ridge, max_iter=self._max_iter, tol=self._tol)
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Retourne les hyperparamètres sérialisables du modèle."""
         return {
             "name": self._name,
             "spec": json.dumps(self._spec.to_dict(), sort_keys=True, ensure_ascii=True),
@@ -757,7 +830,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         }
 
     def _with_active_features(self, active_features: tuple[str, ...]) -> Self:
-        """Retire de la spécification les variables dégénérées de l'échantillon."""
+        """Retire de la spécification les variables dégénérées absentes de `active_features`."""
         clone = super()._with_active_features(active_features)
         spec = self._spec
         for v in spec.variables:
@@ -768,11 +841,14 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         return clone
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste le GLM de Poisson par IRLS et calcule les covariances."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         if float(y.sum()) <= 0.0:
             raise ValueError("no claim in the training sample: cannot fit PoissonGLMFrequencyModel")
         years = self._effective_risk_years(prepared_dataset, fitting=True)
-        design = GLMDesign.learn(self._spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
+        # Les regroupements appris sur la réponse le sont ici, sur ce seul échantillon (pas de fuite en CV).
+        spec = learn_spec_fusions(self._spec, prepared_dataset, make_model=self.with_spec)
+        design = GLMDesign.learn(spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
         x, names, slices = design.build(prepared_dataset, years)
         offset = np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64)
         fit = _irls(x, y, offset, ridge=self._ridge, max_iter=self._max_iter, tol=self._tol)
@@ -789,15 +865,20 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             "balance": float(y.sum() / mu.sum()), "iterations": fit.iterations, "converged": fit.converged,
         }
         cov = np.linalg.pinv(fit.information)
-        for arr in (fit.beta, cov):
+        # Covariance sandwich (Huber-White, HC0) : robuste à une surdispersion qui varie entre polices,
+        # comme celle des courtes expositions, qui pèsent sur la statistique de Pearson globale.
+        meat = x.T @ (x * ((y - mu) ** 2)[:, None])
+        robust = cov @ meat @ cov
+        for arr in (fit.beta, cov, robust):
             arr.flags.writeable = False
         return self._fitted_copy(
             prepared_dataset,
-            _design=design, _beta=fit.beta, _names=names, _slices=MappingProxyType(slices),
-            _covariance=cov, _stats=MappingProxyType(stats), dispersion=phi,
+            _spec=spec, _design=design, _beta=fit.beta, _names=names, _slices=MappingProxyType(slices),
+            _covariance=cov, _robust_covariance=robust, _stats=MappingProxyType(stats), dispersion=phi,
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit les nombres attendus de sinistres sur le jeu de données."""
         assert self._design is not None and self._beta is not None
         years = self._effective_risk_years(dataset)
         x, _, _ = self._design.build(dataset, years)
@@ -805,11 +886,19 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         return np.exp(np.clip(eta, -30.0, 30.0))
 
     def _require_fitted(self) -> None:
+        """Lève une erreur si le modèle n'a pas encore été ajusté."""
         if not self._is_fitted:
             raise UnfittedModelError(f"{type(self).__name__} must be fitted first")
 
     def diagnostics_summary(self) -> dict[str, Any]:
-        """Statistiques d'ajustement : effectifs, paramètres, déviances, dispersion, critères d'information."""
+        """Renvoie les statistiques globales d'ajustement du modèle.
+
+        Returns:
+            Dictionnaire contenant effectifs, degrés de liberté, déviances, dispersion et critères.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+        """
         self._require_fitted()
         assert self._stats is not None
         out = dict(self._stats)
@@ -819,16 +908,21 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         return out
 
     def coefficient_table(self) -> pd.DataFrame:
-        """Coefficients, relativités, erreurs-types et p-valeurs de Wald sous Poisson et quasi-Poisson.
+        """Construit la table des coefficients, relativités, erreurs-types et p-valeurs de Wald.
 
         Returns:
-            Tableau ``column, term, beta, relativity, ci_low, ci_high, se_poisson, p_poisson,
-            se_quasipoisson, p_quasipoisson`` (intervalles quasi-Poisson à 95 %).
+            DataFrame contenant les estimations, les intervalles sandwich à 95 % et les tests
+            Poisson, quasi-Poisson et robustes.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         self._require_fitted()
         assert self._beta is not None and self._covariance is not None and self._names is not None and self._slices is not None
+        assert self._robust_covariance is not None
         se_p = np.sqrt(np.clip(np.diag(self._covariance), 0.0, None))
         se_q = se_p * math.sqrt(float(self.dispersion))
+        se_r = np.sqrt(np.clip(np.diag(self._robust_covariance), 0.0, None))
         df = max(int(self._stats["n_obs"]) - int(self._stats["n_params"]), 1)
         owner = {i: "(constante)" for i in range(1)}
         for term, sl in self._slices.items():
@@ -837,22 +931,28 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         with np.errstate(divide="ignore", invalid="ignore"):
             p_p = 2.0 * scipy.stats.norm.sf(np.abs(self._beta / se_p))
             p_q = 2.0 * scipy.stats.t.sf(np.abs(self._beta / se_q), df=df)
+            p_r = 2.0 * scipy.stats.norm.sf(np.abs(self._beta / se_r))
         return pd.DataFrame(
             {
                 "column": self._names, "term": [owner[i] for i in range(len(self._names))], "beta": self._beta,
-                "relativity": np.exp(self._beta), "ci_low": np.exp(self._beta - _Z95 * se_q), "ci_high": np.exp(self._beta + _Z95 * se_q),
+                "relativity": np.exp(self._beta), "ci_low": np.exp(self._beta - _Z95 * se_r), "ci_high": np.exp(self._beta + _Z95 * se_r),
                 "se_poisson": se_p, "p_poisson": p_p, "se_quasipoisson": se_q, "p_quasipoisson": p_q,
+                "se_robust": se_r, "p_robust": p_r,
             }
         )
 
     def term_tests(self) -> pd.DataFrame:
-        """Test de Wald quasi-Poisson de nullité de chaque bloc de termes.
+        """Calcule les tests de Wald de nullité de chaque bloc de termes.
 
         Returns:
-            Tableau ``term, df, wald_chi2, p_poisson, F_quasipoisson, p_quasipoisson``.
+            DataFrame contenant les statistiques et p-valeurs Poisson, quasi-Poisson et sandwich.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         self._require_fitted()
         assert self._beta is not None and self._covariance is not None and self._slices is not None
+        assert self._robust_covariance is not None
         phi = float(self.dispersion)
         df_res = max(int(self._stats["n_obs"]) - int(self._stats["n_params"]), 1)
         rows = []
@@ -860,24 +960,29 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             b = self._beta[sl]
             v = self._covariance[sl, sl]
             w = float(b @ np.linalg.pinv(v) @ b)
+            w_r = float(b @ np.linalg.pinv(self._robust_covariance[sl, sl]) @ b)
             k = b.size
             rows.append({"term": term, "df": k, "wald_chi2": w, "p_poisson": float(scipy.stats.chi2.sf(w, k)),
-                         "F_quasipoisson": w / (k * phi), "p_quasipoisson": float(scipy.stats.f.sf(w / (k * phi), k, df_res))})
+                         "F_quasipoisson": w / (k * phi), "p_quasipoisson": float(scipy.stats.f.sf(w / (k * phi), k, df_res)),
+                         "wald_robust": w_r, "p_robust": float(scipy.stats.chi2.sf(w_r, k))})
         return pd.DataFrame(
             rows,
-            columns=["term", "df", "wald_chi2", "p_poisson", "F_quasipoisson", "p_quasipoisson"],
+            columns=["term", "df", "wald_chi2", "p_poisson", "F_quasipoisson", "p_quasipoisson", "wald_robust", "p_robust"],
         )
 
     def level_relativities(self) -> pd.DataFrame:
-        """Relativités des modalités (groupes) des termes en facteur, référence comprise.
+        """Calcule les relativités des modalités de tous les termes en facteur, référence comprise.
 
         Returns:
-            Tableau ``variable, form, group, levels, exposure, relativity, ci_low, ci_high`` (quasi-Poisson).
+            DataFrame détaillant chaque groupe, son exposition, sa relativité et son intervalle
+            de confiance sandwich à 95 %.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         self._require_fitted()
-        assert self._design is not None and self._beta is not None and self._covariance is not None and self._slices is not None
+        assert self._design is not None and self._beta is not None and self._robust_covariance is not None and self._slices is not None
         rows = []
-        phi = float(self.dispersion)
         for t in self._spec.terms:
             basis = self._design.bases[t.variable]
             if basis["kind"] != "factor":
@@ -889,7 +994,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             for grp, expo in sorted(basis["exposure"].items(), key=lambda kv: -kv[1]):
                 if grp in basis["levels"]:
                     i = sl.start + basis["levels"].index(grp)
-                    b, se = float(self._beta[i]), math.sqrt(max(float(self._covariance[i, i]) * phi, 0.0))
+                    b, se = float(self._beta[i]), math.sqrt(max(float(self._robust_covariance[i, i]), 0.0))
                     target = grp
                 else:
                     b, se = 0.0, 0.0
@@ -903,15 +1008,19 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         )
 
     def continuous_effect(self, variable: str, grid: Optional[Sequence[float]] = None, *, reference: Optional[float] = None) -> pd.DataFrame:
-        """Relativité d'une variable continue (effet principal) par rapport à une valeur de référence.
+        """Calcule la courbe de relativité d'un effet principal continu par rapport à une référence.
 
         Args:
             variable: Variable continue de la spécification.
-            grid: Valeurs où évaluer l'effet (101 points du domaine d'apprentissage par défaut).
+            grid: Valeurs d'évaluation (101 points sur le domaine d'apprentissage par défaut).
             reference: Valeur de référence (médiane d'apprentissage par défaut).
 
         Returns:
-            Tableau ``x, relativity, ci_low, ci_high`` (intervalles quasi-Poisson à 95 %).
+            DataFrame aux colonnes `x`, `relativity`, `ci_low` et `ci_high` (intervalles sandwich à 95 %).
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+            KeyError: Si `variable` n'est pas un terme continu du modèle.
         """
         self._require_fitted()
         assert self._design is not None and self._beta is not None and self._covariance is not None and self._slices is not None
@@ -923,24 +1032,41 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         sl = self._slices[variable]
         rows = _continuous_columns(basis, xs) - _continuous_columns(basis, np.array([ref]))
         eff = rows @ self._beta[sl]
-        cov = self._covariance[sl, sl] * float(self.dispersion)
+        assert self._robust_covariance is not None
+        cov = self._robust_covariance[sl, sl]
         se = np.sqrt(np.clip(np.einsum("ij,jk,ik->i", rows, cov, rows), 0.0, None))
         return pd.DataFrame({"x": xs, "relativity": np.exp(eff), "ci_low": np.exp(eff - _Z95 * se), "ci_high": np.exp(eff + _Z95 * se)})
 
     def design_matrix(self, dataset: PolicyDataset) -> tuple[np.ndarray, tuple[str, ...], Mapping[str, slice]]:
-        """Matrice de design de ``dataset`` selon le codage appris."""
+        """Construit la matrice de design de `dataset` selon le codage appris.
+
+        Args:
+            dataset: Jeu de données à encoder.
+
+        Returns:
+            Triplet `(matrice, noms_colonnes, tranches_par_terme)`.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'est pas ajusté.
+        """
         self._require_fitted()
         assert self._design is not None
         x, names, slices = self._design.build(dataset, self._effective_risk_years(dataset))
         return x, names, slices
 
     def to_json(self, path: str | Path, **extra: Any) -> None:
-        """Écrit la spécification et les réglages du modèle dans un fichier JSON."""
+        """Écrit la spécification et les réglages du modèle au format JSON.
+
+        Args:
+            path: Chemin du fichier JSON à écrire.
+            **extra: Champs supplémentaires inclus dans le fichier sérialisé.
+        """
         payload = {"name": self._name, "spec": self._spec.to_dict(), "reference_prediction_year": self._reference_prediction_year,
                    "min_level_exposure": self._min_level_exposure, "ridge": self._ridge, **extra}
         Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def _rep_ok(self) -> bool:
+        """Vérifie les invariants internes de l'instance."""
         if not (
             isinstance(getattr(self, "_spec", None), GLMSpec)
             and isinstance(getattr(self, "_name", None), str)
@@ -950,7 +1076,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             and isinstance(getattr(self, "_tol", None), (int, float)) and self._tol > 0.0
         ):
             return False
-        learned = (self._design, self._beta, self._covariance, self._stats, self.dispersion)
+        learned = (self._design, self._beta, self._covariance, self._robust_covariance, self._stats, self.dispersion)
         if self.__dict__.get("_is_fitted", False):
             if any(v is None for v in learned):
                 return False
@@ -958,9 +1084,155 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             return False
         return super()._rep_ok()
 
+# Fusion de modalités apprise sur la réponse
+def _strip_fuse_levels(spec: GLMSpec, *, reset_groups: bool = False) -> GLMSpec:
+    """Retire `fuse_level` de tous les termes pour éviter les réapprentissages imbriqués."""
+    if not any(t.fuse_level is not None for t in spec.terms):
+        return spec
+    terms = tuple(
+        GLMTerm(t.variable, t.form, () if (reset_groups and t.fuse_level is not None) else t.groups)
+        for t in spec.terms
+    )
+    return GLMSpec(terms, spec.interactions, spec.interaction_reps)
+
+def closest_pair_stat(model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[tuple[str, str], float]]:
+    """Renvoie le couple de groupes le plus proche et sa statistique de Wald de Poisson.
+
+    Args:
+        model: Modèle GLM de Poisson déjà ajusté.
+        term: Terme en facteur dont on compare les groupes.
+
+    Returns:
+        Couple `((groupe_a, groupe_b), statistique)` avant correction de dispersion, ou `None`
+        s'il y a moins de trois groupes.
+    """
+    assert model._design is not None and model._beta is not None and model._covariance is not None and model._slices is not None
+    basis = model._design.bases[term.variable]
+    groups = [basis["reference"], *basis["levels"]]
+    if len(groups) < 3:
+        return None
+    sl = model._slices[term.variable]
+    idx = {g: (None if g == basis["reference"] else sl.start + basis["levels"].index(g)) for g in groups}
+    if _kind(term.variable) == "continuous":
+        def position(group: str) -> float:
+            """Extrait la borne numérique inférieure d'un groupe pour trier les modalités ordonnées."""
+            try:
+                return float(group.split("+")[0])
+            except ValueError:
+                return math.inf
+
+        groups_sorted = sorted(groups, key=position)
+        pairs = list(zip(groups_sorted[:-1], groups_sorted[1:]))
+    else:
+        pairs = list(combinations(groups, 2))
+    best, best_stat = None, math.inf
+    for a, b in pairs:
+        ia, ib = idx[a], idx[b]
+        ba = 0.0 if ia is None else float(model._beta[ia])
+        bb = 0.0 if ib is None else float(model._beta[ib])
+        var = (0.0 if ia is None else model._covariance[ia, ia]) + (0.0 if ib is None else model._covariance[ib, ib])
+        if ia is not None and ib is not None:
+            var -= 2.0 * model._covariance[ia, ib]
+        stat = (ba - bb) ** 2 / max(float(var), 1e-12)
+        if stat < best_stat:
+            best, best_stat = (a, b), stat
+    return None if best is None else (best, float(best_stat))
+
+def merge_groups(term: GLMTerm, model: PoissonGLMFrequencyModel, data: PolicyDataset, a: str, b: str) -> GLMTerm:
+    """Fusionne deux groupes d'un terme en facteur sur les modalités observées dans `data`.
+
+    Args:
+        term: Terme en facteur à mettre à jour.
+        model: Modèle GLM ajusté portant le codage courant du terme.
+        data: Échantillon d'apprentissage servant à recenser les modalités.
+        a: Libellé du premier groupe.
+        b: Libellé du second groupe.
+
+    Returns:
+        Nouveau `GLMTerm` sans `fuse_level` réunissant les groupes `a` et `b`.
+    """
+    assert model._design is not None
+    basis = model._design.bases[term.variable]
+    labels = {str(lab) for lab in _labels(term, data, np.asarray(data.column_array(_YEAR), dtype=np.int64))}
+    gmap = {lab: basis["groups"].get(lab, lab) for lab in labels}
+    new = "+".join(sorted({*a.split("+"), *b.split("+")}, key=lambda s: (len(s), s)))
+    for lab, grp in gmap.items():
+        if grp in (a, b):
+            gmap[lab] = new
+    return GLMTerm(term.variable, term.form, tuple((lab, grp) for lab, grp in gmap.items() if grp != lab))
+
+def learn_fusion(
+    spec: GLMSpec,
+    term: GLMTerm,
+    data: PolicyDataset,
+    *,
+    level: float,
+    make_model: Callable[[GLMSpec], PoissonGLMFrequencyModel],
+) -> GLMTerm:
+    """Apprend le regroupement d'un terme en facteur sur `data` par tests de Wald quasi-Poisson.
+
+    Args:
+        spec: Spécification courante du modèle.
+        term: Terme en facteur à regrouper.
+        data: Échantillon d'apprentissage utilisé pour estimer les fusions.
+        level: Seuil de significativité en dessous duquel deux groupes ne sont plus fusionnés.
+        make_model: Fabrique créant un GLM non ajusté à partir d'une spécification.
+
+    Returns:
+        Terme sans `fuse_level` portant les groupes appris (vide si aucune fusion n'a lieu).
+    """
+    threshold = float(scipy.stats.chi2.ppf(1.0 - level, 1))
+    # Retire fuse_level des autres termes pour éviter des réapprentissages imbriqués à chaque itération.
+    base = _strip_fuse_levels(spec)
+    current = GLMTerm(term.variable, term.form)
+    for _ in range(_MAX_ROUNDS):
+        try:
+            model = make_model(base.with_term(current)).fit(data)
+        except (_FormUnavailable, ValueError, np.linalg.LinAlgError):
+            break
+        found = closest_pair_stat(model, current)
+        if found is None or found[1] / max(float(model.dispersion or 1.0), 1.0) >= threshold:
+            break
+        current = merge_groups(current, model, data, *found[0])
+    return current
+
+def learn_spec_fusions(
+    spec: GLMSpec,
+    data: PolicyDataset,
+    *,
+    make_model: Callable[[GLMSpec], PoissonGLMFrequencyModel],
+) -> GLMSpec:
+    """Apprend sur `data` le regroupement de chaque terme muni de `fuse_level`.
+
+    Args:
+        spec: Spécification de départ.
+        data: Échantillon d'apprentissage utilisé pour estimer les fusions.
+        make_model: Fabrique créant un GLM non ajusté à partir d'une spécification.
+
+    Returns:
+        Spécification mise à jour conservant `fuse_level` et portant les groupes appris sur `data`.
+    """
+    fuse_terms = [t for t in spec.terms if t.fuse_level is not None]
+    if not fuse_terms:
+        return spec
+    # Réinitialise les groupes descriptifs des termes à fusion apprise pour éviter toute fuite en validation croisée.
+    working = _strip_fuse_levels(spec, reset_groups=True)
+    for t in fuse_terms:
+        assert t.fuse_level is not None
+        learned = learn_fusion(working, t, data, level=t.fuse_level, make_model=make_model)
+        working = working.with_term(learned)
+        spec = spec.with_term(GLMTerm(t.variable, t.form, learned.groups, t.fuse_level))
+    return spec
 
 def load_glm(path: str | Path) -> PoissonGLMFrequencyModel:
-    """Recrée le modèle (non ajusté) décrit par un fichier écrit par ``to_json``."""
+    """Recrée un modèle GLM non ajusté à partir d'un fichier JSON écrit par `to_json`.
+
+    Args:
+        path: Chemin du fichier JSON de spécification.
+
+    Returns:
+        Instance non ajustée de `PoissonGLMFrequencyModel`.
+    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     return PoissonGLMFrequencyModel(
         GLMSpec.from_dict(data["spec"]),
@@ -970,20 +1242,18 @@ def load_glm(path: str | Path) -> PoissonGLMFrequencyModel:
         ridge=float(data.get("ridge", 1e-4)),
     )
 
-
 def annual_stability(model: PoissonGLMFrequencyModel, dataset: PolicyDataset) -> tuple[pd.DataFrame, dict[str, float]]:
     """Compare le modèle commun à des modèles réestimés exercice par exercice sur le même codage.
 
-    Le modèle commun garde l'effet de l'exercice ; les modèles annuels réestiment tous les autres
-    coefficients séparément. La statistique ``(D_commun - somme des D_annuels) / phi`` suit
-    approximativement un khi-deux à ``somme des p_annuels - p_commun`` degrés de liberté.
-
     Args:
-        model: Modèle ajusté sur ``dataset``.
+        model: Modèle ajusté sur `dataset`.
         dataset: Échantillon préparé d'ajustement.
 
     Returns:
-        Coefficients par exercice et dictionnaire du test.
+        Couple formé du DataFrame des coefficients par exercice et du dictionnaire du test de stabilité.
+
+    Raises:
+        UnfittedModelError: Si `model` n'est pas ajusté.
     """
     if not model.is_fitted:
         raise UnfittedModelError("annual_stability needs a fitted model")
@@ -1009,36 +1279,25 @@ def annual_stability(model: PoissonGLMFrequencyModel, dataset: PolicyDataset) ->
     return pd.DataFrame(rows), {"pooled_deviance": float(stats["deviance"]), "separate_deviance": dev_sep, "df": float(df),
                                 "scaled_statistic": stat, "p_value": float(scipy.stats.chi2.sf(stat, max(df, 1)))}
 
-
-# ---------------------------------------------------------------------------------------------
 # Sélection par phases
-# ---------------------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class SelectionConfig:
-    """Réglages de la sélection.
+    """Réglages de la sélection par phases d'un GLM de fréquence.
 
     Args:
-        n_std_errors: Nombre d'erreurs-types de la règle de choix (1 : règle d'un écart-type).
+        n_std_errors: Nombre d'erreurs-types de la règle de choix (1 pour la règle d'un écart-type).
         min_level_exposure: Exposition minimale d'une modalité gardée distincte.
-        max_interaction_df: Nombre maximal de colonnes d'une interaction candidate (garde-fou de calcul).
-        ridge: Terme de stabilisation de l'IRLS.
-        reference_prediction_year: Exercice de référence (prospectif) du facteur exercice.
-        include_redundant_ycf: Si False (défaut), écarte ``veh_years_claim_free`` continue de la sélection
-            automatique en phase II (car identique à ``veh_age`` partout où elle est renseignée) et ne teste
-            que l'indicatrice de modalité manquante ``flg_missing_ycf`` (ainsi que son interaction éventuelle
-            avec ``veh_age``).
-        allow_year_interactions: Si False (défaut), l'exercice n'entre dans aucune interaction : les pentes
-            tarifaires mettent en commun tous les exercices au lieu de reposer, pour 2024, sur un seul.
-        transform_interactions: Si True (défaut), une interaction continue est aussi essayée sous ses
-            représentations cohérentes à un degré de liberté (logarithme si l'effet principal est ``log``,
-            charnière des jeunes conducteurs pour ``driv_m_age``) en plus de la pente standardisée.
-        reentry: Si True (défaut), une fois les retraits, formes et fusions vérifiés, les variables écartées
-            des trois phases sont réessayées (avec une version pré-fusionnée des facteurs), puis les fusions
-            sont revérifiées.
-        prefuse_level: Niveau du test de Wald quasi-Poisson sous lequel deux groupes voisins sont fusionnés
-            avant le criblage d'un facteur lors de la réentrée.
+        max_interaction_df: Nombre maximal de colonnes d'une interaction candidate.
+        ridge: Terme de stabilisation numérique de l'IRLS.
+        reference_prediction_year: Exercice de référence du facteur annuel.
+        include_redundant_ycf: Si `False`, exclut `veh_years_claim_free` continue de la sélection
+            automatique en phase II au profit de l'indicatrice `flg_missing_ycf`.
+        allow_year_interactions: Si `False`, interdit les interactions impliquant l'exercice.
+        transform_interactions: Si `True`, teste aussi les représentations `log` et `hinge`
+            des variables continues dans les interactions.
+        reentry: Si `True`, réessaie les variables écartées après les étapes de vérification.
+        prefuse_level: Seuil du test de Wald quasi-Poisson utilisé pour pré-fusionner les facteurs
+            lors de la réentrée.
     """
 
     n_std_errors: float = 1.0
@@ -1053,14 +1312,21 @@ class SelectionConfig:
     prefuse_level: float = 0.05
 
     def model(self, spec: GLMSpec, name: str = "GLM") -> PoissonGLMFrequencyModel:
-        """Modèle non ajusté d'une spécification avec ces réglages."""
+        """Instancie un GLM non ajusté configuré avec ces réglages.
+
+        Args:
+            spec: Spécification du GLM.
+            name: Nom du modèle.
+
+        Returns:
+            Instance non ajustée de `PoissonGLMFrequencyModel`.
+        """
         return PoissonGLMFrequencyModel(spec, name=name, reference_prediction_year=self.reference_prediction_year,
                                         min_level_exposure=self.min_level_exposure, ridge=self.ridge)
 
-
 @dataclass(frozen=True)
 class _Eval:
-    """Évaluation hors pli d'une spécification."""
+    """Évaluation hors pli d'une spécification en validation croisée."""
 
     spec: GLMSpec
     fold_deviance: np.ndarray
@@ -1069,27 +1335,26 @@ class _Eval:
 
     @property
     def total(self) -> float:
+        """Somme des déviances de Poisson sur l'ensemble des plis."""
         return float(self.fold_deviance.sum())
-
 
 @dataclass(frozen=True)
 class SelectionResult:
-    """Résultat de la sélection.
+    """Résultat complet de la sélection par phases.
 
     Args:
         spec: Spécification retenue.
-        trace: Toutes les évaluations (une ligne par candidat et par décision).
-        path: Une ligne par décision retenue, du modèle de base au modèle final.
+        trace: Historique de toutes les évaluations candidates par étape.
+        path: Trajectoire des décisions retenues du modèle de base au modèle final.
     """
 
     spec: GLMSpec
     trace: pd.DataFrame
     path: pd.DataFrame
 
-
 @dataclass
 class _Fold:
-    """Données d'un pli et blocs de colonnes déjà construits."""
+    """Données d'un pli de validation croisée et cache de ses blocs de colonnes."""
 
     train: PolicyDataset
     valid: PolicyDataset
@@ -1101,16 +1366,20 @@ class _Fold:
     years_valid: np.ndarray
     exposure_train: np.ndarray
     blocks: dict[GLMTerm, Optional[tuple[np.ndarray, np.ndarray, tuple[str, ...], Mapping[str, Any]]]] = field(default_factory=dict)
-
+    # Regroupement appris sur le seul pli d'apprentissage pour chaque terme à `fuse_level`.
+    fusions: dict[GLMTerm, GLMTerm] = field(default_factory=dict)
 
 class PhasedGLMSelection:
-    """Sélection d'un GLM de fréquence par phases, jugée par la règle d'un écart-type hors pli.
+    """Sélection pas à pas par phases d'un GLM de fréquence selon la règle d'un écart-type hors pli.
 
     Args:
-        folds: Plis préparés ``(train, validation, indices)`` (``prepare_cv_folds``).
-        reference: Échantillon d'apprentissage complet préparé (classement des fusions de modalités).
-        config: Réglages.
-        log: Fonction d'affichage de la progression.
+        folds: Plis préparés sous forme de triplets `(train, validation, indices)`.
+        reference: Échantillon d'apprentissage complet préparé utilisé pour ordonner les fusions.
+        config: Réglages de la sélection.
+        log: Fonction optionnelle de journalisation de la progression.
+
+    Raises:
+        ValueError: Si moins de deux plis sont fournis.
     """
 
     def __init__(
@@ -1121,6 +1390,7 @@ class PhasedGLMSelection:
         config: SelectionConfig = SelectionConfig(),
         log: Optional[Callable[[str], None]] = None,
     ) -> None:
+        """Initialise la sélection avec les plis et l'échantillon de référence."""
         if len(folds) < 2:
             raise ValueError("the selection needs at least two folds")
         self.config = config
@@ -1133,7 +1403,9 @@ class PhasedGLMSelection:
 
     @staticmethod
     def _make_fold(train: PolicyDataset, valid: PolicyDataset) -> _Fold:
+        """Prépare les vecteurs de réponse, d'exposition et d'exercice d'un pli."""
         def arr(ds: PolicyDataset, col: str) -> np.ndarray:
+            """Extrait une colonne du jeu de données en flottant."""
             return np.asarray(ds.column_array(col), dtype=np.float64)
 
         return _Fold(train, valid, arr(train, "claim_number"), arr(valid, "claim_number"),
@@ -1141,9 +1413,8 @@ class PhasedGLMSelection:
                      np.asarray(train.column_array(_YEAR), dtype=np.int64), np.asarray(valid.column_array(_YEAR), dtype=np.int64),
                      arr(train, "admi_risk_exposure"))
 
-    # --- blocs de colonnes -------------------------------------------------------------------
-
     def _block(self, fold: _Fold, term: GLMTerm) -> Optional[tuple[np.ndarray, np.ndarray, tuple[str, ...], Mapping[str, Any]]]:
+        """Calcule et met en cache les blocs d'apprentissage et de validation d'un terme."""
         if term not in fold.blocks:
             try:
                 basis = _learn_term(term, fold.train, fold.years_train, fold.exposure_train, self.config.min_level_exposure, self.config.reference_prediction_year)
@@ -1155,7 +1426,23 @@ class PhasedGLMSelection:
                 fold.blocks[term] = (tr, va, names, basis)
         return fold.blocks[term]
 
+    def _fold_spec(self, fold: _Fold, spec: GLMSpec) -> GLMSpec:
+        """Remplace chaque terme à `fuse_level` par le regroupement appris sur `fold.train`."""
+        fuse_terms = [t for t in spec.terms if t.fuse_level is not None]
+        if not fuse_terms:
+            return spec
+        # Réinitialise les groupes descriptifs des termes non encore résolus pour éviter toute fuite hors pli.
+        working = _strip_fuse_levels(spec, reset_groups=True)
+        for t in fuse_terms:
+            assert t.fuse_level is not None
+            if t not in fold.fusions:
+                fold.fusions[t] = learn_fusion(working, t, fold.train, level=t.fuse_level, make_model=self.config.model)
+            working = working.with_term(fold.fusions[t])
+        return working
+
     def _matrices(self, fold: _Fold, spec: GLMSpec) -> Optional[tuple[np.ndarray, np.ndarray, tuple[str, ...]]]:
+        """Assemble les matrices de design d'apprentissage et de validation d'un pli."""
+        spec = self._fold_spec(fold, spec)
         tr_blocks, va_blocks, names = [np.ones((fold.y_train.size, 1))], [np.ones((fold.y_valid.size, 1))], ["(constante)"]
         bases = {}
         for t in spec.terms:
@@ -1177,10 +1464,16 @@ class PhasedGLMSelection:
             names.extend(nm)
         return np.column_stack(tr_blocks), np.column_stack(va_blocks), tuple(names)
 
-    # --- évaluation --------------------------------------------------------------------------
-
     def evaluate(self, spec: GLMSpec, warm: Optional[_Eval] = None) -> Optional[_Eval]:
-        """Déviance de Poisson totale de chaque pli de validation, ``None`` si la spécification est inconstructible."""
+        """Évalue une spécification par déviance de Poisson hors pli sur tous les plis.
+
+        Args:
+            spec: Spécification candidate à évaluer.
+            warm: Évaluation précédente utilisée pour initialiser l'IRLS à chaud.
+
+        Returns:
+            Objet `_Eval` contenant les déviances par pli, ou `None` si la spécification est inconstructible.
+        """
         devs, betas, n_params = [], [], 0
         for k, fold in enumerate(self._folds):
             mats = self._matrices(fold, spec)
@@ -1199,11 +1492,7 @@ class PhasedGLMSelection:
         return _Eval(spec, np.array(devs), n_params, tuple(betas))
 
     def _choose(self, step: str, phase: str, current: _Eval, candidates: Sequence[tuple[str, _Eval]], *, adds: bool = False) -> Optional[_Eval]:
-        """Règle d'un écart-type : le plus simple parmi les modèles à moins d'une erreur-type du meilleur.
-
-        Quand les candidats ajoutent des paramètres (``adds``), un candidat n'est en outre admissible
-        que s'il améliore lui-même le modèle courant de plus d'une erreur-type.
-        """
+        """Sélectionne le modèle le plus parcimonieux à moins d'une erreur-type appariée du meilleur."""
         pool = [("(modèle courant)", current), *candidates]
         best = min(pool, key=lambda c: c[1].total)[1]
         n_valid = [f.y_valid.size for f in self._folds]
@@ -1231,10 +1520,8 @@ class PhasedGLMSelection:
         self._log(f"  [{phase}] {step} : {chosen['candidate']} (k={ev.n_params}, écart {chosen['delta_vs_current']:+.1f}, ET {chosen['se_vs_current']:.1f})")
         return ev
 
-    # --- étapes ------------------------------------------------------------------------------
-
     def _forms_to_try(self, variable: str) -> tuple[str, ...]:
-        """Formes d'une variable essayées à l'entrée (facteur d'une numérique seulement si peu de valeurs)."""
+        """Détermine les formes candidates d'une variable à l'entrée."""
         out = []
         for form in _allowed_forms(variable):
             if form == "factor" and _kind(variable) == "continuous":
@@ -1245,13 +1532,7 @@ class PhasedGLMSelection:
         return tuple(out)
 
     def _entry_candidates(self, spec: GLMSpec, variables: Sequence[str], prefuse: bool) -> list[tuple[str, GLMSpec]]:
-        """Spécifications candidates à l'ajout d'une variable de ``variables`` à ``spec``.
-
-        Une variable dont le terme parent est absent entre en bloc avec lui, parent en facteur (Slide 33) :
-        l'âge du conducteur additionnel n'est sinon jamais essayé quand l'indicatrice seule, qui mélange
-        conducteurs de 18 et de 30 ans, ne passe pas la règle d'un écart-type. Avec ``prefuse``, chaque
-        facteur à trois groupes ou plus est aussi essayé avec ses groupes voisins déjà fusionnés.
-        """
+        """Construit les spécifications candidates à l'ajout d'une variable."""
         present = set(spec.variables)
         out: list[tuple[str, GLMSpec]] = []
         for v in variables:
@@ -1281,6 +1562,7 @@ class PhasedGLMSelection:
         return out
 
     def _forward(self, current: _Eval, phase_name: str, variables: Sequence[str], *, prefuse: bool = False) -> _Eval:
+        """Ajoute pas à pas les variables retenues pour une phase."""
         for _ in range(_MAX_ROUNDS):
             cands = []
             for label, spec in self._entry_candidates(current.spec, variables, prefuse):
@@ -1296,6 +1578,7 @@ class PhasedGLMSelection:
         return current
 
     def _backward(self, current: _Eval) -> _Eval:
+        """Retire pas à pas les variables dont la suppression reste dans la tolérance."""
         for _ in range(_MAX_ROUNDS):
             cands = []
             for v in current.spec.variables:
@@ -1314,82 +1597,33 @@ class PhasedGLMSelection:
         return current
 
     def _closest_pair(self, model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[str, str]]:
-        """Couple de groupes le plus proche au sens du test de Wald (adjacents si la variable est ordonnée)."""
+        """Identifie le couple de groupes le plus proche au sens du test de Wald."""
         found = self._closest_pair_stat(model, term)
         return None if found is None else found[0]
 
     def _prefused(self, spec: GLMSpec, term: GLMTerm) -> Optional[GLMTerm]:
-        """Version de ``term`` dont les groupes indiscernables sont fusionnés avant le criblage (Slides 86-88).
-
-        Le modèle ``spec + term`` est ajusté sur l'échantillon de référence ; tant que le couple de groupes
-        le plus proche n'est pas significativement différent au niveau ``prefuse_level`` (Wald
-        quasi-Poisson), il est fusionné et le modèle réajusté. Renvoie None si rien n'est fusionné.
-        """
-        threshold = float(scipy.stats.chi2.ppf(1.0 - self.config.prefuse_level, 1))
-        current, merged = term, False
-        for _ in range(_MAX_ROUNDS):
-            try:
-                model = self.config.model(spec.with_term(current)).fit(self.reference)
-            except (_FormUnavailable, ValueError, np.linalg.LinAlgError):
-                break
-            found = self._closest_pair_stat(model, current)
-            if found is None or found[1] / max(float(model.dispersion), 1.0) >= threshold:
-                break
-            current, merged = self._merge(current, model, *found[0]), True
-        return current if merged else None
+        """Prépare une version de `term` munie de `fuse_level` si des groupes fusionnent sur la référence."""
+        learned = learn_fusion(spec, term, self.reference, level=self.config.prefuse_level, make_model=self.config.model)
+        if not learned.groups:
+            return None
+        return GLMTerm(term.variable, term.form, learned.groups, self.config.prefuse_level)
 
     def _closest_pair_stat(self, model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[tuple[str, str], float]]:
-        """Couple de groupes le plus proche et sa statistique de Wald de Poisson (avant correction de dispersion)."""
-        assert model._design is not None and model._beta is not None and model._covariance is not None and model._slices is not None
-        basis = model._design.bases[term.variable]
-        groups = [basis["reference"], *basis["levels"]]
-        if len(groups) < 3:
-            return None
-        sl = model._slices[term.variable]
-        idx = {g: (None if g == basis["reference"] else sl.start + basis["levels"].index(g)) for g in groups}
-        if _kind(term.variable) == "continuous":
-            # Variable numérique codée en facteur : seules des modalités voisines fusionnent.
-            def position(group: str) -> float:
-                try:
-                    return float(group.split("+")[0])
-                except ValueError:
-                    return math.inf
-
-            groups_sorted = sorted(groups, key=position)
-            pairs = list(zip(groups_sorted[:-1], groups_sorted[1:]))
-        else:
-            pairs = list(combinations(groups, 2))
-        best, best_stat = None, math.inf
-        for a, b in pairs:
-            ia, ib = idx[a], idx[b]
-            ba = 0.0 if ia is None else float(model._beta[ia])
-            bb = 0.0 if ib is None else float(model._beta[ib])
-            var = (0.0 if ia is None else model._covariance[ia, ia]) + (0.0 if ib is None else model._covariance[ib, ib])
-            if ia is not None and ib is not None:
-                var -= 2.0 * model._covariance[ia, ib]
-            stat = (ba - bb) ** 2 / max(float(var), 1e-12)
-            if stat < best_stat:
-                best, best_stat = (a, b), stat
-        return None if best is None else (best, float(best_stat))
+        """Renvoie le couple de groupes le plus proche et sa statistique de Wald de Poisson."""
+        return closest_pair_stat(model, term)
 
     def _merge(self, term: GLMTerm, model: PoissonGLMFrequencyModel, a: str, b: str) -> GLMTerm:
-        """Terme où les groupes ``a`` et ``b`` (et leurs modalités) sont fusionnés."""
-        assert model._design is not None
-        basis = model._design.bases[term.variable]
-        labels = {str(lab) for lab in _labels(term, self.reference, np.asarray(self.reference.column_array(_YEAR), dtype=np.int64))}
-        gmap = {lab: basis["groups"].get(lab, lab) for lab in labels}
-        new = "+".join(sorted({*a.split("+"), *b.split("+")}, key=lambda s: (len(s), s)))
-        for lab, grp in gmap.items():
-            if grp in (a, b):
-                gmap[lab] = new
-        return GLMTerm(term.variable, term.form, tuple((lab, grp) for lab, grp in gmap.items() if grp != lab))
+        """Construit le terme issu de la fusion des groupes `a` et `b`."""
+        return merge_groups(term, model, self.reference, a, b)
 
     def _fuse(self, current: _Eval) -> _Eval:
+        """Fusionne pas à pas les modalités proches des termes en facteur."""
         for _ in range(_MAX_ROUNDS):
             model = self.config.model(current.spec).fit(self.reference)
             cands = []
             for t in current.spec.terms:
-                if not _is_factor(t) or t.variable == _YEAR:
+                # Un terme à fusion apprise réapprend son regroupement à chaque ajustement : pas de fusion manuelle.
+                if not _is_factor(t) or t.variable == _YEAR or t.fuse_level is not None:
                     continue
                 pair = self._closest_pair(model, t)
                 if pair is None:
@@ -1406,7 +1640,7 @@ class PhasedGLMSelection:
         return current
 
     def _reforms(self, current: _Eval) -> _Eval:
-        """Réexamine la forme de chaque variable continue une fois toutes les variables entrées."""
+        """Réexamine les formes fonctionnelles des variables continues retenues."""
         for _ in range(_MAX_ROUNDS):
             cands = []
             for t in current.spec.terms:
@@ -1427,16 +1661,19 @@ class PhasedGLMSelection:
         return current
 
     def _rep_width(self, spec: GLMSpec, variable: str) -> Optional[int]:
-        """Nombre de colonnes d'un terme dans une interaction (pente : 1 ; facteur : modalités non de référence)."""
-        blk = self._block(self._folds[0], spec.term(variable))
+        """Calcule le nombre de colonnes d'un terme dans une interaction sur le premier pli."""
+        fold = self._folds[0]
+        resolved = self._fold_spec(fold, spec)
+        blk = self._block(fold, resolved.term(variable))
         if blk is None:
             return None
         return len(blk[3]["levels"]) if blk[3]["kind"] == "factor" else 1
 
     def _interaction_reps(self, spec: GLMSpec, a: str, b: str) -> list[tuple[str, str]]:
-        """Représentations essayées pour l'interaction ``a x b`` (pente, plus les formes cohérentes)."""
+        """Construit les couples de représentations candidats pour l'interaction `a x b`."""
 
         def options(variable: str) -> list[str]:
+            """Liste les représentations admissibles d'une variable en interaction."""
             term = spec.term(variable)
             if not self.config.transform_interactions or term.form not in CONTINUOUS_FORMS:
                 return ["slope"]
@@ -1450,6 +1687,7 @@ class PhasedGLMSelection:
         return [(ra, rb) for ra in options(a) for rb in options(b)]
 
     def _interactions(self, current: _Eval) -> _Eval:
+        """Ajoute pas à pas les interactions d'ordre deux retenues."""
         for _ in range(_MAX_ROUNDS):
             cands = []
             present = set(current.spec.interactions)
@@ -1477,12 +1715,7 @@ class PhasedGLMSelection:
         return current
 
     def _reentry(self, current: _Eval, variables: Sequence[str]) -> _Eval:
-        """Réessaie les variables écartées une fois le modèle complet, puis revérifie les fusions.
-
-        Un facteur criblé en phase I (``veh_fuel``, ``veh_make``) l'a été avant que l'ancienneté du contrat
-        et la géographie ne le déconfondent, et avant que la fusion de ses modalités ne réduise son
-        nombre de degrés de liberté (Slides 86-88) : il est réessayé tel quel et pré-fusionné.
-        """
+        """Réessaie les variables écartées puis revérifie les fusions de modalités."""
         before = current
         current = self._forward(current, "réentrée", variables, prefuse=True)
         if current is not before:
@@ -1491,7 +1724,11 @@ class PhasedGLMSelection:
         return current
 
     def run(self) -> SelectionResult:
-        """Exécute la sélection complète et renvoie la spécification retenue."""
+        """Exécute la sélection complète par phases et renvoie le résultat.
+
+        Returns:
+            Instance `SelectionResult` contenant la spécification finale, la trace et la trajectoire.
+        """
         base = GLMSpec((GLMTerm(_YEAR, "factor"),))
         current = self.evaluate(base)
         assert current is not None

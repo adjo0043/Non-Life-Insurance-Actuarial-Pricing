@@ -1,4 +1,4 @@
-"""Tests du GAM de fréquence dérivé d'une spécification de GLM."""
+"""Tests du modèle GAM de fréquence dérivé d'une spécification de GLM."""
 
 from __future__ import annotations
 
@@ -19,16 +19,14 @@ SPEC = GLMSpec(
     interactions=(("driv_m_age", "veh_age"),),
 )
 
-
 def test_smooth_variables_follow_continuous_forms():
-    """Seules les formes continues reçoivent une spline ; facteurs et géographie restent paramétriques."""
+    """Vérifie que seules les variables continues reçoivent une spline dans le GAM."""
     assert smooth_variables(SPEC) == ("driv_m_age", "veh_age")
     with pytest.raises(TypeError):
         PoissonGAMFrequencyModel(("driv_m_age",))  # type: ignore[arg-type]
 
-
 def test_without_smooth_terms_matches_glm(prepared_md):
-    """Sans variable continue, le GAM est le GLM de même spécification."""
+    """Vérifie qu'un GAM sans terme lissé coïncide avec le GLM de même spécification."""
     train, _ = prepared_md
     spec = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("veh_type", "factor"), GLMTerm("geo_postcode_2digits", "region")))
     gam = PoissonGAMFrequencyModel(spec).fit(train)
@@ -36,9 +34,8 @@ def test_without_smooth_terms_matches_glm(prepared_md):
     assert gam.smooth_summary().empty
     assert gam.diagnostics_summary()["deviance"] == pytest.approx(glm.diagnostics_summary()["deviance"], rel=1e-6)
 
-
 def test_fit_balance_effects_and_prediction(prepared_md):
-    """Équilibre global, effet lissé égal à 1 à la référence, prédictions game finies et positives."""
+    """Vérifie l'équilibre global, la normalisation des effets lissés et la positivité des prédictions."""
     train, game = prepared_md
     glm = PoissonGLMFrequencyModel(SPEC, name="GLM_test")
     gam = PoissonGAMFrequencyModel.from_glm(glm)
@@ -56,15 +53,9 @@ def test_fit_balance_effects_and_prediction(prepared_md):
     pred = fitted.predict(game)
     assert np.all(np.isfinite(pred)) and np.all(pred > 0.0)
 
-
-# ---------------------------------------------------------------------------------------------
-# Plan d'amélioration : emboîtement du GLM (échelle log), nœuds hybrides bornés, UBRE, ti(x_a, x_b)
-# ---------------------------------------------------------------------------------------------
-
 def _random_subset(train, size: int = 40_000):
-    """Sous-échantillon aléatoire (tous les exercices y ont des sinistres, contrairement aux premières lignes)."""
+    """Tire un sous-échantillon aléatoire couvrant tous les exercices de risque."""
     return train.subset_by_indices(np.sort(np.random.default_rng(11).choice(train.size(), size=size, replace=False)))
-
 
 LOG_SPEC = GLMSpec(
     (
@@ -76,9 +67,8 @@ LOG_SPEC = GLMSpec(
     ),
 )
 
-
 def test_log_forms_nest_the_glm(prepared_md):
-    """À lissage infini, le GAM d'une spécification en log retombe exactement sur le GLM (pas sur une droite)."""
+    """Vérifie qu'à lissage infini un GAM issu d'une spécification logarithmique converge vers le GLM."""
     from actuarial_pricing.modeling.frequency.gam import _parametric_spec
 
     train, _ = prepared_md
@@ -92,9 +82,8 @@ def test_log_forms_nest_the_glm(prepared_md):
     assert set(summary.loc[summary["variable"] != "veh_age", "scale"]) == {"log"}
     assert (summary["edf_nonlinear"] < 0.05).all()
 
-
 def test_hybrid_knots_and_boundary_clamp(prepared_md):
-    """Nœuds hybrides strictement croissants entre les quantiles 1 % et 99 % ; au-delà, effet de la seule partie paramétrique."""
+    """Vérifie les nœuds hybrides entre les quantiles 1 % et 99 % et le prolongement paramétrique aux bornes."""
     from actuarial_pricing.modeling.frequency.gam import _spline_knots, _weighted_quantile
 
     rng = np.random.default_rng(0)
@@ -111,15 +100,14 @@ def test_hybrid_knots_and_boundary_clamp(prepared_md):
     fitted = PoissonGAMFrequencyModel(SPEC).fit(_random_subset(train))
     sm = next(s for s in fitted._smooths if s["variable"] == "driv_m_age")
     assert sm["x_min"] < sm["u_min"] < sm["u_max"] <= sm["x_max"]
-    # En deçà de la borne inférieure (jeunes conducteurs peu exposés), le log de la relativité est linéaire en x.
+    # En deçà de la borne inférieure, seule la composante paramétrique agit (log-relativité linéaire en x).
     x = np.array([sm["u_min"] - 3.0, sm["u_min"] - 2.0, sm["u_min"] - 1.0])
     assert x[0] >= sm["x_min"]
     eff = np.log(fitted.smooth_effect("driv_m_age", x)["relativity"].to_numpy())
     assert abs((eff[2] - eff[1]) - (eff[1] - eff[0])) < 1e-9
 
-
 def test_ubre_is_default_and_gamma_smooths_more(prepared_md):
-    """UBRE (gamma = 1,5, 12 fonctions) est le réglage par défaut ; un gamma plus grand ne lisse jamais moins."""
+    """Vérifie le critère UBRE par défaut et la décroissance des degrés de liberté avec `gamma`."""
     from actuarial_pricing.modeling.frequency.gam import _criterion_value
 
     assert _criterion_value(10.0, 4.0, 100, "ubre", 1.5) == pytest.approx(10.0 + 2.0 * 1.5 * 4.0)
@@ -136,9 +124,8 @@ def test_ubre_is_default_and_gamma_smooths_more(prepared_md):
     with pytest.raises(ValueError):
         PoissonGAMFrequencyModel(SPEC, gamma=0.5)
 
-
 def test_interaction_smooths(prepared_md):
-    """ti(driv_m_age, veh_age) : base centrée, orthogonale aux effets principaux et à la colonne paramétrique, et emboîtement à lissage infini."""
+    """Vérifie les interactions tensorielles lissées `ti` : centrage, orthogonalité et emboîtement à lissage infini."""
     train, game = prepared_md
     sub = _random_subset(train)
     model = PoissonGAMFrequencyModel(SPEC, interaction_smooths=True)
@@ -156,7 +143,7 @@ def test_interaction_smooths(prepared_md):
     np.testing.assert_allclose(par @ cols, 0.0, atol=1e-6 * float(np.abs(par).sum()))
     pred = fitted.predict(game)
     assert np.all(np.isfinite(pred)) and np.all(pred > 0.0)
-    # Même avec une interaction en charnière, ti disparaît complètement à lissage infini (pas d'espace nul non pénalisé).
+    # Même avec une interaction en charnière, ti s'annule à lissage infini faute d'espace nul non pénalisé.
     hinge_spec = GLMSpec(
         (GLMTerm("admi_risk_year", "factor"), GLMTerm("driv_m_age", "quad"), GLMTerm("cont_seniority", "log")),
         interactions=(("cont_seniority", "driv_m_age"),),
@@ -165,13 +152,12 @@ def test_interaction_smooths(prepared_md):
     stiff_add = PoissonGAMFrequencyModel(hinge_spec, log10_lambda_grid=(12.0,), interaction_smooths=False).fit(sub)
     stiff_ti = PoissonGAMFrequencyModel(hinge_spec, log10_lambda_grid=(12.0,), interaction_smooths=True).fit(sub)
     np.testing.assert_allclose(stiff_ti.predict(sub), stiff_add.predict(sub), rtol=2e-3)
-    # Une interaction avec un facteur ne reçoit pas de ti.
+    # Une interaction impliquant un facteur ne reçoit pas de composante ti.
     spec_f = GLMSpec(SPEC.terms, (("driv_m_age", "veh_type"),))
     assert (PoissonGAMFrequencyModel(spec_f, interaction_smooths=True).fit(sub).smooth_summary()["kind"] == "s").all()
 
-
 def test_run_frequency_gam_main_passes_args(monkeypatch, tmp_path):
-    """main() de run_frequency_gam.py transmet bien (data, args, outdir) à run_peril."""
+    """Vérifie que `main()` de `run_frequency_gam.py` transmet les bons arguments à `run_peril`."""
     import sys
     import run_frequency_gam as gam_script
 

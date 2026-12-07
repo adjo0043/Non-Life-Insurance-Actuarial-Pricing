@@ -1,9 +1,8 @@
-"""Données par péril, prétraitement, comparaison au GLM et sorties partagés par les scripts de fréquence.
+"""Utilitaires partagés par les scripts de modélisation de la fréquence (données, prétraitement, CV et sorties).
 
-Chaque script de modèle traite les périls MD et BI de la même manière : mêmes plis (5 plis stratifiés,
-graine 42), même prétraitement réajusté dans chaque pli, prédictions hors pli mises en cache sous la clé
-``<MODÈLE>_<péril>``, comparaison appariée pli par pli au GLM sélectionné par ``run_frequency_glm.py``,
-diagnostics hors pli et prédictions de fréquence annuelle sur ``game``.
+Centralise la préparation des périls MD et BI sur les mêmes plis stratifiés, la gestion du cache hors pli,
+la comparaison appariée au GLM retenu par `run_frequency_glm.py`, les graphiques de dépendance partielle
+et l'export des prédictions sur `game`.
 """
 
 from __future__ import annotations
@@ -68,8 +67,7 @@ PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
 GLM_DIR: str = "frequence_glm"
 N_SPLITS: int = 5
 CV_SEED: int = 42
-# Variables des modèles d'apprentissage automatique (forêt, GBM, réseau) : toutes les variables des trois
-# phases et les indicatrices de bornes et de valeur manquante, sans la valeur des années sans sinistre.
+# Variables des modèles d'apprentissage automatique : trois phases et indicatrices, sans veh_years_claim_free.
 ML_FEATURES: tuple[str, ...] = tuple(
     f
     for f in cumulative_phase_features(PHASE)
@@ -85,9 +83,8 @@ PDP_TERMS: dict[str, tuple[float, str]] = {
 BLUE, ORANGE, GREY, LIGHT, GRID = "#2a78d6", "#d55e00", "#8c8c8c", "#56b4e9", "#e6e6e6"
 DECIMAL_COMMA = FuncFormatter(lambda v, _pos: f"{v:.3g}".replace(".", ","))
 
-
 def _transformers() -> list[Any]:
-    """Chaîne standard de prétraitement, réajustée dans chaque pli."""
+    """Construit la chaîne standard de prétraitement, réajustée dans chaque pli."""
     return [
         DriverAgeCapper(18, 80),
         QuantileClipper(),
@@ -96,41 +93,67 @@ def _transformers() -> list[Any]:
         MissingValueImputer(),
     ]
 
-
 def apply_transformers(transformers: Sequence[Any], fit_part: Any, *others: Any) -> tuple[Any, ...]:
-    """Ajuste chaque transformateur sur ``fit_part`` puis l'applique à ``fit_part`` et aux autres échantillons."""
+    """Ajuste chaque transformateur sur `fit_part` puis l'applique à tous les échantillons fournis.
+
+    Args:
+        transformers: Suite de transformateurs à ajuster et appliquer dans l'ordre.
+        fit_part: Échantillon d'apprentissage servant à ajuster les transformateurs.
+        *others: Échantillons supplémentaires transformés sans réajustement.
+
+    Returns:
+        Tuple contenant `fit_part` suivi des éléments de `others` après transformation.
+    """
     parts = (fit_part, *others)
     for tr in transformers:
         fitted = tr.fit(parts[0])
         parts = tuple(fitted.transform_dataset(p) for p in parts)
     return parts
 
-
 def cache_key(model: str, peril: str) -> str:
-    """Clé du cache hors pli d'un modèle pour un péril, par exemple ``GBM_bi``."""
+    """Construit la clé de cache hors pli d'un modèle pour un péril donné.
+
+    Args:
+        model: Nom court du modèle (tel que `GBM`).
+        peril: Code du péril (`md` ou `bi`).
+
+    Returns:
+        Clé au format `<model>_<peril>`.
+    """
     return f"{model}_{peril}"
 
-
 def outputs_root(outdir: str | Path) -> Path:
-    """Dossier racine des sorties : parent du sous-dossier ``outdir`` d'un script."""
+    """Retourne le dossier racine des sorties à partir du sous-dossier d'un script.
+
+    Args:
+        outdir: Sous-dossier de sortie spécifique à un script.
+
+    Returns:
+        Chemin résolu du dossier parent de `outdir`.
+    """
     return Path(outdir).resolve().parent
 
-
 def selected_glm(peril: str, outputs: str | Path) -> PoissonGLMFrequencyModel:
-    """GLM sélectionné par ``run_frequency_glm.py`` pour ``peril`` (non ajusté).
+    """Charge le GLM non ajusté sélectionné par `run_frequency_glm.py` pour un péril.
+
+    Args:
+        peril: Code du péril (`md` ou `bi`).
+        outputs: Dossier racine des sorties contenant le sous-dossier GLM.
+
+    Returns:
+        Modèle `PoissonGLMFrequencyModel` non ajusté correspondant à la spécification retenue.
 
     Raises:
-        FileNotFoundError: Si la sélection n'a pas encore été exécutée.
+        FileNotFoundError: Si le fichier de spécification JSON du péril est introuvable.
     """
     path = Path(outputs) / GLM_DIR / f"glm_{peril}_spec.json"
     if not path.exists():
         raise FileNotFoundError(f"{path} introuvable : exécuter d'abord scripts/frequency/run_frequency_glm.py")
     return load_glm(path)
 
-
 @dataclass(frozen=True)
 class PerilData:
-    """Échantillons d'un péril : apprentissage brut, plis préparés, apprentissage et game préparés."""
+    """Regroupe les jeux de données et plis de validation préparés pour un péril."""
 
     peril: str
     train: PolicyDataset
@@ -140,19 +163,29 @@ class PerilData:
 
     @property
     def tag(self) -> str:
+        """Libellé du péril en majuscules."""
         return self.peril.upper()
 
     @property
     def claims(self) -> np.ndarray:
+        """Vecteur des nombres de sinistres de l'échantillon d'apprentissage."""
         return np.asarray(self.train.column_array("claim_number"), dtype=np.float64)
 
     @property
     def exposure(self) -> np.ndarray:
+        """Vecteur des expositions au risque de l'échantillon d'apprentissage."""
         return np.asarray(self.train.column_array("admi_risk_exposure"), dtype=np.float64)
 
-
 def load_perils(path: str, perils: Sequence[str]) -> dict[str, PerilData]:
-    """Lit le portefeuille et prépare, pour chaque péril, les plis et les échantillons transformés."""
+    """Charge le portefeuille et prépare les plis et échantillons transformés par péril.
+
+    Args:
+        path: Chemin vers le fichier CSV du portefeuille (absolu ou relatif à la racine du projet).
+        perils: Liste des codes de périls à préparer.
+
+    Returns:
+        Dictionnaire associant chaque péril à son objet `PerilData`.
+    """
     csv_path = Path(path)
     if not csv_path.exists() and not csv_path.is_absolute():
         candidate = Path(__file__).resolve().parents[2] / csv_path
@@ -167,30 +200,52 @@ def load_perils(path: str, perils: Sequence[str]) -> dict[str, PerilData]:
         out[peril] = PerilData(peril, ds, folds, prepared, game_prepared)
     return out
 
-
 def cross_validate(model: FrequencyModel, data: PerilData, cache_dir: Path, key: str, **cache_kwargs: Any) -> tuple[CrossValidationReport, np.ndarray, np.ndarray]:
-    """Validation croisée 5 plis avec prédictions hors pli, relues dans le cache si elles y sont."""
+    """Exécute la validation croisée à 5 plis avec lecture et mise en cache des prédictions hors pli.
+
+    Args:
+        model: Modèle de fréquence à évaluer.
+        data: Données et plis préparés du péril.
+        cache_dir: Répertoire de stockage du cache hors pli.
+        key: Clé d'identification du modèle dans le cache.
+        **cache_kwargs: Options supplémentaires transmises au gestionnaire de cache.
+
+    Returns:
+        Tuple `(rapport_cv, predictions_oof, indices_plis)`.
+    """
     return cached_cross_validate_with_oof(model, data.train, cache_dir=cache_dir, model_key=key, n_splits=N_SPLITS,
                                           transformers=_transformers(), random_state=CV_SEED, prepared_folds=data.folds, **cache_kwargs)
 
-
 def glm_benchmark(data: PerilData, outdir: str | Path) -> tuple[PoissonGLMFrequencyModel, CrossValidationReport]:
-    """GLM sélectionné du péril, ajusté sur l'apprentissage, et sa validation croisée (cache ``GLM_<péril>``)."""
+    """Charge le GLM sélectionné du péril, l'ajuste sur l'apprentissage et récupère sa validation croisée.
+
+    Args:
+        data: Données et plis préparés du péril.
+        outdir: Sous-dossier de sortie du script appelant.
+
+    Returns:
+        Tuple `(glm_ajuste, rapport_cv)`.
+    """
     glm = selected_glm(data.peril, outputs_root(outdir))
     cv, _, _ = cross_validate(glm, data, resolve_oof_cache_dir(outdir), cache_key("GLM", data.peril))
     return glm.fit(data.prepared), cv
 
-
 def assess(name: str, cv: CrossValidationReport, oof: np.ndarray, data: PerilData, glm_cv: CrossValidationReport) -> dict[str, Any]:
-    """Ligne de synthèse d'un modèle.
+    """Construit la ligne de synthèse des performances hors pli d'un modèle face au GLM.
 
-    La ligne contient la déviance moyenne 5-CV, les déviances par pli, l'écart apparié au GLM du même
-    péril (somme des écarts par pli, erreur-type, plis gagnés, verdict) et l'équilibre global hors pli
-    (somme des sinistres observés sur somme des sinistres prédits hors pli).
+    Args:
+        name: Nom du modèle évalué.
+        cv: Rapport de validation croisée du modèle.
+        oof: Prédictions hors pli du nombre de sinistres.
+        data: Données et plis préparés du péril.
+        glm_cv: Rapport de validation croisée du GLM de référence.
+
+    Returns:
+        Dictionnaire contenant les scores CV, la comparaison appariée au GLM et l'équilibre hors pli.
     """
     y = data.claims
     n_valid = np.array([len(idx) for _, _, idx in data.folds], dtype=np.float64)
-    pair = paired_fold_comparison(np.asarray(cv.fold_scores) * n_valid, np.asarray(glm_cv.fold_scores) * n_valid)
+    pair = paired_fold_comparison(np.asarray(cv.fold_scores) * n_valid, np.asarray(glm_cv.fold_scores) * n_valid, min_tolerance=0.0)
     return {
         "peril": data.peril, "modele": name, "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score,
         **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)},
@@ -198,23 +253,20 @@ def assess(name: str, cv: CrossValidationReport, oof: np.ndarray, data: PerilDat
         "equilibre_oof": float(y.sum() / oof.sum()),
     }
 
-
 def exposure_hist_bins(values: np.ndarray, max_bins: int = 40, *, max_unit_span: int = 80) -> np.ndarray | int:
-    """Bornes d'histogramme adaptées à une variable entière (âges, puissance, poids), sinon ``max_bins``.
+    """Calcule des bornes d'histogramme centrées sur les entiers pour les variables discrètes, sinon `max_bins`.
 
-    Sur une variable à valeurs entières, ``bins=40`` répartit les entiers inégalement entre les classes
-    (repliement) : certaines classes en reçoivent deux, d'autres un seul ou aucun, ce qui dessine des dents
-    de scie ou des trous. Les bornes sont donc placées à mi-chemin entre entiers : une classe par entier
-    tant que l'étendue compte au plus ``max_unit_span`` valeurs (``driv_m_age``, ``veh_age``), sinon un pas
-    entier ``ceil(étendue / max_bins)`` (``veh_power``, ``veh_weight``).
+    Placer les bornes à mi-chemin entre entiers évite les effets de repliement sur les variables entières
+    (comme `driv_m_age` ou `veh_age`), avec une classe par entier jusqu'à `max_unit_span` valeurs puis un pas
+    entier au-delà.
 
     Args:
-        values: Valeurs finies de la variable.
-        max_bins: Nombre maximal de classes au-delà de ``max_unit_span`` valeurs.
-        max_unit_span: Nombre maximal de valeurs entières tracées une par une.
+        values: Valeurs numériques de la variable.
+        max_bins: Nombre maximal de classes au-delà de `max_unit_span` valeurs entières.
+        max_unit_span: Étendue maximale pour tracer une classe par valeur entière.
 
     Returns:
-        Bornes des classes (variable entière) ou ``max_bins`` (variable continue).
+        Tableau des bornes de classes pour une variable entière, ou `max_bins` pour une variable continue.
     """
     x = np.asarray(values, dtype=np.float64)
     x = x[np.isfinite(x)]
@@ -225,16 +277,29 @@ def exposure_hist_bins(values: np.ndarray, max_bins: int = 40, *, max_unit_span:
     step = 1 if span <= max_unit_span else max(1, math.ceil(span / max_bins))
     return np.arange(lo - 0.5, hi + step + 0.5, step, dtype=np.float64)
 
-
 def save_table(outdir: str | Path, name: str, table: pd.DataFrame, show: bool = False) -> None:
-    """Écrit un tableau CSV (séparateur ;) et l'affiche si demandé."""
+    """Exporte un tableau au format CSV (séparateur `;`) et l'affiche optionnellement en console.
+
+    Args:
+        outdir: Dossier de destination du fichier CSV.
+        name: Nom de base du fichier (sans extension).
+        table: Tableau de données à enregistrer.
+        show: Si vrai, imprime également le tableau sur la sortie standard.
+    """
     table.to_csv(Path(outdir) / f"{name}.csv", sep=";", index=False, encoding="utf-8")
     if show:
         print(f"\n### {name}\n{table.to_string(index=False, float_format=lambda v: f'{v:.5g}')}", flush=True)
 
-
 def write_game_predictions(model: FrequencyModel, data: PerilData, outdir: str | Path, tag: str, *, ref_year: int = 2024) -> None:
-    """Écrit sur game la fréquence annuelle (exercice observé et réf. 2024) et le nombre attendu sur l'exposition observée."""
+    """Exporte les prédictions sur `game` (fréquences annuelles observée et de référence, sinistres attendus).
+
+    Args:
+        model: Modèle de fréquence ajusté.
+        data: Données préparées du péril incluant l'échantillon `game`.
+        outdir: Dossier de sortie du fichier CSV.
+        tag: Identifiant court du modèle intégré au nom du fichier.
+        ref_year: Exercice de référence utilisé pour la fréquence annualisée normalisée.
+    """
     rate_obs_year = model.predict_annual_frequency(data.game)
     expected_period = model.predict(data.game)
     rate_ref_year = model.predict_annual_frequency(data.game.with_risk_year(ref_year))
@@ -249,9 +314,16 @@ def write_game_predictions(model: FrequencyModel, data: PerilData, outdir: str |
         }
     ).to_csv(Path(outdir) / f"game_predictions_{tag}_{data.peril}.csv", sep=";", index=False, encoding="utf-8")
 
-
 def plot_partial_dependence(model: FrequencyModel, glm: PoissonGLMFrequencyModel, data: PerilData, path: str | Path, label: str) -> None:
-    """Dépendance partielle d'un modèle face à l'effet du GLM (quand le GLM traite la variable en continu)."""
+    """Trace la dépendance partielle d'un modèle face à l'effet continu du GLM retenu.
+
+    Args:
+        model: Modèle de fréquence ajusté à représenter.
+        glm: GLM de référence ajusté pour superposer ses effets continus.
+        data: Données préparées du péril.
+        path: Chemin du fichier image à enregistrer.
+        label: Libellé du modèle dans la légende du graphique.
+    """
     prepared = data.prepared
     expo = prepared.column_array("admi_risk_exposure")
     fig, axes = plt.subplots(1, len(PDP_TERMS), figsize=(5.0 * len(PDP_TERMS), 4.4))
@@ -287,9 +359,12 @@ def plot_partial_dependence(model: FrequencyModel, glm: PoissonGLMFrequencyModel
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
-
 def plain_log_axis(ax: plt.Axes) -> None:
-    """Axe des ordonnées logarithmique gradué en nombres décimaux (0,8 ; 1 ; 1,25 ; 2…)."""
+    """Configure un axe des ordonnées logarithmique gradué en nombres décimaux avec virgule.
+
+    Args:
+        ax: Axe Matplotlib à formater.
+    """
     ax.set_yscale("log")
     low, high = ax.get_ylim()
     subs = (1.0, 2.0, 5.0) if high / max(low, 1e-12) > 8.0 else (1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 6.0, 8.0)

@@ -1,4 +1,4 @@
-"""Figures 01 à 04 de l'analyse exploratoire : qualité, structure temporelle, profil d'âge et colinéarité."""
+"""Génère les figures exploratoires du portefeuille : qualité des données, répartition temporelle, profil d'âge et colinéarité."""
 
 from __future__ import annotations
 
@@ -28,13 +28,21 @@ from actuarial_pricing.preprocessing import QuantileClipper
 
 from _eda_style import B_LICENCE_MAX_MASS_KG, PALETTE, YEAR_STYLES, save_figure
 
-
 def plot_fig1_data_quality(
     df: pd.DataFrame,
     out_dir: str | Path,
     veh_bounds: dict[str, tuple[int | float, int | float]] | None = None,
 ) -> Path:
-    """Grille 2x4 d'audit des valeurs manquantes et distributions numériques (avec veh_weight & exposition)."""
+    """Trace la grille d'audit des valeurs manquantes et des distributions numériques du portefeuille.
+
+    Args:
+        df: Tableau des polices de l'échantillon d'apprentissage.
+        out_dir: Dossier de sortie où enregistrer la figure.
+        veh_bounds: Bornes d'écrêtement optionnelles par caractéristique véhicule.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     fig = plt.figure(figsize=(17.5, 9.2))
     gs = gridspec.GridSpec(2, 4, height_ratios=[1.0, 1.08], hspace=0.42, wspace=0.30)
 
@@ -136,17 +144,24 @@ def plot_fig1_data_quality(
     save_figure(fig, str(out_p))
     return out_p
 
-
 def plot_fig2_categorical_and_temporal(
     df: pd.DataFrame,
     out_dir: str | Path,
     geo_df: pd.DataFrame | None = None,
 ) -> Path:
-    """Grille 2x3 de répartition temporelle, constructeurs, carburant, usage, places et régions."""
+    """Trace la répartition temporelle, catégorielle et régionale de l'exposition du portefeuille.
+
+    Args:
+        df: Tableau des polices de l'échantillon d'apprentissage.
+        out_dir: Dossier de sortie où enregistrer la figure.
+        geo_df: Tableau géographique optionnel fournissant la région par police.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     fig, axes = plt.subplots(2, 3, figsize=(17.0, 9.6))
     plt.subplots_adjust(hspace=0.40, wspace=0.30)
 
-    # A. Temporel polices vs exposition
     ax = axes[0, 0]
     yr_s = df["admi_risk_year"].dropna().astype(int)
     pol_shares = yr_s.value_counts(normalize=True).sort_index() * 100.0
@@ -167,7 +182,7 @@ def plot_fig2_categorical_and_temporal(
     ax.legend(loc="upper right", fontsize=8.0)
     sns.despine(ax=ax)
 
-    # B. Constructeurs : affichage exact du nombre de constructeurs (pas de barre "Autres" si 0 %)
+    # Évite une barre « Autres » à 0 % si tous les constructeurs tiennent dans le top 12
     ax = axes[0, 1]
     all_makes = (
         df.groupby(df["veh_make"].fillna("Missing"))["admi_risk_exposure"].sum()
@@ -195,7 +210,6 @@ def plot_fig2_categorical_and_temporal(
     ax.set_title(make_title)
     sns.despine(ax=ax)
 
-    # C. Carburant x année : rampe monotone + hachures redondantes
     ax = axes[0, 2]
     fuel_yr = pd.crosstab(df["veh_fuel"], yr_s, normalize="columns") * 100.0
     fuel_order = fuel_yr.mean(axis=1).sort_values(ascending=False).index
@@ -217,7 +231,6 @@ def plot_fig2_categorical_and_temporal(
     ax.legend(title="Année", fontsize=8.0)
     sns.despine(ax=ax)
 
-    # D. Usage x carrosserie
     ax = axes[1, 0]
     use_type = pd.crosstab(df["veh_use"].fillna("Missing"), df["veh_type"].fillna("Missing"), normalize="all") * 100.0
     use_type = use_type.loc[use_type.sum(axis=1).sort_values(ascending=True).index]
@@ -232,7 +245,6 @@ def plot_fig2_categorical_and_temporal(
     ax.legend(title="veh_type", fontsize=8.0)
     sns.despine(ax=ax)
 
-    # E. Panneau dédié veh_seats x veh_type
     ax = axes[1, 1]
     seats_grp = df["veh_seats"].fillna(-1).astype(int).astype(str)
     seats_ct = pd.crosstab(seats_grp, df["veh_type"].fillna("Missing"), normalize="all") * 100.0
@@ -249,7 +261,6 @@ def plot_fig2_categorical_and_temporal(
     ax.legend(title="veh_type", fontsize=8.0)
     sns.despine(ax=ax)
 
-    # F. Régions géographiques (si disponibles)
     ax = axes[1, 2]
     if geo_df is not None and "geo_region_fr" in geo_df.columns:
         reg_exp = (
@@ -274,9 +285,16 @@ def plot_fig2_categorical_and_temporal(
     save_figure(fig, str(out_p))
     return out_p
 
-
 def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str | Path) -> Path:
-    """Profil âge x année aligné avec encodage redondant (luminance + marqueur + style) et IC Garwood 95 %."""
+    """Trace la fréquence empirique et l'exposition par tranche d'âge du conducteur et par année.
+
+    Args:
+        df: Tableau des polices de l'échantillon d'apprentissage.
+        out_dir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     age_bins = [17, 21, 25, 30, 35, 40, 45, 50, 55, 60, 65, 75, 120]
     age_labels = [
         "[18,21)", "[21,25)", "[25,30)", "[30,35)", "[35,40)", "[40,45)",
@@ -353,8 +371,8 @@ def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str | Path) -> Pa
     save_figure(fig, str(out_p))
     return out_p
 
-
 def _cluster_order(sim_mat: pd.DataFrame) -> list[str]:
+    """Ordonne les variables d'une matrice de similarité par clustering hiérarchique."""
     vals = np.nan_to_num(sim_mat.to_numpy(dtype=np.float64), nan=0.0)
     dist = np.clip(1.0 - np.abs(vals), 0.0, 1.0)
     np.fill_diagonal(dist, 0.0)
@@ -364,14 +382,23 @@ def _cluster_order(sim_mat: pd.DataFrame) -> list[str]:
     link = sch.linkage(ssd.squareform(dist, checks=False), method="average")
     return [list(sim_mat.index)[i] for i in sch.leaves_list(link)]
 
-
 def plot_fig4_correlations(
     train_ds: PolicyDataset,
     df: pd.DataFrame,
     out_dir: str | Path,
     clipped_ds: PolicyDataset | None = None,
 ) -> Path:
-    """Grille 1x2 de colinéarité pondérée par l'exposition, réordonnée par clustering hiérarchique."""
+    """Trace les matrices de colinéarité de Spearman et de V de Cramér pondérées par l'exposition.
+
+    Args:
+        train_ds: Jeu d'apprentissage utilisé si aucun jeu écrêté n'est fourni.
+        df: Tableau des polices contenant les colonnes numériques et indicatrices.
+        out_dir: Dossier de sortie où enregistrer la figure.
+        clipped_ds: Jeu d'apprentissage préalablement écrêté, ou `None` pour l'écrêter à la volée.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     fig, (ax_spear, ax_cat) = plt.subplots(1, 2, figsize=(16.2, 7.2))
     plt.subplots_adjust(wspace=0.36)
 

@@ -20,18 +20,15 @@ __all__ = [
     "compute_mean_excess",
 ]
 
-
 def _is_finite_real(x: object) -> bool:
-    """Renvoie True si x est un nombre réel fini (hors booléen)."""
+    """Renvoie True si `x` est un nombre réel fini hors booléen."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-
 
 def _freeze_array(arr: np.ndarray, dtype: type = np.float64) -> np.ndarray:
     """Renvoie une copie en lecture seule du tableau NumPy."""
     out = np.array(arr, dtype=dtype, copy=True)
     out.flags.writeable = False
     return out
-
 
 def _extract_positive_severities(
     dataset: PolicyDataset,
@@ -64,7 +61,6 @@ def _extract_positive_severities(
         raise ValueError("No strictly positive claim severities found.")
     return severities
 
-
 def compute_mean_excess(
     dataset: PolicyDataset,
     thresholds: Sequence[float] | None = None,
@@ -77,16 +73,17 @@ def compute_mean_excess(
     Args:
         dataset: Jeu de données contenant des sinistres positifs.
         thresholds: Grille optionnelle de seuils positifs à évaluer.
-        min_exceedances: Nombre minimal d'excès requis au-dessus de ``u`` (par défaut 30).
+        min_exceedances: Nombre minimal d'excès requis au-dessus de `u` (par défaut 30).
         inflation_index: Facteurs d'indexation par exercice (optionnel).
 
     Returns:
-        Dictionnaire en lecture seule contenant ``thresholds``, ``mean_excess`` et intervalles.
+        Mapping en lecture seule contenant `thresholds`, `mean_excess`, `ci_lower`, `ci_upper`,
+        `ci_half_width`, `exceedance_counts`, `hill_at_threshold` et `ci_reliable`.
 
     Raises:
-        TypeError: Si ``dataset`` ou ``min_exceedances`` n'a pas le type attendu.
+        TypeError: Si `dataset` ou `min_exceedances` n'a pas le type attendu.
         EmptyDatasetError: Si le jeu de données est vide ou sans sinistre positif.
-        ValueError: Si ``min_exceedances < 1`` ou si la grille de seuils est invalide.
+        ValueError: Si `min_exceedances < 1` ou si la grille de seuils est invalide.
     """
     if isinstance(min_exceedances, bool) or not isinstance(min_exceedances, int):
         raise TypeError(f"min_exceedances must be an int, got {type(min_exceedances).__name__}")
@@ -146,7 +143,6 @@ def compute_mean_excess(
         }
     )
 
-
 def compute_hill_estimator(
     dataset: PolicyDataset,
     *,
@@ -154,22 +150,21 @@ def compute_hill_estimator(
     max_k: int = 400,
     inflation_index: Mapping[int, float] | None = None,
 ) -> Mapping[str, np.ndarray]:
-    """Calcule l'indice de queue de Hill sur les ``k`` plus grands coûts moyens de sinistres.
-
-    Évalue l'estimateur de Hill pour ``k`` allant de ``min_k = 30`` à ``min(max_k, n_claims - 1)``.
+    """Calcule l'indice de queue de Hill sur les `k` plus grands coûts moyens de sinistres.
 
     Args:
         dataset: Jeu de données contenant des sinistres positifs.
-        min_k: Ordre minimal ``k`` (par défaut 30).
-        max_k: Ordre maximal ``k`` (par défaut 400).
+        min_k: Ordre minimal `k` (par défaut 30).
+        max_k: Ordre maximal `k` (par défaut 400).
+        inflation_index: Facteurs d'indexation par exercice (optionnel).
 
     Returns:
-        Dictionnaire en lecture seule contenant ``k_values``, ``hill_estimates`` et ``thresholds``.
+        Mapping en lecture seule contenant `k_values`, `hill_estimates` et `thresholds`.
 
     Raises:
-        TypeError: Si ``dataset``, ``min_k`` ou ``max_k`` n'a pas le bon type.
+        TypeError: Si `dataset`, `min_k` ou `max_k` n'a pas le bon type.
         EmptyDatasetError: Si le jeu de données est vide ou sans sinistre positif.
-        ValueError: Si ``min_k < 1`` ou ``max_k < min_k``.
+        ValueError: Si `min_k < 1` ou `max_k < min_k`.
     """
     if isinstance(min_k, bool) or not isinstance(min_k, int):
         raise TypeError(f"min_k must be an int, got {type(min_k).__name__}")
@@ -203,29 +198,25 @@ def compute_hill_estimator(
         }
     )
 
-
 def audit_claim_to_value_ratio(
     dataset: PolicyDataset,
     *,
     ratio_threshold: float = 1.0,
 ) -> Mapping[str, float | int | np.ndarray]:
-    """Calcule le ratio ``average_severity / veh_value`` sur les polices sinistrées.
-
-    Retourne le nombre et le pourcentage de sinistrés où ce ratio dépasse ``ratio_threshold``
-    (par défaut ``1.0``, c'est-à-dire un coût de sinistre supérieur à la valeur du véhicule).
+    """Audite le ratio `average_severity / veh_value` sur les polices sinistrées au-delà d'un seuil.
 
     Args:
         dataset: Jeu de données contenant des sinistres positifs.
         ratio_threshold: Seuil de ratio à auditer (par défaut 1.0).
 
     Returns:
-        Dictionnaire en lecture seule contenant ``n_claiming_policies``, ``n_exceeding``,
-        ``pct_exceeding``, ``max_ratio``, ``median_ratio`` et ``ratios``.
+        Mapping en lecture seule contenant `n_claiming_policies`, `n_exceeding`,
+        `pct_exceeding`, `max_ratio`, `median_ratio`, `ratios`, `severities` et `veh_values`.
 
     Raises:
-        TypeError: Si ``dataset`` n'est pas un PolicyDataset.
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
         EmptyDatasetError: Si le jeu de données est vide ou sans sinistre positif.
-        ValueError: Si ``ratio_threshold <= 0``.
+        ValueError: Si `ratio_threshold <= 0`.
     """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
@@ -266,31 +257,28 @@ def audit_claim_to_value_ratio(
         }
     )
 
-
 _VALID_CT_FORMS: frozenset[str] = frozenset({"linear", "quadratic"})
 
-
 def _normal_survival(z: float) -> float:
-    """Calcule ``P(Z > z) = 1 - Phi(z)`` pour une loi normale centrée réduite."""
+    """Calcule `P(Z > z) = 1 - Φ(z)` pour une loi normale centrée réduite."""
     return 0.5 * math.erfc(z / math.sqrt(2.0))
-
 
 @dataclass(frozen=True)
 class CameronTrivediTestResult:
-    """Résultat du test de surdispersion par régression auxiliaire de Cameron et Trivedi.
+    """Résultat du test de surdispersion par régression auxiliaire de Cameron-Trivedi.
 
     Args:
-        form: Spécification de la fonction de variance (``"linear"`` ou ``"quadratic"``).
+        form: Spécification de la fonction de variance (`"linear"` ou `"quadratic"`).
         n_observations: Nombre d'observations utilisées dans la régression auxiliaire (>= 2).
-        alpha_hat: Coefficient de surdispersion estimé ``alpha_hat`` par MCO sans constante.
-        std_error: Erreur-type de ``alpha_hat`` (>= 0).
-        t_statistic: Statistique t ``alpha_hat / std_error``.
-        p_value_one_sided: p-valeur unilatérale à droite ``P(Z >= t_statistic)``.
-        p_value_two_sided: p-valeur bilatérale ``2 * P(Z >= |t_statistic|)``.
-        pearson_phi: Estimateur de dispersion de Pearson ``(1 / (n - 1)) * sum((N_i - mu_i)^2 / mu_i)``.
-        var_mean_ratio: Ratio empirique ``Var(N) / Mean(N)`` (> 0).
-        is_overdispersed: Booléen indiquant le rejet de ``H0`` en faveur d'une surdispersion significative.
-        binary_response: True si ``max(N_i) <= 1`` (cas dégénéré où ``is_overdispersed`` vaut False).
+        alpha_hat: Coefficient de surdispersion estimé par moindres carrés sans constante.
+        std_error: Erreur-type de `alpha_hat` (>= 0).
+        t_statistic: Statistique t `alpha_hat / std_error`.
+        p_value_one_sided: p-valeur unilatérale à droite `P(Z >= t_statistic)`.
+        p_value_two_sided: p-valeur bilatérale `2 * P(Z >= |t_statistic|)`.
+        pearson_phi: Estimateur de dispersion de Pearson `(1 / (n - 1)) * sum((N_i - mu_i)^2 / mu_i)`.
+        var_mean_ratio: Ratio empirique `Var(N) / Mean(N)` (> 0).
+        is_overdispersed: Indique le rejet de `H0` en faveur d'une surdispersion significative.
+        binary_response: `True` si `max(N_i) <= 1` (cas dégénéré où `is_overdispersed` vaut `False`).
     """
 
     form: str
@@ -331,7 +319,6 @@ class CameronTrivediTestResult:
             return False
         return True
 
-
 def cameron_trivedi_test(
     dataset: PolicyDataset,
     mu_hat: Sequence[float] | np.ndarray | None = None,
@@ -343,17 +330,17 @@ def cameron_trivedi_test(
 
     Args:
         dataset: Jeu de données contenant au moins 2 polices et un sinistre positif.
-        mu_hat: Espérances de sinistres prédites ``mu_i > 0`` pour chaque police (optionnel).
-        form: ``"linear"`` (par défaut) ou ``"quadratic"``.
-        alpha_level: Seuil de significativité dans ``(0, 1)`` (par défaut 0.05).
+        mu_hat: Espérances de sinistres prédites `mu_i > 0` pour chaque police (optionnel).
+        form: `"linear"` (par défaut) ou `"quadratic"`.
+        alpha_level: Seuil de significativité dans `(0, 1)` (par défaut 0.05).
 
     Returns:
-        Objet CameronTrivediTestResult contenant l'estimation ``alpha_hat``, la statistique t et les p-valeurs.
+        Objet `CameronTrivediTestResult` contenant `alpha_hat`, la statistique t et les p-valeurs.
 
     Raises:
-        TypeError: Si ``dataset`` ou ``mu_hat`` n'a pas le type attendu.
-        EmptyDatasetError: Si ``dataset`` est vide.
-        ValueError: Si ``dataset.size() < 2``, si ``form`` ou ``alpha_level`` est invalide ou sans sinistre.
+        TypeError: Si `dataset` ou `mu_hat` n'a pas le type attendu.
+        EmptyDatasetError: Si `dataset` est vide.
+        ValueError: Si `dataset.size() < 2`, si `form` ou `alpha_level` est invalide ou sans sinistre.
     """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")

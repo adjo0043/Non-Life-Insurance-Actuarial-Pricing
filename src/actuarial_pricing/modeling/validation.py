@@ -33,19 +33,16 @@ __all__ = [
 
 _VALID_CV_STRATEGIES: frozenset[str] = frozenset({"stratified_kfold", "forward_temporal"})
 
-
 def _is_int(x: object) -> bool:
-    """Renvoie True si x est un entier et non un booléen."""
+    """Renvoie `True` si `x` est un entier et non un booléen."""
     return isinstance(x, int) and not isinstance(x, bool)
 
-
 def _is_finite_real(x: object) -> bool:
-    """Renvoie True si x est un nombre réel fini (hors booléen)."""
+    """Renvoie `True` si `x` est un nombre réel fini hors booléen."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
-
 def _poisson_deviance(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    """Calcule la déviance de Poisson moyenne ``(2/n) * sum(y * log(y/mu) - (y - mu))``."""
+    """Calcule la déviance de Poisson moyenne `(2/n) * sum(y * log(y/mu) - (y - mu))`."""
     mu = np.maximum(y_pred, 1e-12)
     pos = y_true > 0.0
     term = np.zeros_like(mu)
@@ -53,15 +50,13 @@ def _poisson_deviance(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     dev = 2.0 * (term - (y_true - mu))
     return max(0.0, float(np.mean(dev)))
 
-
 def _gamma_deviance(y_true: np.ndarray, y_pred: np.ndarray, weights: np.ndarray) -> float:
-    """Calcule la déviance Gamma moyenne pondérée ``(2 / sum(w)) * sum(w * ((y - mu)/mu - log(y/mu)))``."""
+    """Calcule la déviance Gamma moyenne pondérée `(2 / sum(w)) * sum(w * ((y - mu)/mu - log(y/mu)))`."""
     mu = np.maximum(y_pred, 1e-12)
     y = np.maximum(y_true, 1e-12)
     dev = 2.0 * ((y - mu) / mu - np.log(y / mu))
     w_sum = max(float(np.sum(weights)), 1e-12)
     return max(0.0, float(np.sum(weights * dev)) / w_sum)
-
 
 @dataclass(frozen=True)
 class CrossValidationReport:
@@ -71,7 +66,7 @@ class CrossValidationReport:
         fold_scores: Scores de déviance hors échantillon sur chaque pli.
         mean_score: Moyenne arithmétique des scores de déviance.
         std_score: Écart-type des scores sur l'ensemble des plis (>= 0).
-        strategy: Stratégie de découpage utilisée (``"stratified_kfold"`` ou ``"forward_temporal"``).
+        strategy: Stratégie de découpage utilisée (`"stratified_kfold"` ou `"forward_temporal"`).
     """
 
     fold_scores: tuple[float, ...]
@@ -100,13 +95,12 @@ class CrossValidationReport:
             return False
         return True
 
-
 def _build_stratified_folds(
     dataset: PolicyDataset,
     n_splits: int,
     random_state: Optional[int],
 ) -> list[tuple[list[int], list[int]]]:
-    """Découpe les indices du jeu de données en ``n_splits`` plis stratifiés par sinistre et par année."""
+    """Découpe les indices du jeu de données en `n_splits` plis stratifiés par sinistre et par année."""
     n = dataset.size()
     counts = dataset.column_array("claim_number")
     years = dataset.column_array("admi_risk_year").astype(np.int64)
@@ -114,7 +108,7 @@ def _build_stratified_folds(
 
     rng = np.random.default_rng(random_state if random_state is not None else 42)
 
-    # Trie d'abord les polices sinistrées par année, puis les polices sans sinistre par année
+    # Regroupe par présence de sinistre et par année avant la répartition cyclique dans les plis.
     ordered_indices: list[int] = []
     for has_claim in (True, False):
         for yr in sorted(set(years.tolist())):
@@ -135,14 +129,11 @@ def _build_stratified_folds(
         folds.append((train_idx, val_idx))
     return folds
 
-
 def _build_forward_temporal_folds(
     dataset: PolicyDataset,
     n_splits: int,
 ) -> list[tuple[list[int], list[int]]]:
-    """Construit des plis temporels à fenêtre croissante selon ``admi_risk_year``
-    (ex. 2021 -> 2022, 2021..2022 -> 2023, 2021..2023 -> 2024).
-    """
+    """Construit des plis temporels à fenêtre croissante selon `admi_risk_year`."""
     years = dataset.column_array("admi_risk_year").astype(np.int64)
     unique_years = sorted(set(years.tolist()))
     if len(unique_years) >= 2:
@@ -157,7 +148,7 @@ def _build_forward_temporal_folds(
         if folds:
             return folds
 
-    # Repli par blocs séquentiels si le jeu ne contient qu'une seule année
+    # Repli par blocs séquentiels si le jeu ne contient qu'une seule année.
     n = dataset.size()
     block_size = max(1, n // (n_splits + 1))
     folds = []
@@ -167,7 +158,6 @@ def _build_forward_temporal_folds(
         if split_pt >= 1 and end_pt > split_pt:
             folds.append((list(range(0, split_pt)), list(range(split_pt, end_pt))))
     return folds
-
 
 def _validate_cv_params(
     dataset: PolicyDataset,
@@ -202,7 +192,6 @@ def _validate_cv_params(
             raise TypeError(f"Every transformer must be a FeatureTransformer, got {type(t).__name__}.")
     return splits
 
-
 def prepare_cv_folds(
     dataset: PolicyDataset,
     n_splits: int = 5,
@@ -215,20 +204,25 @@ def prepare_cv_folds(
 ) -> tuple[tuple[PolicyDataset, PolicyDataset, list[int]], ...]:
     """Prépare et transforme les plis de validation croisée une fois pour réutilisation.
 
-    Les transformateurs de ``transformers`` restent ajustés uniquement sur le pli
-    d'entraînement de chaque pli afin de garantir l'absence de fuite de données.
+    Les transformateurs de `transformers` sont ajustés uniquement sur le pli
+    d'entraînement de chaque pli afin d'éviter toute fuite de données.
 
     Args:
         dataset: Jeu de données d'entraînement non vide.
-        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
+        n_splits: Nombre de plis (entre 2 et `dataset.size()`).
         transformers: Séquence de transformateurs à ajuster dans chaque pli.
-        strategy: ``"stratified_kfold"`` ou ``"forward_temporal"``.
-        n_folds: Alias optionnel pour ``n_splits``.
-        random_state: Graine aléatoire (>= 0 ou None).
+        strategy: Stratégie de découpage (`"stratified_kfold"` ou `"forward_temporal"`).
+        n_folds: Alias optionnel pour `n_splits`.
+        random_state: Graine aléatoire (>= 0 ou `None`).
         ensure_claim_in_train: Assure qu'un pli d'entraînement possède au moins un sinistre.
 
     Returns:
-        Tuple de plis préparés ``(train_fold, val_fold, val_idx)``.
+        Tuple de plis préparés `(train_fold, val_fold, val_idx)`.
+
+    Raises:
+        TypeError: Si un argument n'a pas le type attendu.
+        EmptyDatasetError: Si `dataset` est vide.
+        ValueError: Si `n_splits`, `random_state` ou `strategy` est invalide.
     """
     splits = _validate_cv_params(dataset, n_splits, n_folds, transformers, strategy, random_state)
     if strategy == "stratified_kfold":
@@ -264,7 +258,6 @@ def prepare_cv_folds(
         prepared.append((train_fold, val_fold, list(val_idx)))
     return tuple(prepared)
 
-
 def _validate_prepared_folds(
     prepared_folds: Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]],
 ) -> Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]:
@@ -281,7 +274,6 @@ def _validate_prepared_folds(
             raise TypeError("Each prepared fold must hold PolicyDataset instances.")
     return prepared_folds
 
-
 def cross_validate_model(
     model: ActuarialModel,
     dataset: PolicyDataset,
@@ -295,27 +287,27 @@ def cross_validate_model(
 ) -> CrossValidationReport:
     """Évalue un modèle par validation croisée K-fold stratifiée ou temporelle.
 
-    Les transformateurs passés dans ``transformers`` sont ajustés uniquement à l'intérieur
+    Les transformateurs passés dans `transformers` sont ajustés uniquement à l'intérieur
     de chaque pli d'entraînement avant de transformer le pli d'entraînement et le pli de
     validation, afin d'éviter toute fuite de données.
 
     Args:
         model: Modèle actuariel à évaluer.
         dataset: Jeu de données d'entraînement non vide.
-        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
+        n_splits: Nombre de plis (entre 2 et `dataset.size()`).
         transformers: Séquence de transformateurs à ajuster dans chaque pli.
-        strategy: ``"stratified_kfold"`` ou ``"forward_temporal"``.
-        n_folds: Alias optionnel pour ``n_splits``.
-        random_state: Graine aléatoire (>= 0 ou None).
-        prepared_folds: Plis déjà découpés et transformés via ``prepare_cv_folds``.
+        strategy: Stratégie de découpage (`"stratified_kfold"` ou `"forward_temporal"`).
+        n_folds: Alias optionnel pour `n_splits`.
+        random_state: Graine aléatoire (>= 0 ou `None`).
+        prepared_folds: Plis déjà découpés et transformés via `prepare_cv_folds`.
 
     Returns:
-        Objet CrossValidationReport contenant les déviances par pli.
+        Objet `CrossValidationReport` contenant les déviances par pli.
 
     Raises:
         TypeError: Si un argument n'a pas le type attendu.
         EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si ``n_splits``, ``random_state`` ou ``strategy`` est invalide.
+        ValueError: Si `n_splits`, `random_state` ou `strategy` est invalide.
     """
     if not isinstance(model, ActuarialModel):
         raise TypeError(f"model must be an ActuarialModel, got {type(model).__name__}")
@@ -360,13 +352,20 @@ def cross_validate_model(
 
     return build_cv_report(fold_scores, strategy=strategy)
 
-
 def build_cv_report(
     fold_scores: Sequence[float],
     *,
     strategy: str = "stratified_kfold",
 ) -> CrossValidationReport:
-    """Construit et contrôle un ``CrossValidationReport`` à partir des déviances par pli."""
+    """Construit et contrôle un `CrossValidationReport` à partir des déviances par pli.
+
+    Args:
+        fold_scores: Séquence des scores de déviance obtenus sur chaque pli.
+        strategy: Stratégie de découpage utilisée (`"stratified_kfold"` ou `"forward_temporal"`).
+
+    Returns:
+        Instance validée de `CrossValidationReport`.
+    """
     scores_tuple = tuple(float(s) for s in fold_scores)
     mean_s = math.fsum(scores_tuple) / len(scores_tuple)
     std_s = 0.0 if len(set(scores_tuple)) == 1 else float(np.std(scores_tuple, ddof=0))
@@ -379,7 +378,6 @@ def build_cv_report(
     assert report._rep_ok(), "CrossValidationReport violated representation invariant."
     return report
 
-
 def out_of_fold_predictions(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -389,26 +387,26 @@ def out_of_fold_predictions(
     random_state: Optional[int] = 42,
     prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Prédit chaque police par le modèle ajusté sans elle (validation croisée).
+    """Prédit chaque police par le modèle ajusté sans elle en validation croisée.
 
-    Les plis sont ceux de ``cross_validate_model`` avec la même graine. Les
-    transformateurs sont ajustés sur le pli d'entraînement seulement.
+    Les plis sont ceux de `cross_validate_model` avec la même graine. Les
+    transformateurs sont ajustés uniquement sur chaque pli d'entraînement.
 
     Args:
         model: Modèle de fréquence non ajusté.
         dataset: Jeu de données d'entraînement non vide.
-        n_splits: Nombre de plis (entre 2 et ``dataset.size()``).
+        n_splits: Nombre de plis (entre 2 et `dataset.size()`).
         transformers: Transformateurs à ajuster dans chaque pli.
-        random_state: Graine des plis.
-        prepared_folds: Plis pré-découpés et transformés via ``prepare_cv_folds``.
+        random_state: Graine aléatoire des plis, ou `None`.
+        prepared_folds: Plis pré-découpés et transformés via `prepare_cv_folds`.
 
     Returns:
-        Couple (prédictions, numéro du pli) en lecture seule, dans l'ordre de ``dataset``.
+        Couple `(predictions, fold_id)` en lecture seule, dans l'ordre de `dataset`.
 
     Raises:
-        TypeError: Si ``model`` n'est pas un modèle de fréquence.
+        TypeError: Si `model` n'est pas un `FrequencyModel` ou si `dataset` n'est pas un `PolicyDataset`.
         EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si ``n_splits`` est hors bornes.
+        ValueError: Si `n_splits` est hors bornes.
     """
     if not isinstance(model, FrequencyModel):
         raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")
@@ -437,7 +435,6 @@ def out_of_fold_predictions(
     fold_id.setflags(write=False)
     return preds, fold_id
 
-
 def cross_validate_frequency_with_oof(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -447,7 +444,24 @@ def cross_validate_frequency_with_oof(
     random_state: Optional[int] = 42,
     prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
 ) -> tuple[CrossValidationReport, np.ndarray, np.ndarray]:
-    """Calcule en une seule passe par pli le rapport de CV et les prédictions hors pli."""
+    """Calcule en une seule passe par pli le rapport de validation croisée et les prédictions hors pli.
+
+    Args:
+        model: Modèle de fréquence non ajusté.
+        dataset: Jeu de données d'entraînement non vide.
+        n_splits: Nombre de plis (entre 2 et `dataset.size()`).
+        transformers: Séquence de transformateurs ajustés dans chaque pli.
+        random_state: Graine aléatoire des plis, ou `None`.
+        prepared_folds: Plis pré-découpés et transformés via `prepare_cv_folds`.
+
+    Returns:
+        Tuple `(cv_report, oof_predictions, fold_ids)` avec vecteurs en lecture seule.
+
+    Raises:
+        TypeError: Si `model` n'est pas un `FrequencyModel` ou si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si le jeu de données est vide.
+        ValueError: Si `n_splits` ou `random_state` est invalide.
+    """
     if not isinstance(model, FrequencyModel):
         raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")
     if not isinstance(dataset, PolicyDataset):
@@ -482,21 +496,20 @@ def cross_validate_frequency_with_oof(
     fold_id.setflags(write=False)
     return build_cv_report(fold_scores, strategy="stratified_kfold"), preds, fold_id
 
-
 def oof_deviance_by_year(dataset: PolicyDataset, oof_predictions: np.ndarray) -> dict[int, float]:
-    """Calcule la déviance de Poisson moyenne hors pli par exercice ``admi_risk_year``.
+    """Calcule la déviance de Poisson moyenne hors pli par exercice `admi_risk_year`.
 
     Args:
         dataset: Jeu de données d'entraînement non vide.
-        oof_predictions: Prédictions hors pli alignées sur ``dataset``.
+        oof_predictions: Prédictions hors pli alignées sur `dataset`.
 
     Returns:
-        Dictionnaire ``{annee: deviance_moyenne}`` trié par exercice croissant.
+        Dictionnaire `{annee: deviance_moyenne}` trié par exercice croissant.
 
     Raises:
-        TypeError: Si ``dataset`` n'est pas un PolicyDataset.
-        EmptyDatasetError: Si ``dataset`` est vide.
-        ValueError: Si ``oof_predictions`` n'a pas la taille de ``dataset`` ou contient des valeurs invalides.
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si `dataset` est vide.
+        ValueError: Si `oof_predictions` n'a pas la taille de `dataset` ou contient des valeurs invalides.
     """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
@@ -515,9 +528,8 @@ def oof_deviance_by_year(dataset: PolicyDataset, oof_predictions: np.ndarray) ->
         out[yr] = float(_poisson_deviance(y[mask], preds[mask]))
     return out
 
-
 def _poisson_deviance_terms(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:
-    """Contribution individuelle ``2 * (y * log(y / mu) - (y - mu))`` à la déviance de Poisson."""
+    """Calcule la contribution individuelle `2 * (y * log(y / mu) - (y - mu))` à la déviance de Poisson."""
     mu = np.maximum(y_pred, 1e-12)
     term = np.zeros_like(mu, dtype=np.float64)
     pos = y_true > 0.0
@@ -525,18 +537,17 @@ def _poisson_deviance_terms(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarra
         term[pos] = y_true[pos] * np.log(y_true[pos] / mu[pos])
     return np.maximum(0.0, 2.0 * (term - (y_true - mu)))
 
-
 def fold_deviance_totals(
     y_true: Sequence[float] | np.ndarray,
     y_pred: Sequence[float] | np.ndarray,
     fold_ids: Sequence[int] | np.ndarray,
 ) -> np.ndarray:
-    """Calcule la déviance de Poisson totale sur chaque pli, dans l'ordre croissant des identifiants de pli.
+    """Calcule la déviance de Poisson totale sur chaque pli, par identifiant de pli croissant.
 
     Args:
         y_true: Nombres de sinistres observés (>= 0).
         y_pred: Nombres de sinistres prédits (> 0).
-        fold_ids: Identifiants entiers des plis (>= 0), alignés sur ``y_true``.
+        fold_ids: Identifiants entiers des plis (>= 0), alignés sur `y_true`.
 
     Returns:
         Tableau 1D des déviances totales par pli.
@@ -559,17 +570,16 @@ def fold_deviance_totals(
     terms = _poisson_deviance_terms(y, mu)
     return np.bincount(inv, weights=terms).astype(np.float64)
 
-
 @dataclass(frozen=True)
 class PairedFoldComparison:
     """Comparaison appariée pli par pli de la déviance totale d'un modèle candidat à une référence.
 
     Args:
-        delta: Somme sur les plis des écarts ``D_candidat - D_reference`` (< 0 si le candidat fait mieux).
-        std_error: Erreur-type appariée de la somme des écarts ``sqrt(K) * sd(ecarts, ddof=1)``.
-        tolerance: Seuil d'indifférence ``max(min_tolerance, n_std_errors * std_error)``.
-        folds_won: Nombre de plis où ``D_candidat < D_reference``.
-        verdict: ``"meilleur"``, ``"équivalent"`` ou ``"moins bon"``.
+        delta: Somme sur les plis des écarts `D_candidat - D_reference` (< 0 si le candidat fait mieux).
+        std_error: Erreur-type appariée de la somme des écarts `sqrt(K) * sd(ecarts, ddof=1)`.
+        tolerance: Seuil d'indifférence `max(min_tolerance, n_std_errors * std_error)`.
+        folds_won: Nombre de plis où `D_candidat < D_reference`.
+        verdict: Verdict de comparaison (`"meilleur"`, `"équivalent"` ou `"moins bon"`).
     """
 
     delta: float
@@ -577,7 +587,6 @@ class PairedFoldComparison:
     tolerance: float
     folds_won: int
     verdict: str
-
 
 def paired_fold_comparison(
     candidate_fold_deviance: Sequence[float] | np.ndarray,
@@ -591,11 +600,11 @@ def paired_fold_comparison(
     Args:
         candidate_fold_deviance: Déviances totales par pli du modèle candidat.
         reference_fold_deviance: Déviances totales par pli du modèle de référence.
-        min_tolerance: Tolérance plancher en points de déviance totale (par défaut 2,0, soit 1 point de log-vraisemblance).
-        n_std_errors: Nombre d'erreurs-types appariées pour la règle de parcimonie (par défaut 1,0).
+        min_tolerance: Tolérance plancher en points de déviance totale (2,0 par défaut, soit 1 point de log-vraisemblance).
+        n_std_errors: Nombre d'erreurs-types appariées pour la règle de parcimonie (1,0 par défaut).
 
     Returns:
-        Instance de ``PairedFoldComparison``.
+        Instance de `PairedFoldComparison`.
 
     Raises:
         ValueError: Si moins de 2 plis sont fournis ou si les entrées sont invalides.
@@ -624,7 +633,6 @@ def paired_fold_comparison(
         verdict = "équivalent"
     return PairedFoldComparison(delta=delta, std_error=se, tolerance=tol, folds_won=won, verdict=verdict)
 
-
 _EXPOSURE_TABLE_BANDS: tuple[tuple[float, float, str], ...] = (
     (0.0, 0.25, "< 0,25"),
     (0.25, 0.50, "[0,25 ; 0,5)"),
@@ -632,7 +640,6 @@ _EXPOSURE_TABLE_BANDS: tuple[tuple[float, float, str], ...] = (
     (0.75, 0.999, "[0,75 ; 1)"),
     (0.999, 1.02, "1 an"),
 )
-
 
 def oof_exposure_table(
     dataset: PolicyDataset,
@@ -643,12 +650,17 @@ def oof_exposure_table(
 
     Args:
         dataset: Jeu de données d'entraînement non vide.
-        oof_predictions: Prédictions hors pli du nombre de sinistres alignées sur ``dataset``.
-        bands: Tranches ``(borne_basse_incluse, borne_haute_exclue, libellé)``.
+        oof_predictions: Prédictions hors pli du nombre de sinistres alignées sur `dataset`.
+        bands: Tranches `(borne_basse_incluse, borne_haute_exclue, libellé)`.
 
     Returns:
-        DataFrame contenant ``band``, ``n_policies``, ``exposure``, ``observed_claims``,
-        ``expected_claims``, ``observed_frequency``, ``expected_frequency`` et ``oe_ratio``.
+        DataFrame contenant `band`, `n_policies`, `exposure`, `observed_claims`,
+        `expected_claims`, `observed_frequency`, `expected_frequency` et `oe_ratio`.
+
+    Raises:
+        TypeError: Si `dataset` n'est pas un `PolicyDataset`.
+        EmptyDatasetError: Si `dataset` est vide.
+        ValueError: Si `oof_predictions` n'a pas la taille de `dataset` ou contient des valeurs invalides.
     """
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
@@ -684,7 +696,6 @@ def oof_exposure_table(
         )
     return pd.DataFrame(rows)
 
-
 def out_of_time_validation(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -692,18 +703,23 @@ def out_of_time_validation(
 ) -> dict[str, float]:
     """Évalue un modèle de fréquence sur le dernier exercice après apprentissage sur les exercices antérieurs.
 
-    Les transformateurs de ``transformers`` sont ajustés exclusivement sur les exercices antérieurs
+    Les transformateurs de `transformers` sont ajustés exclusivement sur les exercices antérieurs
     avant d'être appliqués au dernier exercice.
 
     Args:
         model: Modèle de fréquence non ajusté.
-        dataset: Portefeuille d'entraînement couvrant au moins deux exercices ``admi_risk_year``.
+        dataset: Portefeuille d'entraînement couvrant au moins deux exercices `admi_risk_year`.
         transformers: Séquence de transformateurs à ajuster sans fuite temporelle.
 
     Returns:
-        Dictionnaire de métriques hors temps (``test_year``, ``n_policies``, ``exposure``,
-        ``observed_claims``, ``expected_claims``, ``oe_ratio``, ``deviance``, ``mean_deviance``,
-        ``null_deviance``, ``gain_pct``).
+        Dictionnaire de métriques hors temps (`test_year`, `n_policies`, `exposure`,
+        `observed_claims`, `expected_claims`, `oe_ratio`, `deviance`, `mean_deviance`,
+        `null_deviance`, `gain_pct`).
+
+    Raises:
+        TypeError: Si un argument n'a pas le type attendu.
+        EmptyDatasetError: Si `dataset` est vide.
+        ValueError: Si `dataset` contient moins de deux exercices distincts.
     """
     if not isinstance(model, FrequencyModel):
         raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")

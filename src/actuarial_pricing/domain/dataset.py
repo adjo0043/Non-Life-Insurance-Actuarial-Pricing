@@ -1,4 +1,4 @@
-"""Collection de polices d'assurance (``PolicyDataset``)."""
+"""Collection de polices d'assurance (`PolicyDataset`)."""
 
 from __future__ import annotations
 
@@ -54,27 +54,26 @@ _EXPLANATORY_FEATURE_SET: Final[frozenset[str]] = frozenset(
 )
 _Kind = Literal["int", "float", "str"]
 
-
 def _opt(x: Optional[float]) -> float:
+    """Convertit une valeur optionnelle en flottant ou `NaN`."""
     return _NAN if x is None else float(x)
-
 
 _Peril = Literal["md", "bi"]
 _PERILS: Final[tuple[str, ...]] = ("md", "bi")
 _OUTCOME_FIELD: Final[Mapping[str, str]] = {"md": "outcome", "bi": "outcome_bi"}
 
-
 def _claim(attr: str, peril: _Peril = "md") -> Callable[[PolicyRecord], float]:
+    """Construit un extracteur de sinistralité pour l'attribut et le péril demandés."""
     field = _OUTCOME_FIELD[peril]
 
     def get(r: PolicyRecord) -> float:
+        """Extrait la valeur de sinistralité d'une police."""
         out = getattr(r, field)
         return _NAN if out is None else float(getattr(out, attr))
 
     return get
 
-
-# Variables explicatives inspectées par PolicyDataset.degenerate_columns.
+# Variables explicatives inspectées par `PolicyDataset.degenerate_columns`.
 _EXPLANATORY_FEATURES: Final[tuple[str, ...]] = (
     "driv_m_age",
     "driv_y_age",
@@ -95,13 +94,11 @@ _EXPLANATORY_FEATURES: Final[tuple[str, ...]] = (
 
 # Registre des colonnes : nom -> (fonction d'extraction, type).
 _COLUMNS: Final[Mapping[str, tuple[Callable[[PolicyRecord], Any], _Kind]]] = {
-    # identifiant, échantillon et exposition
     "id": (lambda r: r.policy_id, "int"),
     "purpose": (lambda r: r.purpose, "str"),
     "admi_risk_year": (lambda r: r.admi_risk_year, "int"),
     "admi_risk_exposure": (lambda r: r.admi_risk_exposure, "float"),
     "cont_seniority": (lambda r: r.cont_seniority, "int"),
-    # véhicule
     "veh_age": (lambda r: r.vehicle.veh_age, "int"),
     "veh_power": (lambda r: r.vehicle.veh_power, "float"),
     "veh_value": (lambda r: r.vehicle.veh_value, "float"),
@@ -112,17 +109,15 @@ _COLUMNS: Final[Mapping[str, tuple[Callable[[PolicyRecord], Any], _Kind]]] = {
     "veh_type": (lambda r: r.vehicle.veh_type, "str"),
     "veh_use": (lambda r: r.vehicle.veh_use, "str"),
     "veh_years_claim_free": (lambda r: _opt(r.vehicle.veh_years_claim_free), "float"),
-    # conducteur
     "driv_m_age": (lambda r: r.driver.driv_m_age, "int"),
     "driv_y_age": (lambda r: _opt(r.driver.driv_y_age), "float"),
     "driv_y_add_flg": (lambda r: _opt(r.driver.driv_y_add_flg), "float"),  # 1.0 / 0.0 / NaN
-    # indicateurs de plafonnement aux bornes (strictement hors de [18, 80] et de [0, 25])
-    # et de valeurs manquantes
+    # Indicateurs de plafonnement aux bornes et de valeurs manquantes.
     "flg_driv_m_age": (
         lambda r: 1.0 if (r.driver.driv_m_age < _MIN_CAP_AGE or r.driver.driv_m_age > _MAX_CAP_AGE) else 0.0,
         "float",
     ),
-    # 0.0 si aucun conducteur additionnel n'est renseigné (driv_y_age manquant)
+    # 0.0 lorsqu'aucun conducteur additionnel n'est renseigné.
     "flg_driv_y_age": (
         lambda r: 1.0
         if (
@@ -134,13 +129,11 @@ _COLUMNS: Final[Mapping[str, tuple[Callable[[PolicyRecord], Any], _Kind]]] = {
     ),
     "flg_veh_age": (lambda r: 1.0 if r.vehicle.veh_age > VEHICLE_AGE_CAP else 0.0, "float"),
     "flg_missing_ycf": (lambda r: 1.0 if r.vehicle.veh_years_claim_free is None else 0.0, "float"),
-    # géographie (zone postale à 2 chiffres)
     "geo_postcode_2digits": (lambda r: r.geo_postcode_2digits, "int"),
-    # sinistres du péril actif (NaN si inconnu) : RC matérielle par défaut, RC corporelle dans
-    # une vue ``for_peril("bi")``. Toute l'analyse et la modélisation lisent ces deux colonnes.
+    # Sinistres du péril actif (RC matérielle par défaut, RC corporelle via for_peril("bi")).
     "claim_number": (_claim("claim_number"), "float"),
     "claim_amount": (_claim("claim_amount"), "float"),
-    # sinistres par péril, indépendants de la vue active
+    # Sinistres explicites par péril, indépendants de la vue active.
     "claim_number_md": (_claim("claim_number", "md"), "float"),
     "claim_amount_md": (_claim("claim_amount", "md"), "float"),
     "claim_number_bi": (_claim("claim_number", "bi"), "float"),
@@ -154,15 +147,12 @@ _COLUMN_ALIASES: Final[Mapping[str, str]] = {
     "claim_amt_cut_tpl_bi": "claim_amount_bi",
 }
 
-
 def _freeze(a: np.ndarray) -> np.ndarray:
     """Rend le tableau NumPy en lecture seule."""
     a.flags.writeable = False
     return a
 
-
-# Indicateurs d'origine (avant écrêtement / imputation) pouvant être mis en cache par les
-# transformateurs (DriverAgeCapper, MissingValueImputer) et devant suivre tout découpage.
+# Indicateurs d'origine mis en cache avant écrêtement ou imputation, propagés lors des découpages.
 _PROPAGATED_INDICATOR_COLUMNS: Final[tuple[str, ...]] = (
     "flg_missing_ycf",
     "flg_driv_m_age",
@@ -172,13 +162,12 @@ _PROPAGATED_INDICATOR_COLUMNS: Final[tuple[str, ...]] = (
 _EXPOSURE_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_exposure"})
 _RISK_YEAR_MODIFIED: Final[frozenset[str]] = frozenset({"admi_risk_year"})
 
-
 def _slice_cached_columns(
     source: "PolicyDataset",
     target: "PolicyDataset",
     idx: Union[np.ndarray, Sequence[int]],
 ) -> None:
-    """Recopie dans ``target`` toutes les colonnes déjà mises en cache de ``source`` selon ``idx``."""
+    """Recopie dans `target` toutes les colonnes en cache de `source` selon `idx`."""
     target._overridden_cols = source._overridden_cols
     if not source._col_cache:
         return
@@ -190,15 +179,14 @@ def _slice_cached_columns(
         sliced.flags.writeable = False
         target._col_cache[col] = sliced
 
-
 def _readonly_view(a: np.ndarray) -> np.ndarray:
+    """Retourne une vue en lecture seule d'un tableau NumPy."""
     view = a.view()
     view.flags.writeable = False
     return view
 
-
 class PolicyDataset:
-    """Collection ordonnée de polices d'assurance (``PolicyRecord``) avec identifiants uniques."""
+    """Collection ordonnée de polices d'assurance (`PolicyRecord`) à identifiants uniques."""
 
     __slots__ = (
         "_records",
@@ -225,7 +213,7 @@ class PolicyDataset:
             records: Polices à insérer dans l'ordre.
 
         Raises:
-            TypeError: Si un élément n'est pas un PolicyRecord.
+            TypeError: Si un élément n'est pas un `PolicyRecord`.
             DataQualityError: Si deux polices ont le même identifiant.
         """
         self._records = []
@@ -258,7 +246,7 @@ class PolicyDataset:
         source: "PolicyDataset",
         modified: frozenset[str],
     ) -> None:
-        """Recopie depuis ``source`` le cache des colonnes et indices non modifiés."""
+        """Recopie depuis `source` le cache des colonnes et indices non modifiés."""
         self._overridden_cols = source._overridden_cols - modified
         for col, cached in source._col_cache.items():
             if col not in modified:
@@ -280,8 +268,8 @@ class PolicyDataset:
 
         Args:
             path: Chemin vers le fichier CSV.
-            delimiter: Caractère séparateur de colonnes (par défaut ``;``). Si l'en-tête ne le
-                contient pas mais contient une virgule, la virgule est utilisée.
+            delimiter: Séparateur de colonnes (`;` par défaut ; bascule sur `,` s'il est absent de l'en-tête).
+            encoding: Encodage du fichier CSV.
 
         Returns:
             Jeu de données validé.
@@ -294,7 +282,7 @@ class PolicyDataset:
         path = Path(path)
         with path.open("r", encoding=encoding, newline="") as fh:
             header = fh.readline()
-            # La base corrigée est séparée par des virgules ; l'ancienne par des points-virgules.
+            # Bascule automatiquement sur la virgule si le séparateur attendu est absent de l'en-tête.
             if delimiter not in header and "," in header:
                 delimiter = ","
             fh.seek(0)
@@ -331,6 +319,7 @@ class PolicyDataset:
         *,
         source: str,
     ) -> "PolicyDataset":
+        """Parse et valide un flux de lignes CSV avec chemin rapide et repli sur `PolicyRecord.from_csv_row`."""
         raw_reader = csv.reader(lines, delimiter=delimiter)
         raw_header = next(raw_reader, None)
         if raw_header is None:
@@ -550,7 +539,7 @@ class PolicyDataset:
             record: Police à ajouter.
 
         Raises:
-            TypeError: Si record n'est pas un PolicyRecord.
+            TypeError: Si `record` n'est pas un `PolicyRecord`.
             DataQualityError: Si l'identifiant existe déjà.
         """
         self.extend((record,))
@@ -562,7 +551,7 @@ class PolicyDataset:
             records: Polices à ajouter.
 
         Raises:
-            TypeError: Si un élément n'est pas un PolicyRecord.
+            TypeError: Si un élément n'est pas un `PolicyRecord`.
             DataQualityError: Si un identifiant est en doublon.
         """
         batch = list(records)
@@ -581,7 +570,11 @@ class PolicyDataset:
         self._invalidate_caches()
 
     def copy(self) -> "PolicyDataset":
-        """Renvoie une copie indépendante du jeu de données."""
+        """Retourne une copie indépendante du jeu de données.
+
+        Returns:
+            Nouvelle instance de `PolicyDataset` partageant les enregistrements immuables.
+        """
         ds = PolicyDataset._from_trusted(list(self._records), id_set=self._id_set, check_rep=False)
         ds._positive_claim_indices = self._positive_claim_indices
         ds._col_cache = dict(self._col_cache)
@@ -590,7 +583,7 @@ class PolicyDataset:
         return ds
 
     def _with_col_overrides(self, overrides: Mapping[str, np.ndarray]) -> "PolicyDataset":
-        """Copie légère remplaçant uniquement des colonnes en cache pour la prédiction par lots."""
+        """Crée une copie légère remplaçant uniquement des colonnes en cache."""
         n = len(self._records)
         ds = PolicyDataset._from_trusted(self._records, id_set=self._id_set, check_rep=False)
         ds._positive_claim_indices = self._positive_claim_indices
@@ -604,7 +597,11 @@ class PolicyDataset:
         return ds
 
     def split_by_purpose(self) -> tuple["PolicyDataset", "PolicyDataset"]:
-        """Sépare le jeu de données en deux sous-ensembles ``(train, game)``."""
+        """Sépare le jeu de données en sous-ensembles `train` et `game`.
+
+        Returns:
+            Couple `(train, game)` de `PolicyDataset`.
+        """
         if self._col_cache:
             train_idx = [i for i, r in enumerate(self._records) if r.purpose == "train"]
             game_idx = [i for i, r in enumerate(self._records) if r.purpose == "game"]
@@ -626,19 +623,16 @@ class PolicyDataset:
         )
 
     def with_exposure(self, value: float = 1.0) -> "PolicyDataset":
-        """Renvoie une copie dont toutes les polices ont l'exposition ``value`` (par défaut 1 an).
-
-        Sert à prédire la fréquence annuelle ``lambda(x_i)`` d'un modèle de fréquence. Les
-        indicateurs d'origine mis en cache (``flg_*``) sont conservés.
+        """Retourne une copie dont toutes les polices portent l'exposition `value` tout en conservant les indicateurs `flg_*`.
 
         Args:
-            value: Exposition commune, dans ``(0, EXPOSURE_UPPER_BOUND]``.
+            value: Exposition commune dans `(0, EXPOSURE_UPPER_BOUND]`.
 
         Returns:
-            Nouveau PolicyDataset.
+            Nouveau `PolicyDataset`.
 
         Raises:
-            ValueError: Si ``value`` est hors de ``(0, EXPOSURE_UPPER_BOUND]``.
+            ValueError: Si `value` est hors de `(0, EXPOSURE_UPPER_BOUND]`.
         """
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 < value <= EXPOSURE_UPPER_BOUND):
             raise ValueError(f"value must be a float in (0, {EXPOSURE_UPPER_BOUND}], got {value!r}")
@@ -650,19 +644,16 @@ class PolicyDataset:
         return result
 
     def with_risk_year(self, year: int) -> "PolicyDataset":
-        """Renvoie une copie dont toutes les polices portent l'exercice ``year``.
-
-        Sert à tarifer un portefeuille futur sur un exercice de référence. Les indicateurs
-        d'origine mis en cache (``flg_*``) sont conservés.
+        """Retourne une copie dont toutes les polices portent l'exercice `year` tout en conservant les indicateurs `flg_*`.
 
         Args:
-            year: Exercice commun.
+            year: Exercice commun compris entre 1900 et 2100.
 
         Returns:
-            Nouveau PolicyDataset.
+            Nouveau `PolicyDataset`.
 
         Raises:
-            ValueError: Si ``year`` n'est pas un entier compris entre 1900 et 2100.
+            ValueError: Si `year` n'est pas un entier compris entre 1900 et 2100.
         """
         if isinstance(year, bool) or not isinstance(year, int) or not (1900 <= year <= 2100):
             raise ValueError(f"year must be an int in [1900, 2100], got {year!r}")
@@ -673,22 +664,16 @@ class PolicyDataset:
         return result
 
     def for_peril(self, peril: _Peril) -> "PolicyDataset":
-        """Renvoie une vue dont ``claim_number`` et ``claim_amount`` portent sur le péril demandé.
-
-        La vue partage les polices du jeu d'origine ; seules les deux colonnes de sinistres du
-        péril actif sont remplacées. Les filtres (``filter_positive_claims``), découpages,
-        transformateurs et analyses appliqués à la vue portent donc sur ce péril. Les colonnes
-        ``claim_number_md`` / ``claim_number_bi`` (et montants) restent disponibles dans toute vue.
-        La vue est perdue si le jeu est ensuite modifié par ``add`` ou ``extend``.
+        """Retourne une vue dont `claim_number` et `claim_amount` portent sur le péril demandé.
 
         Args:
-            peril: ``"md"`` (RC dommages matériels) ou ``"bi"`` (RC dommages corporels).
+            peril: Péril actif, `"md"` (RC dommages matériels) ou `"bi"` (RC dommages corporels).
 
         Returns:
-            Nouveau PolicyDataset.
+            Nouveau `PolicyDataset` partageant les polices d'origine avec les colonnes du péril sélectionné.
 
         Raises:
-            ValueError: Si ``peril`` n'est ni ``"md"`` ni ``"bi"``.
+            ValueError: Si `peril` n'est ni `"md"` ni `"bi"`.
         """
         if peril not in _PERILS:
             raise ValueError(f"peril must be one of {_PERILS}, got {peril!r}")
@@ -697,14 +682,14 @@ class PolicyDataset:
             "claim_amount": self.column_array(f"claim_amount_{peril}"),
         }
         ds = self._with_col_overrides(overrides)
-        ds._positive_claim_indices = None  # recalculé sur le péril actif
+        ds._positive_claim_indices = None  # Recalculé paresseusement sur le péril actif.
         return ds
 
     def filter_positive_claims(self) -> "PolicyDataset":
-        """Renvoie le sous-ensemble des polices ayant au moins un sinistre (nb_sinistres >= 1) du péril actif.
+        """Extrait les polices ayant au moins un sinistre pour le péril actif en propageant les indicateurs `flg_*`.
 
-        Les indicateurs d'origine mis en cache (``flg_missing_ycf``, ``flg_driv_m_age``,
-        ``flg_veh_age``) sont découpés et propagés vers le nouveau jeu de données.
+        Returns:
+            Nouveau `PolicyDataset` restreint aux polices sinistrées.
         """
         idx = self._get_positive_claim_indices()
         idx_list = idx.tolist()
@@ -719,7 +704,7 @@ class PolicyDataset:
             indices: Séquence d'indices entiers uniques.
 
         Returns:
-            Nouveau PolicyDataset contenant les polices sélectionnées.
+            Nouveau `PolicyDataset` contenant les polices sélectionnées.
 
         Raises:
             TypeError: Si les indices ne sont pas des entiers.
@@ -751,14 +736,19 @@ class PolicyDataset:
         return ds
 
     def size(self) -> int:
-        """Renvoie le nombre de polices dans le jeu de données."""
+        """Retourne le nombre de polices du jeu de données.
+
+        Returns:
+            Effectif total du jeu de données.
+        """
         return len(self._records)
 
     def __len__(self) -> int:
+        """Retourne le nombre de polices du jeu de données."""
         return len(self._records)
 
     def __iter__(self) -> Iterator[PolicyRecord]:
-        """Parcourt les polices dans l'ordre."""
+        """Parcourt les polices dans l'ordre en détectant les mutations concurrentes."""
         expected = self._mod_count
         for r in self._records:
             if self._mod_count != expected:
@@ -766,27 +756,32 @@ class PolicyDataset:
             yield r
 
     def __getitem__(self, index: int) -> PolicyRecord:
-        """Renvoie la police située à la position ``index``."""
+        """Retourne la police située à la position `index`."""
         return self._records[operator.index(index)]
 
     def __contains__(self, policy_id: object) -> bool:
-        """Renvoie True si l'identifiant ``policy_id`` est présent dans le jeu de données."""
+        """Indique si l'identifiant `policy_id` est présent dans le jeu de données."""
         return policy_id in self._id_set
 
     def __repr__(self) -> str:
+        """Retourne une représentation textuelle synthétique du jeu de données."""
         n_train = sum(1 for r in self._records if r.purpose == "train")
         return f"PolicyDataset(n={len(self)}, train={n_train}, game={len(self) - n_train})"
 
     @staticmethod
     def available_columns() -> tuple[str, ...]:
-        """Renvoie les noms de colonnes disponibles pour ``column_array``."""
+        """Retourne les noms de colonnes accessibles via `column_array`.
+
+        Returns:
+            Tuple ordonné des noms de colonnes disponibles.
+        """
         return tuple(_COLUMNS)
 
     def column_array(self, col_name: str) -> np.ndarray:
-        """Extrait la colonne ``col_name`` sous forme de tableau NumPy en lecture seule.
+        """Extrait la colonne `col_name` sous forme de tableau NumPy en lecture seule.
 
         Args:
-            col_name: Nom de la colonne souhaitée.
+            col_name: Nom de la colonne ou alias reconnu.
 
         Returns:
             Tableau NumPy non modifiable contenant les valeurs de la colonne.
@@ -806,11 +801,19 @@ class PolicyDataset:
         return _readonly_view(cached)
 
     def positive_claim_indices(self) -> np.ndarray:
-        """Renvoie les indices des polices ayant au moins un sinistre (nb_sinistres >= 1) du péril actif."""
+        """Retourne les indices des polices ayant au moins un sinistre pour le péril actif.
+
+        Returns:
+            Tableau NumPy d'indices entiers en lecture seule.
+        """
         return _readonly_view(self._get_positive_claim_indices())
 
     def degenerate_columns(self) -> frozenset[str]:
-        """Identifie les variables explicatives dégénérées (toutes à 0, NA ou constantes)."""
+        """Identifie les variables explicatives dégénérées (nulles, manquantes ou constantes).
+
+        Returns:
+            Ensemble figé des noms de variables explicatives dégénérées.
+        """
         if self._degenerate_cols is not None:
             return self._degenerate_cols
         if len(self._records) == 0:
@@ -842,6 +845,7 @@ class PolicyDataset:
         return result
 
     def _build_column(self, extractor: Callable[[PolicyRecord], Any], kind: _Kind) -> np.ndarray:
+        """Construit le tableau NumPy d'une colonne à partir de son extracteur."""
         n = len(self._records)
         if kind == "str":
             return np.array([extractor(r) for r in self._records], dtype=np.str_)
@@ -849,13 +853,15 @@ class PolicyDataset:
         return np.fromiter((extractor(r) for r in self._records), dtype=dtype, count=n)
 
     def _get_positive_claim_indices(self) -> np.ndarray:
+        """Calcule et met en cache les indices des polices sinistrées du péril actif."""
         if self._positive_claim_indices is None:
-            # Lu sur la colonne du péril actif (NaN >= 1 vaut False pour les polices game)
+            # NaN >= 1 vaut False, ce qui exclut automatiquement les polices sans sinistralité.
             counts = self.column_array("claim_number")
             self._positive_claim_indices = _freeze(np.flatnonzero(counts >= 1.0).astype(np.int64))
         return self._positive_claim_indices
 
     def _invalidate_caches(self) -> None:
+        """Réinitialise l'ensemble des caches dérivés du jeu de données."""
         self._positive_claim_indices = None
         self._col_cache = {}
         self._overridden_cols = frozenset()

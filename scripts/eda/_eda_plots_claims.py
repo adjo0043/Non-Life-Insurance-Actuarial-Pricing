@@ -1,4 +1,4 @@
-"""Figures 05 à 12 de l'analyse exploratoire : sévérité, géographie, offset, one-way, NA temporels et BI."""
+"""Génère les figures exploratoires de sinistralité : sévérité, géographie, exposition, effets univariés, valeurs manquantes et RC corporelle."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ CONTINUOUS_ORDINAL_SET: frozenset[str] = frozenset(
 )
 NOMINAL_VARIABLES: frozenset[str] = frozenset({"veh_fuel", "veh_use", "veh_type", "veh_make", "driv_y_add_flg"})
 
-
 def _sort_table_by_exposure(tab: GroupedClaimsTable) -> GroupedClaimsTable:
+    """Trie un tableau agrégé par exposition décroissante."""
     order = np.argsort(-tab.exposure)
     return GroupedClaimsTable(
         variable=tab.variable,
@@ -48,13 +48,21 @@ def _sort_table_by_exposure(tab: GroupedClaimsTable) -> GroupedClaimsTable:
         severity_se=tab.severity_se[order],
     )
 
-
 def plot_fig5_severity_distribution(
     train_ds: PolicyDataset,
     out_dir: str | Path,
     inflation_index: dict[int, float] | None,
 ) -> Path | None:
-    """Distribution de la sévérité unitaire (axes € log natifs, seuil micro-sinistres < 10 €) et queue lourde."""
+    """Trace la distribution de la sévérité unitaire et la courbe de survie en queue supérieure.
+
+    Args:
+        train_ds: Jeu d'apprentissage contenant les polices et sinistres.
+        out_dir: Dossier de sortie où enregistrer la figure.
+        inflation_index: Facteurs d'indexation par année de risque, ou `None` pour des montants nominaux.
+
+    Returns:
+        Chemin de l'image générée, ou `None` si aucun sinistre positif n'est disponible.
+    """
     claims_ds = train_ds.filter_positive_claims()
     if claims_ds.size() == 0:
         print("[ATTENTION] Aucun sinistre positif : figure 05 non produite.")
@@ -129,13 +137,21 @@ def plot_fig5_severity_distribution(
     save_figure(fig, str(out_p))
     return out_p
 
-
 def plot_fig6_spatial_postcode2(
     train_ds: PolicyDataset,
     out_dir: str | Path,
     phi_p: float = 1.0,
 ) -> Path:
-    """Entonnoir spatial en échelle linéaire (bandes phi=1 et Quasi-Poisson) + Top 15 trié par fréquence."""
+    """Trace l'entonnoir spatial par code postal à 2 chiffres et le top 15 des zones les plus exposées.
+
+    Args:
+        train_ds: Jeu d'apprentissage contenant les polices et codes postaux.
+        out_dir: Dossier de sortie où enregistrer la figure.
+        phi_p: Facteur de surdispersion Quasi-Poisson utilisé pour les bandes de confiance.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     tab = one_way_claims_table(train_ds, "geo_postcode_2digits")
     lam = float(tab.claims.sum() / tab.exposure.sum())
     fig, (ax_f, ax_s) = plt.subplots(1, 2, figsize=(15.8, 6.4))
@@ -199,14 +215,23 @@ def plot_fig6_spatial_postcode2(
     save_figure(fig, str(out_p))
     return out_p
 
-
 def plot_fig7_exposure_proportionality(
     audit,
     out_dir: str | Path,
     train_ds: PolicyDataset | None = None,
     inflation_index: dict[int, float] | None = None,
 ) -> Path:
-    """Proportionnalité à l'exposition (fmt='o' sur tranches inégales, X2 et sévérité indexée 2024)."""
+    """Trace les diagnostics de proportionnalité à l'exposition : fréquence, surdispersion et sévérité.
+
+    Args:
+        audit: Résultat d'audit d'exposition fournissant le tableau par tranche et les statistiques associées.
+        out_dir: Dossier de sortie où enregistrer la figure.
+        train_ds: Jeu d'apprentissage utilisé pour recalculer la sévérité indexée par tranche.
+        inflation_index: Facteurs d'indexation par année de risque, ou `None` pour des montants nominaux.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     tab = audit.table
     if train_ds is not None and inflation_index is not None:
         expo_raw = train_ds.column_array("admi_risk_exposure")
@@ -270,13 +295,21 @@ def plot_fig7_exposure_proportionality(
     save_figure(fig, str(out_p))
     return out_p
 
-
 def plot_fig8_univariate_frequency(
     tables: list[GroupedClaimsTable],
     lambda_hat: float,
     out_dir: str | Path,
 ) -> list[Path]:
-    """Planches scindées 08a/08b des fréquences univariées (continues vs nominales, IC Garwood 95 %)."""
+    """Trace les planches de fréquence univariée séparées entre variables continues et nominales.
+
+    Args:
+        tables: Tableaux de sinistralité agrégés par variable explicative.
+        lambda_hat: Fréquence moyenne du portefeuille affichée comme référence.
+        out_dir: Dossier de sortie où enregistrer les figures.
+
+    Returns:
+        Liste des chemins des images générées.
+    """
     cont_tabs = [t for t in tables if t.variable in CONTINUOUS_ORDINAL_SET]
     nom_tabs = [_sort_table_by_exposure(t) if t.variable in NOMINAL_VARIABLES else t for t in tables if t.variable not in CONTINUOUS_ORDINAL_SET]
 
@@ -343,7 +376,6 @@ def plot_fig8_univariate_frequency(
         paths.append(p_out)
     return paths
 
-
 def plot_fig8b_severity_one_way(
     tables: list[GroupedClaimsTable],
     mean_severity: float,
@@ -351,7 +383,17 @@ def plot_fig8b_severity_one_way(
     *,
     indexed: bool = True,
 ) -> list[Path]:
-    """Planches scindées 09a/09b des sévérités univariées (poids tab.claims w_i en fond, médiane et axes €)."""
+    """Trace les planches de sévérité univariée séparées entre variables continues et nominales.
+
+    Args:
+        tables: Tableaux de sinistralité agrégés par variable explicative.
+        mean_severity: Sévérité moyenne du portefeuille affichée comme référence.
+        out_dir: Dossier de sortie où enregistrer les figures.
+        indexed: Indique si les montants affichés sont indexés sur l'année de référence.
+
+    Returns:
+        Liste des chemins des images générées.
+    """
     cont_tabs = [t for t in tables if t.variable in CONTINUOUS_ORDINAL_SET]
     nom_tabs = [_sort_table_by_exposure(t) if t.variable in NOMINAL_VARIABLES else t for t in tables if t.variable not in CONTINUOUS_ORDINAL_SET]
 
@@ -426,9 +468,16 @@ def plot_fig8b_severity_one_way(
         paths.append(p_out)
     return paths
 
-
 def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str | Path) -> Path:
-    """Figure 11 : Confusion temporelle des valeurs manquantes (admi_risk_year x flg_missing_ycf & driv_y_add_flg)."""
+    """Trace l'évolution temporelle et la fréquence conditionnelle des valeurs manquantes.
+
+    Args:
+        results_dict: Dictionnaire contenant les tableaux croisés par année et indicateur de valeur manquante.
+        out_dir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.2), sharex="col")
     plt.subplots_adjust(hspace=0.28, wspace=0.26)
 
@@ -485,9 +534,16 @@ def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str
     save_figure(fig, str(out_p))
     return out_p
 
-
 def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str | Path) -> Path:
-    """Figure 12 : Fréquence RC corporelle BI (IC Garwood 95 %, tri par exposition sur nominales)."""
+    """Trace la fréquence univariée en responsabilité civile corporelle par variable explicative.
+
+    Args:
+        tables: Tableaux agrégés des sinistres corporels par variable explicative.
+        out_dir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin de l'image générée.
+    """
     n = len(tables)
     ncol = 3
     nrow = int(np.ceil(n / ncol))

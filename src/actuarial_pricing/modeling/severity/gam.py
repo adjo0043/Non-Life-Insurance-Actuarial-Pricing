@@ -22,31 +22,24 @@ __all__ = ["GAMSeverityModel"]
 
 _GEO_GRANULARITIES: Final[frozenset[str]] = frozenset({"region", "province", "postcode"})
 
-
 def _is_int(x: object, minimum: int = 1) -> bool:
+    """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
-
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
+    """Vérifie que `x` est un réel fini compris dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and x <= high
 
-
 def _freeze_tuple(x: object) -> object:
+    """Convertit une séquence en tuple immuable de tuples."""
     if isinstance(x, (str, bytes)) or not isinstance(x, Sequence):
         return x
     return tuple(tuple(e) if isinstance(e, list) else e for e in x)
 
-
 class GAMSeverityModel(SeverityModel):
-    """Modèle additif généralisé (GAM) Gamma à lien logarithmique et B-splines pénalisées.
-
-    Respecte strictement l'immuabilité de ``ActuarialModel``, inclut ``admi_risk_year`` lorsque
-    ``include_risk_year=True``, encode ``geo_postcode_2digits`` en facteur géographique belge,
-    borne les B-splines sur le support d'apprentissage pour les prédictions hors pli / ``game``,
-    et garantit l'équilibre global en euros.
-    """
+    """Modèle additif généralisé (GAM) Gamma à lien logarithmique et B-splines pénalisées pour la sévérité."""
 
     distribution: ClassVar[str] = "gamma"
     link_function: ClassVar[str] = "log"
@@ -72,6 +65,30 @@ class GAMSeverityModel(SeverityModel):
         model_value_ratio: bool = False,
         min_severity_floor: float = 0.0,
     ) -> None:
+        """Initialise un modèle GAM de sévérité non ajusté.
+
+        Args:
+            phase: Phase de modélisation du tarif.
+            features: Variables explicatives retenues.
+            spline_terms: Variables numériques modélisées par B-splines univariées.
+            tensor_terms: Paires de variables numériques lissées conjointement.
+            n_splines: Nombre de fonctions de base par spline.
+            spline_order: Degré des B-splines (entre 1 et 5).
+            smoothing_lambda: Paramètre de pénalisation du lissage (> 0.0).
+            geo_granularity: Granularité géographique (`'region'`, `'province'` ou `'postcode'`).
+            min_level_claims: Nombre minimal de sinistres pour conserver une modalité.
+            winsorize_quantile: Quantile supérieur d'écrêtage de la cible lors de l'ajustement, ou None.
+            recalibrate_balance: Recalibre les prédictions pour assurer l'équilibre global en euros si True.
+            by_interactions: Interactions optionnelles entre variables lissées et facteurs.
+            include_risk_year: Inclut `admi_risk_year` comme contrôle temporel si True.
+            reference_prediction_year: Année de référence utilisée en prédiction hors apprentissage.
+            base_model: Modèle d'une phase précédente utilisé en offset.
+            model_value_ratio: Modélise le ratio `severite / veh_value` si True.
+            min_severity_floor: Plancher minimal appliqué aux prédictions de sévérité.
+
+        Raises:
+            ValueError: Si un hyperparamètre est invalide.
+        """
         super().__init__(
             phase,
             features,
@@ -106,7 +123,7 @@ class GAMSeverityModel(SeverityModel):
         self._recalibrate_balance = recalibrate_balance
         self._by_interactions = MappingProxyType(dict(by_interactions or {}))
 
-        # Attributs appris par fit() via _fitted_copy(...) (aucune mutation de self)
+        # Attributs renseignés uniquement via _fitted_copy pour préserver l'immuabilité
         self._design: Optional[SeverityDesign] = None
         self._results: Any = None
         self._has_smoother: bool = False
@@ -118,6 +135,7 @@ class GAMSeverityModel(SeverityModel):
         assert self._rep_ok()
 
     def _hyperparameters(self) -> Mapping[str, Any]:
+        """Renvoie le dictionnaire des hyperparamètres spécifiques au GAM."""
         return {
             "spline_terms": self._spline_terms,
             "tensor_terms": self._tensor_terms,
@@ -131,6 +149,7 @@ class GAMSeverityModel(SeverityModel):
         }
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        """Ajuste le GAM Gamma sur les polices sinistrées pondérées par `claim_number`."""
         y_raw_target = np.asarray(self._observed_target(prepared_dataset), dtype=np.float64)
         weights = np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64)
         offset = np.nan_to_num(
@@ -167,7 +186,7 @@ class GAMSeverityModel(SeverityModel):
         if has_smoother:
             assert x_smooth is not None
             n_smooth_cols = x_smooth.shape[1]
-            # Adapte automatiquement df si une variable discrète a moins de valeurs distinctes que n_splines
+            # Réduit le degré et df si une variable a moins de valeurs distinctes que n_splines
             dfs: list[int] = []
             degrees: list[int] = []
             for j in range(n_smooth_cols):
@@ -241,6 +260,7 @@ class GAMSeverityModel(SeverityModel):
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
+        """Prédit le coût moyen par sinistre pour chaque police."""
         if self._design is None or self._results is None:
             raise UnfittedModelError("GAMSeverityModel must be fitted before predict()")
         eff_years = self._effective_risk_years(dataset, fitting=False)
@@ -264,7 +284,14 @@ class GAMSeverityModel(SeverityModel):
         return np.maximum(preds, 1e-6)
 
     def diagnostics_summary(self) -> dict[str, Any]:
-        """Résumé des diagnostics du GAM de sévérité (edf, dispersion, déviances, variables lissées)."""
+        """Renvoie les principaux diagnostics statistiques du modèle GAM ajusté.
+
+        Returns:
+            Dictionnaire contenant notamment `edf_total`, les déviances, la dispersion et les variables lissées.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'a pas encore été ajusté.
+        """
         if not self._is_fitted or self._diagnostics is None:
             raise UnfittedModelError("GAMSeverityModel must be fitted before diagnostics_summary()")
         return dict(self._diagnostics)
@@ -277,7 +304,21 @@ class GAMSeverityModel(SeverityModel):
         *,
         reference: Optional[float] = None,
     ) -> pd.DataFrame:
-        """Courbe de dépendance partielle (relativité centrée à la référence) d'une variable continue."""
+        """Calcule la courbe d'effet partiel et la relativité centrée d'une variable lissée.
+
+        Args:
+            dataset: Jeu de données utilisé pour évaluer l'effet marginal.
+            variable: Nom de la variable continue lissée.
+            grid: Grille de points d'évaluation optionnelle, bornée au support d'apprentissage.
+            reference: Valeur de référence pour normaliser la relativité (médiane par défaut).
+
+        Returns:
+            DataFrame contenant les colonnes `x`, `severity` et `relativity`.
+
+        Raises:
+            UnfittedModelError: Si le modèle n'a pas encore été ajusté.
+            KeyError: Si `variable` ne fait pas partie des variables lissées actives.
+        """
         if not self._is_fitted or self._design is None:
             raise UnfittedModelError("GAMSeverityModel must be fitted before smooth_effect()")
         smooth_map = {str(s["variable"]): s for s in self._design.smooth_specs}
@@ -316,6 +357,7 @@ class GAMSeverityModel(SeverityModel):
         )
 
     def _rep_ok(self) -> bool:
+        """Vérifie l'invariant de représentation et la validité des hyperparamètres du GAM."""
         if not super()._rep_ok():
             return False
         numeric = frozenset(self._features) & NUMERIC_FEATURES

@@ -1,4 +1,4 @@
-"""Représentation d'une ligne de contrat issue de ``Database.csv``."""
+"""Représentation d'une ligne de contrat issue de `Database.csv`."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ EXPOSURE_UPPER_BOUND: Final[float] = 1.01
 _CLAIM_COLUMNS: Final = ("claim_nb_tpl_md", "claim_amt_cut_tpl_md")
 _CLAIM_COLUMNS_BI: Final = ("claim_nb_tpl_bi", "claim_amt_cut_tpl_bi")
 
-# Colonnes lues par PolicyRecord.from_csv_row (les colonnes supplémentaires sont ignorées).
+# Colonnes lues par `PolicyRecord.from_csv_row` (les colonnes supplémentaires sont ignorées).
 REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
     "id", "purpose", "admi_risk_year", "admi_risk_exposure", "cont_seniority",
     "veh_age", "veh_power", "veh_value", "veh_weight", "veh_seats",
@@ -58,29 +58,28 @@ REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
     *_CLAIM_COLUMNS_BI,
 )  # fmt: skip
 
-
 def _cell(row: Mapping[str, Optional[str]], column: str) -> Optional[str]:
+    """Extrait la valeur d'une colonne obligatoire d'une ligne CSV."""
     try:
         return row[column]
     except KeyError:
         raise DataQualityError(f"missing column {column!r}") from None
-
 
 @dataclass(frozen=True, slots=True)
 class PolicyRecord(_ValidatedObject):
     """Enregistrement complet d'une police d'assurance sur une année de risque.
 
     Args:
-        policy_id: Identifiant unique de la police (> 0).
-        purpose: Échantillon d'appartenance ("train" ou "game").
-        admi_risk_year: Année de souscription / de risque (entre 1900 et 2100).
-        admi_risk_exposure: Durée d'exposition en années-police dans (0, 1.01].
-        cont_seniority: Ancienneté du contrat en années (>= 0).
+        policy_id: Identifiant unique de la police (`> 0`).
+        purpose: Échantillon d'appartenance (`"train"` ou `"game"`).
+        admi_risk_year: Année de risque comprise entre 1900 et 2100.
+        admi_risk_exposure: Durée d'exposition en années-police dans `(0, 1.01]`.
+        cont_seniority: Ancienneté du contrat en années (`>= 0`).
         vehicle: Caractéristiques du véhicule assuré.
         driver: Profil des conducteurs déclarés.
         geo_postcode_2digits: Zone postale belge à 2 chiffres (entre 10 et 99).
-        outcome: Sinistralité RC matérielle observée (None pour l'échantillon "game").
-        outcome_bi: Sinistralité RC corporelle observée (None pour l'échantillon "game").
+        outcome: Sinistralité RC matérielle observée (`None` pour l'échantillon `"game"`).
+        outcome_bi: Sinistralité RC corporelle observée (`None` pour l'échantillon `"game"`).
     """
 
     policy_id: int
@@ -95,6 +94,7 @@ class PolicyRecord(_ValidatedObject):
     outcome_bi: Optional[ClaimOutcome] = None
 
     def __post_init__(self) -> None:
+        """Normalise l'exposition et le code postal puis valide l'enregistrement."""
         if _is_int(self.admi_risk_exposure):
             object.__setattr__(self, "admi_risk_exposure", float(self.admi_risk_exposure))
         if _is_int(self.geo_postcode_2digits) and self.geo_postcode_2digits >= 1000:
@@ -106,6 +106,7 @@ class PolicyRecord(_ValidatedObject):
         _ValidatedObject.__post_init__(self)
 
     def _rep_violations(self) -> list[str]:
+        """Retourne les violations d'invariants de l'enregistrement de police."""
         v: list[str] = []
         if not (_is_int(self.policy_id) and self.policy_id > 0):
             v.append(f"policy_id={self.policy_id!r} is not an int > 0")
@@ -134,13 +135,13 @@ class PolicyRecord(_ValidatedObject):
 
     @classmethod
     def from_csv_row(cls, row: Mapping[str, Optional[str]]) -> "PolicyRecord":
-        """Construit un ``PolicyRecord`` à partir d'une ligne brute lue par ``csv.DictReader``.
+        """Construit un `PolicyRecord` à partir d'une ligne brute lue par `csv.DictReader`.
 
         Args:
             row: Dictionnaire associant chaque nom de colonne à sa valeur texte brute.
 
         Returns:
-            Instance validée de PolicyRecord.
+            Instance validée de `PolicyRecord`.
 
         Raises:
             DataQualityError: En cas de colonne manquante ou de valeur invalide.
@@ -189,9 +190,9 @@ class PolicyRecord(_ValidatedObject):
         purpose: str,
         columns: tuple[str, str],
     ) -> Optional[ClaimOutcome]:
-        """Lit et valide le bloc de sinistralité ``(nombre, montant)`` d'un péril pour une police d'entraînement."""
+        """Lit et valide le bloc de sinistralité `(nombre, montant)` d'un péril."""
         if purpose != "train":
-            return None  # force les variables de sinistres à None sur le jeu game
+            return None  # Sinistralité masquée sur l'échantillon game
         nb_col, amt_col = columns
         nb_raw, amt_raw = (_cell(row, c) for c in columns)
         missing = [is_na(x) for x in (nb_raw, amt_raw)]
@@ -209,14 +210,14 @@ class PolicyRecord(_ValidatedObject):
 
     @property
     def has_outcome(self) -> bool:
-        """Renvoie True si la sinistralité de la police est connue."""
+        """Indique si la sinistralité de la police est connue."""
         return self.outcome is not None
 
     def claim_to_vehicle_value_ratio(self) -> Optional[float]:
         """Calcule le ratio entre le coût des sinistres et la valeur du véhicule.
 
         Returns:
-            Le ratio ``claim_amount / veh_value``, ou ``None`` si la sinistralité est inconnue.
+            Le ratio `claim_amount / veh_value`, ou `None` si la sinistralité est inconnue.
         """
         if self.outcome is None:
             return None

@@ -26,21 +26,16 @@ from .primitives import (
 )
 
 __all__ = [
-    # exceptions
     "CollinearityWarningError",
     "DataQualityError",
     "EmptyDatasetError",
     "UnfittedModelError",
-    # phases de modélisation
     "ModelingPhase",
-    # structures de données d'une police
     "ClaimOutcome",
     "DriverProfile",
     "PolicyRecord",
     "VehicleSpec",
-    # jeu de données
     "PolicyDataset",
-    # constantes et utilitaires de nettoyage
     "DRIVER_AGE_CAPPING_BOUNDS",
     "EXPOSURE_UPPER_BOUND",
     "POSTCODE_2DIGITS_RANGE",
