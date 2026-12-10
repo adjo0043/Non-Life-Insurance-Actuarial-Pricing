@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -226,6 +226,7 @@ def cross_validate_severity(
     oof_clm = np.full(n_clm, np.nan, dtype=np.float64)
     fids_clm = np.full(n_clm, -1, dtype=np.int64)
     fold_means: list[float] = []
+    fold_weights: list[float] = []
     fold_totals: list[float] = []
 
     for k, (train_fold, val_fold, _) in enumerate(data.folds):
@@ -237,9 +238,11 @@ def cross_validate_severity(
             val_pos.column_array("claim_number"), dtype=np.float64
         )
         w = np.asarray(val_pos.column_array("claim_number"), dtype=np.float64)
+        w_fold = float(np.sum(w))
         mean_dev = weighted_gamma_deviance(y_raw, preds, w)
         fold_means.append(mean_dev)
-        fold_totals.append(mean_dev * float(np.sum(w)))
+        fold_weights.append(w_fold)
+        fold_totals.append(mean_dev * w_fold)
 
         val_ids = val_pos.column_array("id").tolist()
         for pid, pr in zip(val_ids, preds.tolist()):
@@ -248,7 +251,7 @@ def cross_validate_severity(
             fids_clm[pos] = k
 
     assert np.all(np.isfinite(oof_clm)) and np.all(fids_clm >= 0)
-    return build_cv_report(fold_means), oof_clm, fids_clm, np.asarray(fold_totals, dtype=np.float64)
+    return build_cv_report(fold_means, fold_weights=fold_weights), oof_clm, fids_clm, np.asarray(fold_totals, dtype=np.float64)
 
 def null_severity_oof(data: PerilSeverityData) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Calcule hors pli les prédictions et déviances du modèle constant (moyenne par pli).

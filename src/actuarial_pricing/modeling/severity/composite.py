@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Optional, Self
+from typing import Any, Final, Literal, Optional, Self
 
 import numpy as np
+from scipy.optimize import minimize
 from scipy.stats import genpareto
 
 from actuarial_pricing.analytics.exposure import severity_inflation_index
@@ -15,7 +17,7 @@ from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import ActuarialModel, SeverityModel
 
-from ._design import SeverityDesign, fit_gamma_or_lognormal
+from ._design import SeverityDesign
 
 __all__ = [
     "AttritionalSeverityModel",
@@ -24,11 +26,27 @@ __all__ = [
     "GPDExcessSeverityModel",
 ]
 
+_GEO_GRANULARITIES: Final[frozenset[str]] = frozenset({"region", "province", "postcode"})
+
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False, high_open: bool = False) -> bool:
     """Vérifie qu'une valeur est un nombre réel fini dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and (x < high if high_open else x <= high)
+
+def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+    """Calcule un quantile pondéré par interpolation linéaire sur les valeurs triées."""
+    v = np.asarray(values, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    if v.size == 1:
+        return float(v[0])
+    order = np.argsort(v, kind="mergesort")
+    v_s = v[order]
+    w_s = w[order]
+    if np.allclose(w_s, w_s[0]):
+        return float(np.quantile(v_s, q))
+    cdf = (np.cumsum(w_s) - 0.5 * w_s) / max(float(np.sum(w_s)), 1e-12)
+    return float(np.interp(q, cdf, v_s))
 
 def _compute_year_thresholds(
     dataset: PolicyDataset,
@@ -38,21 +56,30 @@ def _compute_year_thresholds(
     inflation_cap_quantile: float = 0.95,
 ) -> tuple[float, Mapping[int, float]]:
     """Apprend sans fuite le seuil de référence `u_ref` et les facteurs d'indexation annuels sur `dataset`."""
-    try:
-        idx_map = dict(
-            severity_inflation_index(dataset, base_year=reference_year, cap_quantile=inflation_cap_quantile)
-        )
-    except Exception:
-        years_u = np.unique(dataset.column_array("admi_risk_year")).astype(int).tolist()
-        idx_map = {int(y): 1.0 for y in years_u}
     counts = np.asarray(dataset.column_array("claim_number"), dtype=np.float64)
     amounts = np.asarray(dataset.column_array("claim_amount"), dtype=np.float64)
     years = np.asarray(dataset.column_array("admi_risk_year"), dtype=np.int64)
     hit = counts >= 1.0
-    unit_sev = amounts[hit] / counts[hit]
-    factors = np.array([float(idx_map.get(int(y), 1.0)) for y in years[hit]], dtype=np.float64)
+    w_hit = counts[hit]
+    years_hit = years[hit]
+    if bool(np.any(w_hit > 1.0 + 1e-9)):
+        warnings.warn(
+            "Le découpage par seuil suppose une granularité sinistre individuel (claim_number == 1).",
+            UserWarning,
+            stacklevel=2,
+        )
+    present_years = sorted(set(int(y) for y in years_hit.tolist()))
+    if len(present_years) <= 1:
+        idx_map = {int(y): 1.0 for y in present_years}
+    else:
+        anchor_year = reference_year if reference_year in present_years else max(present_years)
+        idx_map = dict(
+            severity_inflation_index(dataset, base_year=anchor_year, cap_quantile=inflation_cap_quantile)
+        )
+    unit_sev = amounts[hit] / w_hit
+    factors = np.array([float(idx_map.get(int(y), 1.0)) for y in years_hit], dtype=np.float64)
     indexed = unit_sev * factors
-    u_ref = float(np.quantile(indexed, threshold_quantile))
+    u_ref = _weighted_quantile(indexed, w_hit, threshold_quantile)
     # Seuil nominal annuel u_t = u_ref / factor_t pour aligner le dépassement en euros constants
     thresholds_by_year = {int(y): u_ref / max(float(f), 1e-8) for y, f in idx_map.items()}
     return u_ref, MappingProxyType(thresholds_by_year)
@@ -150,6 +177,8 @@ class ExceedancePropensityModel(ActuarialModel):
         *,
         threshold_quantile: float = 0.95,
         alpha: float = 1e-2,
+        geo_granularity: Literal["region", "province", "postcode"] = "region",
+        min_level_claims: float = 20.0,
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
     ) -> None:
@@ -160,6 +189,8 @@ class ExceedancePropensityModel(ActuarialModel):
             features: Liste optionnelle des variables explicatives.
             threshold_quantile: Quantile définissant le seuil de dépassement.
             alpha: Intensité de la pénalisation L2 de la régression logistique.
+            geo_granularity: Granularité géographique (`'region'`, `'province'` ou `'postcode'`).
+            min_level_claims: Nombre minimal de sinistres pour conserver une modalité.
             include_risk_year: Si `True`, inclut l'année de risque comme variable de contrôle.
             reference_prediction_year: Année de référence utilisée en prédiction.
 
@@ -174,6 +205,8 @@ class ExceedancePropensityModel(ActuarialModel):
         )
         self._threshold_quantile = float(threshold_quantile) if isinstance(threshold_quantile, int) and not isinstance(threshold_quantile, bool) else threshold_quantile
         self._alpha = float(alpha) if isinstance(alpha, int) and not isinstance(alpha, bool) else alpha
+        self._geo_granularity = geo_granularity
+        self._min_level_claims = float(min_level_claims) if isinstance(min_level_claims, int) and not isinstance(min_level_claims, bool) else min_level_claims
         self._design: Optional[SeverityDesign] = None
         self._beta: Optional[np.ndarray] = None
         if not self._rep_ok():
@@ -181,7 +214,12 @@ class ExceedancePropensityModel(ActuarialModel):
 
     def _hyperparameters(self) -> Mapping[str, Any]:
         """Renvoie le dictionnaire des hyperparamètres du modèle de propension."""
-        return {"threshold_quantile": self._threshold_quantile, "alpha": self._alpha}
+        return {
+            "threshold_quantile": self._threshold_quantile,
+            "alpha": self._alpha,
+            "geo_granularity": self._geo_granularity,
+            "min_level_claims": self._min_level_claims,
+        }
 
     def _prepare_training_subset(self, dataset: PolicyDataset) -> PolicyDataset:
         """Filtre le jeu de données pour ne conserver que les polices sinistrées."""
@@ -205,8 +243,8 @@ class ExceedancePropensityModel(ActuarialModel):
             include_risk_year=self.include_risk_year,
             reference_year=self.reference_prediction_year,
             weights=counts,
-            geo_granularity="region",
-            min_level_claims=20.0,
+            geo_granularity=self._geo_granularity,
+            min_level_claims=self._min_level_claims,
         )
         x = design.build_parametric(prepared_dataset, effective_years=eff_years)
         p_cols = x.shape[1]
@@ -217,7 +255,12 @@ class ExceedancePropensityModel(ActuarialModel):
         pen = np.full(p_cols, max(self._alpha, 1e-6) * w_sum, dtype=np.float64)
         pen[0] = 0.0
 
-        # Optimisation par Newton-Raphson pondéré
+        def _nll(b: np.ndarray) -> float:
+            eta_b = np.clip(x @ b, -15.0, 15.0)
+            return float(np.sum(counts * (np.logaddexp(0.0, eta_b) - y_bin * eta_b)) + 0.5 * np.sum(pen * b * b))
+
+        cur_nll = _nll(beta)
+        # Optimisation par Newton-Raphson pondéré avec recherche linéaire
         for _ in range(50):
             eta = np.clip(x @ beta, -15.0, 15.0)
             prob = 1.0 / (1.0 + np.exp(-eta))
@@ -225,11 +268,21 @@ class ExceedancePropensityModel(ActuarialModel):
             grad = x.T @ (counts * (y_bin - prob)) - pen * beta
             hess = x.T @ (x * w_irls[:, None]) + np.diag(pen)
             try:
-                step = np.linalg.solve(hess, grad)
+                direction = np.linalg.solve(hess, grad)
             except np.linalg.LinAlgError:
-                break
-            beta = beta + step
-            if float(np.max(np.abs(step))) < 1e-7:
+                direction = np.linalg.lstsq(hess, grad, rcond=None)[0]
+            step_scale = 1.0
+            cand = beta
+            cand_nll = cur_nll
+            while step_scale >= 1e-4:
+                cand = beta + step_scale * direction
+                cand_nll = _nll(cand)
+                if cand_nll <= cur_nll + 1e-10 * (abs(cur_nll) + 1.0):
+                    break
+                step_scale *= 0.5
+            delta = cand - beta
+            beta, cur_nll = cand, cand_nll
+            if float(np.max(np.abs(delta))) < 1e-7:
                 break
 
         return self._fitted_copy(prepared_dataset, _design=design, _beta=beta)
@@ -244,11 +297,13 @@ class ExceedancePropensityModel(ActuarialModel):
         return np.clip(1.0 / (1.0 + np.exp(-eta)), 1e-6, 1.0 - 1e-6)
 
     def _rep_ok(self) -> bool:
-        """Vérifie la validité du quantile de seuil et du paramètre de régularisation."""
+        """Vérifie la validité du quantile de seuil et des hyperparamètres."""
         return (
             super()._rep_ok()
             and _is_real(self._threshold_quantile, 0.5, 1.0, low_open=True, high_open=True)
             and _is_real(self._alpha, 0.0)
+            and self._geo_granularity in _GEO_GRANULARITIES
+            and _is_real(self._min_level_claims, 0.0)
         )
 
 class GPDExcessSeverityModel(SeverityModel):
@@ -329,17 +384,48 @@ class GPDExcessSeverityModel(SeverityModel):
         # Ramène les excédents au niveau de l'exercice de référence
         scale_to_ref = u_ref / np.maximum(u_vec, 1e-8)
         indexed_sev = unit_sev * scale_to_ref
-        excess = indexed_sev[indexed_sev > u_ref] - u_ref
+        exc_mask = indexed_sev > u_ref
+        excess = indexed_sev[exc_mask] - u_ref
+        w_exc = np.maximum(counts[exc_mask], 1e-12)
 
         if excess.size >= 15:
-            xi_hat, _, sigma_hat = genpareto.fit(excess, floc=0.0)
-            xi_eff = float(np.clip(xi_hat, -0.45, self._max_xi))
-            gpd_mean = float(sigma_hat / max(1.0 - xi_eff, 1e-3))
-            emp_mean = float(np.mean(excess))
-            # Stabilise l'excès moyen vers l'estimateur empirique lorsque xi approche la zone instable
-            mean_excess_ref = emp_mean if xi_hat >= self._max_xi else 0.5 * (gpd_mean + emp_mean) if xi_hat > 0.5 else gpd_mean
+            emp_mean = float(np.sum(w_exc * excess) / np.sum(w_exc))
+            xi_init, _, sig_init = genpareto.fit(excess, floc=0.0)
+            xi0 = float(np.clip(xi_init, -0.40, self._max_xi - 1e-3))
+            sig0 = max(float(sig_init), emp_mean * max(1.0 - xi0, 0.1), 1e-6)
+            tail_pen = 50.0
+
+            def _gpd_nll(params: np.ndarray) -> float:
+                xi_v, log_sig = float(params[0]), float(params[1])
+                sig_v = math.exp(float(np.clip(log_sig, -20.0, 20.0)))
+                if abs(xi_v) < 1e-6:
+                    nll = float(np.sum(w_exc * (log_sig + excess / sig_v)))
+                else:
+                    t = 1.0 + xi_v * excess / sig_v
+                    if bool(np.any(t <= 1e-12)):
+                        return 1e18
+                    nll = float(np.sum(w_exc * (log_sig + (1.0 + 1.0 / xi_v) * np.log(t))))
+                return nll + 0.5 * tail_pen * max(xi_v - 0.5, 0.0) ** 2
+
+            res = minimize(
+                _gpd_nll,
+                x0=np.array([xi0, math.log(sig0)], dtype=np.float64),
+                method="L-BFGS-B",
+                bounds=[
+                    (-0.45, self._max_xi),
+                    (math.log(max(emp_mean * 1e-4, 1e-6)), math.log(max(emp_mean * 1e4, 1.0))),
+                ],
+            )
+            if res.success and bool(np.all(np.isfinite(res.x))):
+                xi_eff = float(res.x[0])
+                sigma_hat = math.exp(float(res.x[1]))
+            else:
+                xi_eff = float(np.clip(xi_init, -0.45, self._max_xi))
+                sigma_hat = max(emp_mean * (1.0 - xi_eff), 1e-6)
+            mean_excess_ref = float(sigma_hat / max(1.0 - xi_eff, 1e-3))
         elif excess.size > 0:
-            xi_eff, sigma_hat = 0.0, float(np.mean(excess))
+            xi_eff = 0.0
+            sigma_hat = float(np.sum(w_exc * excess) / np.sum(w_exc))
             mean_excess_ref = sigma_hat
         else:
             xi_eff, sigma_hat = 0.0, max(0.1 * u_ref, 1.0)
@@ -407,6 +493,8 @@ class CompositeSplicedSeverityModel(SeverityModel):
             base_severity_model.features,
             include_risk_year=base_severity_model.include_risk_year,
             reference_prediction_year=base_severity_model.reference_prediction_year,
+            base_model=base_severity_model.base_model,
+            model_value_ratio=base_severity_model.model_value_ratio,
             min_severity_floor=base_severity_model.min_severity_floor,
         )
         self._base_template = base_severity_model
@@ -453,11 +541,15 @@ class CompositeSplicedSeverityModel(SeverityModel):
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Ajuste séquentiellement les trois composantes et calcule le facteur d'équilibre global."""
         attr_m = AttritionalSeverityModel(self._base_template, threshold_quantile=self._threshold_quantile).fit(prepared_dataset)
+        base_geo = getattr(self._base_template, "geo_granularity", "region")
+        base_min_clm = float(self._base_template.hyperparameters.get("min_level_claims", 20.0))
         prop_m = ExceedancePropensityModel(
             self.phase,
             self.features,
             threshold_quantile=self._threshold_quantile,
             alpha=self._propensity_alpha,
+            geo_granularity=base_geo,  # type: ignore[arg-type]
+            min_level_claims=base_min_clm,
             include_risk_year=self.include_risk_year,
             reference_prediction_year=self.reference_prediction_year,
         ).fit(prepared_dataset)

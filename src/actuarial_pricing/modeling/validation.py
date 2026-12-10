@@ -64,15 +64,17 @@ class CrossValidationReport:
 
     Args:
         fold_scores: Scores de déviance hors échantillon sur chaque pli.
-        mean_score: Moyenne arithmétique des scores de déviance.
-        std_score: Écart-type des scores sur l'ensemble des plis (>= 0).
+        mean_score: Moyenne (pondérée par taille de pli si disponible) des scores de déviance.
+        std_score: Écart-type empirique des scores sur l'ensemble des plis (>= 0).
         strategy: Stratégie de découpage utilisée (`"stratified_kfold"` ou `"forward_temporal"`).
+        fold_weights: Poids positifs associés à chaque pli (effectif ou poids de sinistres), ou `None`.
     """
 
     fold_scores: tuple[float, ...]
     mean_score: float
     std_score: float
     strategy: str = "stratified_kfold"
+    fold_weights: Optional[tuple[float, ...]] = None
 
     def _rep_ok(self) -> bool:
         """Vérifie la cohérence des scores par pli et de leur moyenne."""
@@ -84,7 +86,16 @@ class CrossValidationReport:
             return False
         if not (_is_finite_real(self.std_score) and float(self.std_score) >= 0.0):
             return False
-        expected_mean = math.fsum(float(s) for s in self.fold_scores) / len(self.fold_scores)
+        if self.fold_weights is not None:
+            if (
+                not isinstance(self.fold_weights, tuple)
+                or len(self.fold_weights) != len(self.fold_scores)
+                or not all(_is_finite_real(w) and float(w) > 0.0 for w in self.fold_weights)
+            ):
+                return False
+            expected_mean = float(np.average(self.fold_scores, weights=self.fold_weights))
+        else:
+            expected_mean = math.fsum(float(s) for s in self.fold_scores) / len(self.fold_scores)
         if not math.isclose(float(self.mean_score), expected_mean, rel_tol=1e-5, abs_tol=1e-5):
             return False
         if len({float(s) for s in self.fold_scores}) == 1 and not math.isclose(
@@ -331,49 +342,65 @@ def cross_validate_model(
         fold_pairs = _validate_prepared_folds(prepared_folds)
 
     fold_scores: list[float] = []
+    fold_weights: list[float] = []
 
     for train_fold, val_fold, _ in fold_pairs:
         fitted_model = model.fit(train_fold)
 
         if isinstance(fitted_model, SeverityModel):
             val_pos = val_fold.filter_positive_claims()
-            eval_ds = val_pos if val_pos.size() > 0 else train_fold.filter_positive_claims()
-            preds = fitted_model.predict(eval_ds)
-            y_obs = fitted_model._observed_average_severity(eval_ds)
-            w_obs = fitted_model._severity_weights(eval_ds)
+            if val_pos.size() == 0:
+                raise ValueError("Validation fold contains no positive claims for severity cross-validation.")
+            preds = fitted_model.predict(val_pos)
+            y_obs = fitted_model._observed_average_severity(val_pos)
+            w_obs = fitted_model._severity_weights(val_pos)
             dev_score = _gamma_deviance(y_obs, preds, w_obs)
+            fold_weights.append(max(float(np.sum(w_obs)), 1e-12))
         else:
             assert isinstance(fitted_model, FrequencyModel)
             preds = fitted_model.predict(val_fold)
             y_obs = fitted_model._claim_counts(val_fold)
             dev_score = _poisson_deviance(y_obs, preds)
+            fold_weights.append(float(val_fold.size()))
 
         fold_scores.append(float(dev_score))
 
-    return build_cv_report(fold_scores, strategy=strategy)
+    return build_cv_report(fold_scores, strategy=strategy, fold_weights=fold_weights)
 
 def build_cv_report(
     fold_scores: Sequence[float],
     *,
     strategy: str = "stratified_kfold",
+    fold_weights: Optional[Sequence[float]] = None,
 ) -> CrossValidationReport:
     """Construit et contrôle un `CrossValidationReport` à partir des déviances par pli.
 
     Args:
         fold_scores: Séquence des scores de déviance obtenus sur chaque pli.
         strategy: Stratégie de découpage utilisée (`"stratified_kfold"` ou `"forward_temporal"`).
+        fold_weights: Poids positifs par pli pour pondérer la moyenne, ou `None`.
 
     Returns:
         Instance validée de `CrossValidationReport`.
     """
     scores_tuple = tuple(float(s) for s in fold_scores)
-    mean_s = math.fsum(scores_tuple) / len(scores_tuple)
-    std_s = 0.0 if len(set(scores_tuple)) == 1 else float(np.std(scores_tuple, ddof=0))
+    weights_tuple: Optional[tuple[float, ...]] = None
+    if fold_weights is not None:
+        weights_tuple = tuple(float(w) for w in fold_weights)
+        if len(weights_tuple) != len(scores_tuple) or not all(
+            _is_finite_real(w) and w > 0.0 for w in weights_tuple
+        ):
+            raise ValueError("fold_weights must have the same length as fold_scores with strictly positive finite values.")
+        mean_s = float(np.average(scores_tuple, weights=weights_tuple))
+    else:
+        mean_s = math.fsum(scores_tuple) / len(scores_tuple)
+    std_s = 0.0 if len(scores_tuple) <= 1 or len(set(scores_tuple)) == 1 else float(np.std(scores_tuple, ddof=1))
     report = CrossValidationReport(
         fold_scores=scores_tuple,
         mean_score=float(mean_s),
         std_score=float(std_s),
         strategy=strategy,
+        fold_weights=weights_tuple,
     )
     assert report._rep_ok(), "CrossValidationReport violated representation invariant."
     return report
@@ -441,6 +468,7 @@ def cross_validate_frequency_with_oof(
     n_splits: int = 5,
     transformers: Sequence[FeatureTransformer] = (),
     *,
+    strategy: str = "stratified_kfold",
     random_state: Optional[int] = 42,
     prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
 ) -> tuple[CrossValidationReport, np.ndarray, np.ndarray]:
@@ -451,6 +479,7 @@ def cross_validate_frequency_with_oof(
         dataset: Jeu de données d'entraînement non vide.
         n_splits: Nombre de plis (entre 2 et `dataset.size()`).
         transformers: Séquence de transformateurs ajustés dans chaque pli.
+        strategy: Stratégie de découpage utilisée (`"stratified_kfold"` ou `"forward_temporal"`).
         random_state: Graine aléatoire des plis, ou `None`.
         prepared_folds: Plis pré-découpés et transformés via `prepare_cv_folds`.
 
@@ -460,7 +489,7 @@ def cross_validate_frequency_with_oof(
     Raises:
         TypeError: Si `model` n'est pas un `FrequencyModel` ou si `dataset` n'est pas un `PolicyDataset`.
         EmptyDatasetError: Si le jeu de données est vide.
-        ValueError: Si `n_splits` ou `random_state` est invalide.
+        ValueError: Si `n_splits`, `strategy` ou `random_state` est invalide.
     """
     if not isinstance(model, FrequencyModel):
         raise TypeError(f"model must be a FrequencyModel, got {type(model).__name__}")
@@ -468,12 +497,14 @@ def cross_validate_frequency_with_oof(
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:
         raise EmptyDatasetError("Cannot cross-validate a model on an empty PolicyDataset.")
+    if not isinstance(strategy, str) or strategy not in _VALID_CV_STRATEGIES:
+        raise ValueError(f"strategy must be one of {sorted(_VALID_CV_STRATEGIES)}, got {strategy!r}.")
     if prepared_folds is None:
         fold_pairs = prepare_cv_folds(
             dataset,
             n_splits=n_splits,
             transformers=transformers,
-            strategy="stratified_kfold",
+            strategy=strategy,
             random_state=random_state,
             ensure_claim_in_train=True,
         )
@@ -483,6 +514,7 @@ def cross_validate_frequency_with_oof(
     preds = np.full(dataset.size(), np.nan)
     fold_id = np.full(dataset.size(), -1, dtype=np.int64)
     fold_scores: list[float] = []
+    fold_weights: list[float] = []
     for k, (train_fold, val_fold, val_idx) in enumerate(fold_pairs):
         fitted_model = model.fit(train_fold)
         fold_preds = fitted_model.predict(val_fold)
@@ -490,11 +522,12 @@ def cross_validate_frequency_with_oof(
         fold_id[val_idx] = k
         y_obs = fitted_model._claim_counts(val_fold)
         fold_scores.append(float(_poisson_deviance(y_obs, fold_preds)))
+        fold_weights.append(float(val_fold.size()))
 
     assert np.all(np.isfinite(preds)) and np.all(fold_id >= 0), "every policy must be predicted exactly once"
     preds.setflags(write=False)
     fold_id.setflags(write=False)
-    return build_cv_report(fold_scores, strategy="stratified_kfold"), preds, fold_id
+    return build_cv_report(fold_scores, strategy=strategy, fold_weights=fold_weights), preds, fold_id
 
 def oof_deviance_by_year(dataset: PolicyDataset, oof_predictions: np.ndarray) -> dict[int, float]:
     """Calcule la déviance de Poisson moyenne hors pli par exercice `admi_risk_year`.

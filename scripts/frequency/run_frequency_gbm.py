@@ -2,8 +2,8 @@
 
 Pour chaque péril, une grille sur la profondeur d'interaction, la taille minimale des feuilles
 et la somme minimale des hessiennes est évaluée en validation croisée 5 plis sur toute la
-trajectoire du nombre d'arbres, avec mise en cache par point. Le modèle retenu applique la règle
-de parcimonie à une erreur-type appariée et produit les tables `gbm_<péril>_*.csv`, les figures
+trajectoire du nombre d'arbres, avec mise en cache par point. Le modèle retenu minimise la
+déviance moyenne de validation croisée et produit les tables `gbm_<péril>_*.csv`, les figures
 `fig_gbm_<péril>_*.png`, les prédictions `game_predictions_gbm_<péril>.csv` et `summary_gbm.csv`.
 """
 
@@ -60,11 +60,13 @@ from _common import (  # noqa: E402
 # BI étant beaucoup moins sinistré que MD, sa grille impose des arbres plus courts, des feuilles plus grandes et une régularisation plus forte.
 GRIDS: dict[str, dict[str, Any]] = {
     "md": {"depth": (1, 2, 3, 4), "min_leaf": (500, 1000, 2000), "min_hessian": (5.0, 15.0),
-           "reg_lambda": 10.0, "min_category_exposure": 1000.0, "trees": tuple(range(50, 3001, 50))},
-    "bi": {"depth": (1, 2, 3), "min_leaf": (1500, 3000, 5000), "min_hessian": (1.0, 2.5),
-           "reg_lambda": 20.0, "min_category_exposure": 2500.0, "trees": tuple(range(50, 2001, 50))},
+           "reg_lambda": 10.0, "min_category_exposure": 1000.0, "colsample": 0.75,
+           "trees": tuple(range(100, 3501, 100))},
+    "bi": {"depth": (1, 2, 3), "min_leaf": (750, 1500, 3000), "min_hessian": (1.0, 2.5),
+           "reg_lambda": 20.0, "min_category_exposure": 2500.0, "colsample": 1.0,
+           "trees": tuple(range(100, 2501, 100))},
 }
-LEARNING_RATE = 0.02
+LEARNING_RATE = 0.01
 BAG_FRACTION = 0.5
 COLSAMPLE = 0.75
 GEO_GRANULARITY = "province_region"
@@ -91,22 +93,24 @@ class RunOptions:
     reg_lambda: float
     min_category_exposure: float
     trees: tuple[int, ...]
+    colsample: float = COLSAMPLE
 
 def _gbm(s: Setting, n_trees: int, opt: RunOptions) -> GBMFrequencyModel:
     """Construit un modèle GBM de fréquence pour un réglage et un nombre d'arbres donnés."""
     return GBMFrequencyModel(
         PHASE, ML_FEATURES, n_estimators=n_trees, learning_rate=LEARNING_RATE, interaction_depth=s.depth,
-        min_child_samples=s.min_leaf, subsample=BAG_FRACTION, colsample_bytree=COLSAMPLE,
+        min_child_samples=s.min_leaf, subsample=BAG_FRACTION, colsample_bytree=opt.colsample,
         min_sum_hessian_in_leaf=s.min_hessian, reg_lambda=opt.reg_lambda, validation_fraction=None,
         monotone_constraints=dict(opt.monotone) or None, geo_granularity=GEO_GRANULARITY,
         min_category_exposure=opt.min_category_exposure, random_state=opt.seed, n_jobs=opt.threads,
         include_risk_year=True, backend=opt.backend,  # type: ignore[arg-type]
     )
 
-def _row(s: Setting, n_trees: int, fold_scores: tuple[float, ...]) -> dict:
+def _row(s: Setting, n_trees: int, report: Any) -> dict:
     """Formate une ligne de résultats de validation croisée pour un réglage et un nombre d'arbres."""
+    fold_scores = tuple(report.fold_scores)
     return {"interaction_depth": s.depth, "min_leaf": s.min_leaf, "min_hessian": s.min_hessian, "n_trees": n_trees,
-            "dev_cv": float(np.mean(fold_scores)), "dev_cv_sd": float(np.std(fold_scores, ddof=1)),
+            "dev_cv": float(report.mean_score), "dev_cv_sd": float(report.std_score),
             **{f"pli_{k + 1}": v for k, v in enumerate(fold_scores)}}
 
 def _evaluate_trajectory(s: Setting, data: PerilData, cache_dir: Path, opt: RunOptions) -> list[dict]:
@@ -129,11 +133,12 @@ def _evaluate_trajectory(s: Setting, data: PerilData, cache_dir: Path, opt: RunO
             for t in trees:
                 oofs[t][np.asarray(va_idx)] = preds[t]
                 scores[t].append(float(_poisson_deviance(y_va, preds[t])))
+        fold_weights = [len(va_idx) for _, _, va_idx in data.folds]
         for t in trees:
-            report = build_cv_report(scores[t])
+            report = build_cv_report(scores[t], fold_weights=fold_weights)
             save_cached_oof_cv(cache_dir, key, sigs[t], report, oofs[t], fids)
             hits[t] = (report, oofs[t], fids)
-    rows = [_row(s, t, tuple(hits[t][0].fold_scores)) for t in trees]  # type: ignore[index]
+    rows = [_row(s, t, hits[t][0]) for t in trees]  # type: ignore[index]
     best = min(rows, key=lambda r: r["dev_cv"])
     print(f"[{data.tag}] ID={s.depth}  feuilles>={s.min_leaf:5d}  hessienne>={s.min_hessian:4.1f}  "
           f"meilleur T={best['n_trees']:4d}  déviance 5-CV={best['dev_cv']:.6f}  ({time.time() - start:.0f} s)", flush=True)
@@ -199,11 +204,11 @@ def plot_grid(data: PerilData, grid: pd.DataFrame, best_min: pd.Series, best_1se
     for (ml, mh), sub in best_per.groupby(["min_leaf", "min_hessian"]):
         sub = sub.sort_values("interaction_depth")
         ax.plot(sub["interaction_depth"], sub["dev_cv"], marker="o", ms=4, lw=1.5, label=f"feuilles ≥ {ml}, sinistres attendus ≥ {mh:g}")
-    ax.scatter([best_min["interaction_depth"]], [best_min["dev_cv"]], marker="x", s=90, color="#222222", lw=2, zorder=6,
-               label=f"minimum 5-CV (T={int(best_min['n_trees'])})")
-    chosen = _curve(grid, _setting(best_1se))
-    ax.scatter([best_1se["interaction_depth"]], [chosen["dev_cv"].min()], s=150, facecolors="none", edgecolors="#222222", lw=2, zorder=5,
-               label=f"retenu, règle 1-ET (ID={int(best_1se['interaction_depth'])}, T={int(best_1se['n_trees'])})")
+    ax.scatter([best_min["interaction_depth"]], [best_min["dev_cv"]], s=150, facecolors="none", edgecolors="#222222", lw=2, zorder=6,
+               label=f"retenu, minimum 5-CV (ID={int(best_min['interaction_depth'])}, T={int(best_min['n_trees'])})")
+    se1_curve = _curve(grid, _setting(best_1se))
+    ax.scatter([best_1se["interaction_depth"]], [se1_curve["dev_cv"].min()], marker="x", s=80, color="#555555", lw=1.8, zorder=5,
+               label=f"règle 1-ET (ID={int(best_1se['interaction_depth'])}, T={int(best_1se['n_trees'])})")
     ax.set_xticks(sorted(grid["interaction_depth"].unique()))
     ax.set_xlabel("Profondeur d'interaction")
     ax.set_ylabel("Déviance moyenne 5-CV (meilleur T)")
@@ -214,29 +219,30 @@ def plot_grid(data: PerilData, grid: pd.DataFrame, best_min: pd.Series, best_1se
     fig.savefig(outdir / f"fig_gbm_{data.peril}_grid.png", dpi=150)
     plt.close(fig)
 
-def plot_path(data: PerilData, path_df: pd.DataFrame, t_min: int, t_1se: int, outdir: Path) -> None:
+def plot_path(data: PerilData, path_df: pd.DataFrame, t_star: int, t_1se: int, outdir: Path) -> None:
     """Trace la trajectoire de déviance en validation croisée et en apprentissage selon le nombre d'arbres.
 
     Args:
         data: Données du péril pour le titre et le nom de fichier.
         path_df: Table des déviances par nombre d'arbres.
-        t_min: Nombre d'arbres au minimum de déviance 5-CV.
-        t_1se: Nombre d'arbres retenu par la règle d'une erreur-type.
+        t_star: Nombre d'arbres retenu au minimum de déviance 5-CV.
+        t_1se: Nombre d'arbres correspondant à la règle d'une erreur-type.
         outdir: Répertoire où enregistrer la figure PNG.
     """
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 4.0))
-    ax1.plot(path_df["n_trees"], path_df["dev_cv_retenu"], color=BLUE, lw=2.0, label="réglage retenu")
-    if "dev_cv_minimum" in path_df and not np.allclose(path_df["dev_cv_minimum"], path_df["dev_cv_retenu"]):
-        ax1.plot(path_df["n_trees"], path_df["dev_cv_minimum"], color=GREY, lw=1.4, ls="--", label="réglage du minimum 5-CV")
-    ax1.axvline(t_min, color=GREY, lw=1.0, ls=":", label=f"minimum 5-CV (T = {t_min})")
-    ax1.axvline(t_1se, color=ORANGE, lw=1.4, label=f"retenu, règle 1-ET (T = {t_1se})")
+    ax1.plot(path_df["n_trees"], path_df["dev_cv_retenu"], color=BLUE, lw=2.0, label="réglage retenu (minimum 5-CV)")
+    if "dev_cv_1se" in path_df and not np.allclose(path_df["dev_cv_1se"], path_df["dev_cv_retenu"]):
+        ax1.plot(path_df["n_trees"], path_df["dev_cv_1se"], color=GREY, lw=1.4, ls="--", label="réglage 1-ET")
+    ax1.axvline(t_star, color=ORANGE, lw=1.4, label=f"retenu, minimum 5-CV (T = {t_star})")
+    if t_1se != t_star:
+        ax1.axvline(t_1se, color=GREY, lw=1.0, ls=":", label=f"règle 1-ET (T = {t_1se})")
     ax1.set_xlabel("Nombre d'arbres")
     ax1.set_ylabel("Déviance moyenne hors pli (5-CV)")
     ax1.set_title("(a) Validation croisée", loc="left", fontsize=10)
     _style(ax1)
     ax1.legend(fontsize=8, frameon=False)
     ax2.plot(path_df["n_trees"], path_df["train_mean_deviance"], color=BLUE, lw=2.0)
-    ax2.axvline(t_1se, color=ORANGE, lw=1.4)
+    ax2.axvline(t_star, color=ORANGE, lw=1.4)
     ax2.set_xlabel("Nombre d'arbres")
     ax2.set_ylabel("Déviance moyenne d'apprentissage")
     ax2.set_title("(b) Apprentissage sur tout train (réglage retenu)", loc="left", fontsize=10)
@@ -279,7 +285,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     cache_dir = resolve_oof_cache_dir(outdir)
     g = GRIDS[peril]
     opt = RunOptions(peril, args.seed, args.backend, args.threads, tuple(sorted(args.monotone.items())),
-                     float(g["reg_lambda"]), float(g["min_category_exposure"]), tuple(g["trees"]))
+                     float(g["reg_lambda"]), float(g["min_category_exposure"]), tuple(g["trees"]),
+                     float(g.get("colsample", COLSAMPLE)))
     settings = [Setting(d, m, h) for h in g["min_hessian"] for m in g["min_leaf"] for d in g["depth"]]
     results = Parallel(n_jobs=args.jobs)(delayed(_evaluate_trajectory)(s, data, cache_dir, opt) for s in settings)
     grid = pd.DataFrame([r for rows in results for r in rows]).sort_values(["interaction_depth", "min_leaf", "min_hessian", "n_trees"]).reset_index(drop=True)
@@ -289,7 +296,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
           + grid.loc[grid.groupby(["interaction_depth", "min_leaf", "min_hessian"])["dev_cv"].idxmin()]
           .to_string(index=False, float_format=lambda v: f"{v:.5g}"), flush=True)
 
-    chosen, t_star = _setting(best_1se), int(best_1se["n_trees"])
+    chosen, t_star = _setting(best_min), int(best_min["n_trees"])
     model = _gbm(chosen, t_star, opt)
     cv, oof, _ = cross_validate(model, data, cache_dir, cache_key("GBM", peril), ignore_hyperparams=IGNORED_HYPERPARAMS)
     glm, glm_cv = glm_benchmark(data, outdir)
@@ -300,7 +307,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
 
     path_df = pd.DataFrame({"n_trees": list(g["trees"])})
     path_df["dev_cv_retenu"] = _curve(grid, chosen)["dev_cv"].to_numpy()
-    path_df["dev_cv_minimum"] = _curve(grid, _setting(best_min))["dev_cv"].to_numpy()
+    path_df["dev_cv_minimum"] = path_df["dev_cv_retenu"]
+    path_df["dev_cv_1se"] = _curve(grid, _setting(best_1se))["dev_cv"].to_numpy()
     path_df["train_mean_deviance"] = [float(trajectory[t]._backend["train_mean_deviance"]) for t in g["trees"]]
     save_table(outdir, f"gbm_{peril}_path", path_df)
 
@@ -309,7 +317,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
 
     write_game_predictions(gbm, data, outdir, "gbm")
     plot_grid(data, grid, best_min, best_1se, outdir)
-    plot_path(data, path_df, int(best_min["n_trees"]), t_star, outdir)
+    plot_path(data, path_df, t_star, int(best_1se["n_trees"]), outdir)
     plot_influence(data, influence, outdir)
     plot_partial_dependence(gbm, glm, data, outdir / f"fig_gbm_{peril}_partial_dependence.png", "GBM")
 
@@ -321,21 +329,26 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
         "n_trees": t_star,
         "learning_rate": LEARNING_RATE,
         "subsample": BAG_FRACTION,
-        "colsample_bytree": COLSAMPLE,
+        "colsample_bytree": opt.colsample,
         "reg_lambda": g["reg_lambda"],
         "min_category_exposure": g["min_category_exposure"],
         "geo_granularity": GEO_GRANULARITY,
         "monotone_constraints": json.dumps(dict(opt.monotone), sort_keys=True),
-        "selection": "1-ET",
+        "selection": "min-CV",
         "min_cv_interaction_depth": int(best_min["interaction_depth"]),
         "min_cv_min_leaf": int(best_min["min_leaf"]),
         "min_cv_min_hessian": float(best_min["min_hessian"]),
         "min_cv_n_trees": int(best_min["n_trees"]),
         "min_cv_dev_cv": float(best_min["dev_cv"]),
+        "se1_interaction_depth": int(best_1se["interaction_depth"]),
+        "se1_min_leaf": int(best_1se["min_leaf"]),
+        "se1_min_hessian": float(best_1se["min_hessian"]),
+        "se1_n_trees": int(best_1se["n_trees"]),
+        "se1_dev_cv": float(best_1se["dev_cv"]),
         "train_mean_deviance": float(gbm._backend["train_mean_deviance"]),
     }
-    print(f"[{data.tag}] GBM retenu (1-ET) : ID={chosen.depth}, feuilles>={chosen.min_leaf}, sinistres attendus>={chosen.min_hessian:g}, "
-          f"T={t_star} ; minimum 5-CV : ID={int(best_min['interaction_depth'])}, T={int(best_min['n_trees'])} ; "
+    print(f"[{data.tag}] GBM retenu (minimum 5-CV) : ID={chosen.depth}, feuilles>={chosen.min_leaf}, sinistres attendus>={chosen.min_hessian:g}, "
+          f"T={t_star} ; règle 1-ET : ID={int(best_1se['interaction_depth'])}, T={int(best_1se['n_trees'])} ; "
           f"terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 

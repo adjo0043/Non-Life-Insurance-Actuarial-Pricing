@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Sequence
 from typing import Any, Final, Optional
 
 import numpy as np
-import pandas as pd
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 
@@ -194,46 +192,58 @@ class TreeFeatureMixin:
         """Renvoie le volume de chaque police (exposition multipliée par le modèle de base)."""
         return np.exp(np.asarray(self._total_log_offset(dataset), dtype=np.float64))
 
-    def partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, *, max_rows: int = 20000, random_state: int = 0) -> pd.DataFrame:
-        """Calcule la dépendance partielle de la fréquence annuelle à une variable.
-
-        Args:
-            dataset: Polices sur lesquelles on moyenne les autres variables.
-            feature: Variable étudiée.
-            grid: Valeurs ou modalités à évaluer ; toutes les valeurs observées par défaut (hors
-                sentinelle de valeur manquante structurelle, désignée par `NaN`).
-            max_rows: Nombre maximal de polices tirées pour la moyenne.
-            random_state: Graine du tirage des polices.
-
-        Returns:
-            Tableau contenant les colonnes `value` et `annual_frequency`.
-
-        Raises:
-            UnfittedModelError: Si le modèle n'est pas ajusté.
-            KeyError: Si la variable n'est pas utilisée par le modèle.
-        """
-        be = self._require_fitted()
-        if feature not in be["columns"]:
-            raise KeyError(f"unknown feature {feature!r}; available: {list(be['columns'])}")
-        j = be["columns"].index(feature)
-        x = self._encode(dataset, be, fitting=False)
-        if x.shape[0] > max_rows:
-            x = x[np.random.default_rng(random_state).choice(x.shape[0], size=max_rows, replace=False)]
-        code = be["category_codes"].get(feature)
-        structural = feature in STRUCTURAL_MISSING
-        if grid is None:
-            if code is not None:
-                grid = sorted(code)
+    def _base_log_for_grid(
+        self,
+        sample_ds: PolicyDataset,
+        feature: str,
+        value: Any,
+        *,
+        cached_base_log: Optional[np.ndarray],
+        geo_rep: Optional[dict[str, int]],
+    ) -> np.ndarray:
+        """Évalue l'offset logarithmique du modèle de base pour une valeur de grille de `feature`."""
+        if cached_base_log is not None:
+            return cached_base_log
+        if feature == YEAR_COLUMN:
+            ds_v = sample_ds.with_risk_year(int(value))
+        elif feature in ("geo_region", "geo_province") and geo_rep is not None:
+            rep_pc = geo_rep.get(level_label(value))
+            if rep_pc is None:
+                return np.asarray(self._base_log_offset(sample_ds), dtype=np.float64)
+            ds_v = sample_ds._with_col_overrides({"geo_postcode_2digits": np.full(sample_ds.size(), rep_pc, dtype=np.int64)})
+        else:
+            raw_arr = sample_ds.column_array(feature)
+            if raw_arr.dtype.kind == "U":
+                fill_arr = np.full(sample_ds.size(), level_label(value), dtype=raw_arr.dtype)
+            elif feature == "driv_y_add_flg":
+                lbl = level_label(value)
+                v_num = np.nan if lbl == _MISSING_LEVEL else float(lbl)
+                fill_arr = np.full(sample_ds.size(), v_num, dtype=np.float64)
             else:
-                observed = np.unique(x[:, j])
-                grid = (observed[observed != MISSING_SENTINEL] if structural else observed).tolist()
-        rows = []
-        for value in grid:
-            xg = x.copy()
-            if code is not None:
-                xg[:, j] = code.get(level_label(value), be["category_defaults"][feature])
-            else:
-                v = float(value)
-                xg[:, j] = MISSING_SENTINEL if structural and not math.isfinite(v) else v
-            rows.append({"value": value, "annual_frequency": float(self._unit_frequency(xg).mean())})
-        return pd.DataFrame(rows)
+                fill_arr = np.full(sample_ds.size(), float(value), dtype=np.float64)
+            ds_v = sample_ds._with_col_overrides({feature: fill_arr})
+        return np.asarray(self._base_log_offset(ds_v), dtype=np.float64)
+
+    def _prepare_pdp_base(
+        self,
+        sample_ds: PolicyDataset,
+        feature: str,
+    ) -> tuple[bool, Optional[np.ndarray], Optional[dict[str, int]]]:
+        """Prépare le calcul de l'offset du modèle de base pour la dépendance partielle."""
+        if self._base_model is None:
+            return False, None, None
+        base_feats = set(self._base_model.features)
+        geo_rep: Optional[dict[str, int]] = None
+        if feature in ("geo_region", "geo_province") and "geo_postcode_2digits" in base_feats:
+            from actuarial_pricing.modeling.frequency.glm import _province, _region
+
+            fn = _region if feature == "geo_region" else _province
+            pcs = np.unique(sample_ds.column_array("geo_postcode_2digits")).astype(np.int64)
+            geo_rep = {}
+            for pc, lbl in zip(pcs.tolist(), fn(pcs).tolist()):
+                geo_rep.setdefault(str(lbl), int(pc))
+            return True, None, geo_rep
+        affects_base = (feature in base_feats) or (feature == YEAR_COLUMN and self._base_model.include_risk_year)
+        if affects_base:
+            return True, None, None
+        return True, np.asarray(self._base_log_offset(sample_ds), dtype=np.float64), None

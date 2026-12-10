@@ -70,15 +70,19 @@ COMPLEXITY_RANK: dict[str, int] = {
     "Composite_GPD": 4,
 }
 
-def _read_gam_lambda(root: Path, peril: str) -> float:
-    """Lit le paramètre de lissage du GAM retenu pour `peril`, avec repli par défaut."""
+def _read_gam_config(root: Path, peril: str) -> tuple[str, float, float]:
+    """Lit la configuration GAM retenue (`smoothing_method`, `gamma_gcv`, `smoothing_lambda`)."""
     path = root / "severite_gam" / "summary_sev_gam.csv"
     if path.exists():
         df = pd.read_csv(path, sep=";", encoding="utf-8")
         sub = df[df["peril"].astype(str).str.lower() == peril.lower()]
-        if not sub.empty and "smoothing_lambda" in sub.columns:
-            return float(sub.iloc[0]["smoothing_lambda"])
-    return 10.0 if peril == "md" else 50.0
+        if not sub.empty:
+            row = sub.iloc[0]
+            method = str(row["smoothing_method"]) if "smoothing_method" in sub.columns and pd.notna(row["smoothing_method"]) else "gcv"
+            gamma_gcv = float(row["gamma_gcv"]) if "gamma_gcv" in sub.columns and pd.notna(row["gamma_gcv"]) else 1.5
+            lam = float(row["smoothing_lambda"]) if "smoothing_lambda" in sub.columns and pd.notna(row["smoothing_lambda"]) else 10.0
+            return method, gamma_gcv, lam
+    return "gcv", 1.5, 10.0
 
 def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, SeverityModel]:
     """Construit le dictionnaire des modèles de sévérité candidats pour un péril.
@@ -98,15 +102,13 @@ def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, Sev
     min_clm = float(hp.get("min_level_claims", 15.0 if peril == "md" else 10.0))
     forms = dict(hp.get("continuous_forms", {}))
 
-    core_num = ("driv_m_age", "veh_value") if peril == "md" else ("driv_m_age",)
-    gam_feats = tuple(f for f in dict.fromkeys([*glm.features, *core_num]) if f != "veh_years_claim_free")
-    smooth_terms = tuple(f for f in gam_feats if f in NUMERIC_FEATURES)
-    lam = _read_gam_lambda(root, peril)
+    extra_smooth = () if any(f in NUMERIC_FEATURES for f in glm.features) else ("driv_m_age",)
+    sm_method, gamma_gcv, lam = _read_gam_config(root, peril)
 
     models: dict[str, SeverityModel] = {
         "Baseline": BaselineMeanSeverityModel(PHASE),
         "Baseline_Annuel": GammaGLMSeverityModel(
-            PHASE, ("veh_type",), alpha=alpha, min_level_claims=1e9, include_risk_year=True
+            PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True
         ),
         "GLM": glm,
         "GLM_LogNormal": GammaGLMSeverityModel(
@@ -117,18 +119,16 @@ def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, Sev
             geo_granularity=geo_gran,  # type: ignore[arg-type]
             min_level_claims=min_clm,
             continuous_forms=forms,
-            include_risk_year=True,
+            include_risk_year=glm.include_risk_year,
         ),
-        "GAM": GAMSeverityModel(
-            PHASE,
-            gam_feats,
-            spline_terms=smooth_terms,
+        "GAM": GAMSeverityModel.from_glm(
+            glm,
             n_splines=7 if peril == "md" else 5,
             spline_order=3,
+            gamma_gcv=gamma_gcv,
+            smoothing_method=sm_method,  # type: ignore[arg-type]
             smoothing_lambda=lam,
-            geo_granularity=geo_gran,  # type: ignore[arg-type]
-            min_level_claims=min_clm,
-            include_risk_year=True,
+            extra_smooth_features=extra_smooth,
         ),
     }
     if peril == "md":
@@ -225,9 +225,20 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     null_sum = float(null_totals.sum())
 
     evals: dict[str, tuple[Any, np.ndarray, np.ndarray]] = {}
+    fitted_by_model: dict[str, SeverityModel] = {}
+    edf_by_model: dict[str, float] = {}
     for name, m in models.items():
         cv, oof, _, totals = cross_validate_severity(m, data)
         evals[name] = (cv, oof, totals)
+        fit_m = m.fit(data.prepared)
+        fitted_by_model[name] = fit_m
+        if name == "Baseline":
+            edf_by_model[name] = 1.0
+        elif name == "Composite_GPD":
+            edf_by_model[name] = float(edf_by_model.get("GLM", 1.0)) + 2.0
+        else:
+            diag = fit_m.diagnostics_summary() if hasattr(fit_m, "diagnostics_summary") else {}
+            edf_by_model[name] = float(diag.get("edf_total", diag.get("n_params", 1.0)))
 
     glm_totals = evals["GLM"][2]
     best_name = min(evals, key=lambda n: float(evals[n][2].sum()))
@@ -241,6 +252,7 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
         row, cal = assess_severity(name, cv, oof, totals, data, glm_totals, null_total_dev=null_sum)
         vs_best = paired_fold_comparison(totals, best_totals, min_tolerance=0.5, n_std_errors=1.0)
         within = bool(vs_best.delta <= vs_best.tolerance)
+        row["edf"] = float(edf_by_model[name])
         row["meilleur_cv"] = best_name
         row["dans_1_et_meilleur"] = within
         if within:
@@ -248,17 +260,21 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
         rows.append(row)
         calibrations[name] = cal
 
-    # Règle 1-ET : retient le modèle le plus parcimonieux à moins de 1 ET du meilleur. La constante
-    # est écartée en MD (effet exercice marqué), mais admise en BI où le faible effectif ne révèle
-    # pas d'effet exercice significatif (test de Kruskal-Wallis non significatif).
+    # Règle 1-ET : retient le modèle le plus parcimonieux (en degrés de liberté effectifs puis
+    # complexité structurelle) à moins de 1 ET du meilleur, en écartant tout candidat qui dégrade
+    # la constante hors pli dès qu'un candidat éligible fait au moins aussi bien.
     non_trivial = [n for n in eligible_1se if n != "Baseline" or peril == "bi"] or eligible_1se
-    chosen_1se = min(non_trivial, key=lambda n: (COMPLEXITY_RANK.get(n, 99), float(evals[n][2].sum())))
+    not_worse_than_null = [n for n in non_trivial if float(evals[n][2].sum()) <= null_sum + 1e-9]
+    pool_1se = not_worse_than_null or non_trivial
+    chosen_1se = min(
+        pool_1se,
+        key=lambda n: (round(edf_by_model[n], 1), COMPLEXITY_RANK.get(n, 99), float(evals[n][2].sum())),
+    )
     for r in rows:
         r["retenu_1se"] = r["modele"] == chosen_1se
 
-    if "Composite_GPD" in models:
-        fitted_comp = models["Composite_GPD"].fit(data.prepared)
-        write_game_severity_predictions(fitted_comp, data, outdir, "composite_gpd")
+    if "Composite_GPD" in fitted_by_model:
+        write_game_severity_predictions(fitted_by_model["Composite_GPD"], data, outdir, "composite_gpd")
 
     choice_payload = {
         "peril": peril,

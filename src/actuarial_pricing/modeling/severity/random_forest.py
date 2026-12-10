@@ -14,7 +14,7 @@ from actuarial_pricing.modeling.base import ActuarialModel, SeverityModel
 
 __all__ = ["RandomForestSeverityModel"]
 
-_RF_CRITERIA: Final[frozenset[str]] = frozenset({"poisson", "squared_error"})
+_RF_CRITERIA: Final[frozenset[str]] = frozenset({"gamma", "poisson", "squared_error"})
 
 def _is_int(x: object, minimum: int = 0) -> bool:
     """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
@@ -57,7 +57,7 @@ class RandomForestSeverityModel(SeverityModel):
             min_samples_leaf: Nombre minimal d'observations par feuille (>= 1).
             max_features: Proportion de variables considérées à chaque coupure dans (0.0, 1.0].
             bootstrap: Active le ré-échantillonnage bootstrap si True.
-            criterion: Critère de coupure (`"squared_error"` ou `"poisson"`).
+            criterion: Critère de coupure (`"gamma"`, `"squared_error"` ou `"poisson"`).
             random_state: Graine aléatoire (>= 0 ou None).
             include_risk_year: Inclut `admi_risk_year` comme contrôle temporel si True.
             reference_prediction_year: Année de référence utilisée en prédiction sur `game`.
@@ -90,11 +90,11 @@ class RandomForestSeverityModel(SeverityModel):
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Ajuste la forêt aléatoire sur les polices sinistrées (`claim_number >= 1`) pondérées par `claim_number`."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        raise NotImplementedError("Modèle réservé hors périmètre d'exécution actuel.")
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le coût moyen par sinistre pour chaque police."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        raise NotImplementedError("Modèle réservé hors périmètre d'exécution actuel.")
 
     def _rep_ok(self) -> bool:
         """Vérifie la validité des hyperparamètres de la forêt aléatoire."""

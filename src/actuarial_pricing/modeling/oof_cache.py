@@ -58,7 +58,7 @@ def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
     h = hashlib.sha256()
     h.update(f"n={dataset.size()};".encode("utf-8"))
     h.update(np.ascontiguousarray(dataset.column_array("id"), dtype=np.int64).tobytes())
-    for col in ("claim_number", "admi_risk_exposure", "admi_risk_year"):
+    for col in ("claim_number", "claim_amount", "admi_risk_exposure", "admi_risk_year"):
         h.update(np.ascontiguousarray(dataset.column_array(col)).tobytes())
     available = set(PolicyDataset.available_columns())
     for col in columns:
@@ -206,6 +206,8 @@ def save_cached_oof_cv(
     arrays: dict[str, np.ndarray] = {
         "fold_scores": np.asarray(cv_report.fold_scores, dtype=np.float64),
     }
+    if cv_report.fold_weights is not None:
+        arrays["fold_weights"] = np.asarray(cv_report.fold_weights, dtype=np.float64)
     if has_oof:
         arrays["oof_predictions"] = np.asarray(oof_predictions, dtype=np.float64)
         arrays["fold_ids"] = np.asarray(fold_ids, dtype=np.int64)
@@ -253,7 +255,16 @@ def load_cached_oof_cv(
             return None
         with np.load(data_path, allow_pickle=False) as z:
             fold_scores = tuple(float(s) for s in z["fold_scores"].tolist())
-            report = build_cv_report(fold_scores, strategy=str(meta.get("strategy", "stratified_kfold")))
+            fold_weights = (
+                tuple(float(w) for w in z["fold_weights"].tolist())
+                if "fold_weights" in z.files
+                else None
+            )
+            report = build_cv_report(
+                fold_scores,
+                strategy=str(meta.get("strategy", "stratified_kfold")),
+                fold_weights=fold_weights,
+            )
             oof: Optional[np.ndarray] = None
             fids: Optional[np.ndarray] = None
             if has_oof:

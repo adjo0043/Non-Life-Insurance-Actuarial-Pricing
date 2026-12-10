@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Callable, ClassVar, Final, Optional, Self, TypeVar
+from typing import Any, Callable, ClassVar, Final, Literal, Optional, Self, TypeVar
 
 import numpy as np
 import pandas as pd
@@ -15,17 +15,20 @@ from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import CATEGORICAL_FEATURES, PHASE_FEATURES, ActuarialModel, FrequencyModel, cumulative_phase_features
 from actuarial_pricing.modeling.frequency._tree_features import (
+    STRUCTURAL_MISSING,
     YEAR_COLUMN,
+    _MISSING_LEVEL,
     _PoissonDevianceScorer,
     category_labels,
+    level_label,
     mean_poisson_deviance,
 )
+from actuarial_pricing.modeling.frequency.glm import _province, _region
 
 _T = TypeVar("_T")
 
 __all__ = [
     "PoissonNeuralNetworkFrequencyModel",
-    "NeuralNetworkFrequencyModel",
     "NeuralNetFrequencyModel",
 ]
 
@@ -33,10 +36,24 @@ _ACTIVATIONS: Final[tuple[str, ...]] = ("tanh", "sigmoid")
 _SCALINGS: Final[tuple[str, ...]] = ("standard", "symmetric", "minmax")
 _OPTIMIZERS: Final[tuple[str, ...]] = ("adam", "momentum")
 _OUTPUT_INITS: Final[tuple[str, ...]] = ("random", "zero")
+_GEO_SOURCE: Final[str] = "geo_postcode_2digits"
+_GEO_REGION: Final[str] = "geo_region"
+_GEO_PROVINCE: Final[str] = "geo_province"
+_GEO_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "region": (_GEO_REGION,),
+        "province_region": (_GEO_REGION, _GEO_PROVINCE),
+        "all": (_GEO_REGION, _GEO_PROVINCE, _GEO_SOURCE),
+        "raw": (_GEO_SOURCE,),
+    }
+)
+_DERIVED_CATEGORICAL: Final[frozenset[str]] = frozenset({_GEO_REGION, _GEO_PROVINCE})
 _RARE_LEVEL: Final[str] = "_RARE_OR_UNSEEN_"
 _ADAM_BETA1: Final[float] = 0.9
 _ADAM_BETA2: Final[float] = 0.999
 _ADAM_EPS: Final[float] = 1e-8
+
+GeoGranularity = Literal["region", "province_region", "all", "raw"]
 
 def _is_int(x: object, minimum: int) -> bool:
     """Renvoie `True` si `x` est un entier supérieur ou égal à `minimum` (hors booléen)."""
@@ -156,6 +173,8 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         l2_penalty: Pénalité L2 sur les poids, hors biais (>= 0).
         validation_fraction: Part des polices réservée à la validation dans (0, 1), ou `None` pour entraîner sur tout l'échantillon pendant `max_epochs` époques.
         n_networks: Nombre de réseaux moyennés (>= 1).
+        geo_granularity: Granularité géographique exposée en entrée : `"region"` (défaut),
+            `"province_region"`, `"all"` (région, province et code postal) ou `"raw"` (code postal seul).
         min_category_exposure: Exposition minimale d'une modalité conservée séparément (>= 0).
         random_state: Graine aléatoire (>= 0 ou `None`).
         include_risk_year: Si `True`, inclut l'exercice comme variable explicative.
@@ -188,6 +207,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         l2_penalty: float = 0.0,
         validation_fraction: Optional[float] = 0.15,
         n_networks: int = 1,
+        geo_granularity: GeoGranularity = "region",
         min_category_exposure: float = 500.0,
         random_state: Optional[int] = None,
         include_risk_year: bool = True,
@@ -211,12 +231,18 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         self._l2_penalty = l2_penalty
         self._validation_fraction = validation_fraction
         self._n_networks = n_networks
+        self._geo_granularity = geo_granularity
         self._min_category_exposure = min_category_exposure
         self._random_state = random_state
         self._output_init = output_init
         self._backend = None
         if not self._rep_ok():
             raise ValueError(f"invalid hyperparameters for {type(self).__name__}")
+
+    @property
+    def geo_granularity(self) -> str:
+        """Granularité géographique exposée aux couches d'entrée."""
+        return self._geo_granularity
 
     def _hyperparameters(self) -> Mapping[str, Any]:
         """Renvoie les hyperparamètres du réseau."""
@@ -233,6 +259,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             "l2_penalty": self._l2_penalty,
             "validation_fraction": self._validation_fraction,
             "n_networks": self._n_networks,
+            "geo_granularity": self._geo_granularity,
             "min_category_exposure": self._min_category_exposure,
             "random_state": self._random_state,
             "output_init": self._output_init,
@@ -249,19 +276,32 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return np.exp(np.asarray(self._total_log_offset(dataset), dtype=np.float64))
 
     def _columns(self, dataset: PolicyDataset) -> tuple[str, ...]:
-        """Renvoie les colonnes utilisées, l'exercice en dernier s'il est retenu."""
-        columns = [f for f in self._features if f != YEAR_COLUMN]
+        """Renvoie les colonnes utilisées avec la géographie dérivée, l'exercice en dernier s'il est retenu."""
+        columns: list[str] = []
+        for f in self._features:
+            if f == YEAR_COLUMN:
+                continue
+            columns.extend(_GEO_COLUMNS[self._geo_granularity] if f == _GEO_SOURCE else (f,))
         if (self._include_risk_year or YEAR_COLUMN in self._features) and np.unique(dataset.column_array(YEAR_COLUMN)).size > 1:
             columns.append(YEAR_COLUMN)
-        return tuple(columns)
+        return tuple(dict.fromkeys(columns))
 
     def _raw_values(self, dataset: PolicyDataset, columns: Sequence[str], *, fitting: bool) -> dict[str, np.ndarray]:
-        """Lit les colonnes brutes : modalités textuelles pour les catégorielles et l'exercice, réels sinon."""
+        """Lit les colonnes brutes : modalités textuelles pour les catégorielles, la géographie dérivée et l'exercice, réels sinon."""
         raw: dict[str, np.ndarray] = {}
         for col in columns:
             if col == YEAR_COLUMN:
                 uniq_y, inv = np.unique(self._effective_risk_years(dataset, fitting=fitting), return_inverse=True)
                 raw[col] = np.array([str(int(v)) for v in uniq_y.tolist()], dtype=object)[inv]
+            elif col in _DERIVED_CATEGORICAL:
+                arr = np.asarray(dataset.column_array(_GEO_SOURCE), dtype=np.float64)
+                uniq_p, inv_p = np.unique(arr, return_inverse=True)
+                labels = np.full(uniq_p.shape, _MISSING_LEVEL, dtype=object)
+                ok = np.isfinite(uniq_p)
+                if bool(ok.any()):
+                    fn = _region if col == _GEO_REGION else _province
+                    labels[ok] = fn(uniq_p[ok].astype(np.int64))
+                raw[col] = np.array([str(v) for v in labels.tolist()], dtype=object)[inv_p.reshape(-1)]
             elif col in CATEGORICAL_FEATURES:
                 raw[col] = category_labels(dataset, col)
             else:
@@ -270,7 +310,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
 
     def _learn_schema(self, raw: Mapping[str, np.ndarray], columns: Sequence[str], exposures: np.ndarray) -> dict[str, Any]:
         """Fige les paramètres de normalisation des variables continues et les modalités des variables catégorielles."""
-        scaling: dict[str, tuple[float, float, float, str]] = {}
+        scaling: dict[str, tuple[float, float, float, str, bool]] = {}
         levels: dict[str, tuple[str, ...]] = {}
         references: dict[str, str] = {}
         names: list[str] = []
@@ -295,17 +335,18 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             else:
                 finite = values[np.isfinite(values)]
                 med = float(np.median(finite)) if finite.size else 0.0
+                gated = col in STRUCTURAL_MISSING
                 if not finite.size or bool(np.all((finite == 0.0) | (finite == 1.0))):
                     # Les indicatrices binaires (0/1) restent codées en {0, 1} comme les modalités catégorielles.
-                    scaling[col] = (med, 0.0, 1.0, "binary")
+                    scaling[col] = (med, 0.0, 1.0, "binary", gated)
                 elif self._numeric_scaling == "standard":
                     center = float(finite.mean())
                     std = float(finite.std())
-                    scaling[col] = (med, center, std if std > 1e-12 else 1.0, "standard")
+                    scaling[col] = (med, center, std if std > 1e-12 else 1.0, "standard", gated)
                 else:
                     lo, hi = float(finite.min()), float(finite.max())
                     span = hi - lo if hi > lo else 1.0
-                    scaling[col] = (med, lo, span, self._numeric_scaling)
+                    scaling[col] = (med, lo, span, self._numeric_scaling, gated)
                 names.append(col)
         return {"columns": tuple(columns), "scaling": MappingProxyType(scaling), "levels": MappingProxyType(levels), "references": MappingProxyType(references), "input_names": tuple(names)}
 
@@ -340,7 +381,9 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
                 sc = schema["scaling"][col]
                 med, loc, scale = sc[0], sc[1], sc[2]
                 mode = sc[3] if len(sc) > 3 else "minmax"
-                filled = np.where(np.isfinite(values), values, med)
+                gated = bool(sc[4]) if len(sc) > 4 else False
+                finite_mask = np.isfinite(values)
+                filled = np.where(finite_mask, values, med)
                 if mode == "binary":
                     col_vec = np.clip(filled, 0.0, 1.0)
                 elif mode == "standard":
@@ -351,6 +394,8 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
                     # Compatible avec l'ancien format à 3 éléments (med, lo, hi).
                     denom = (scale - loc) if len(sc) == 3 else scale
                     col_vec = np.clip((filled - loc) / denom, -0.5, 1.5)
+                if gated:
+                    col_vec = np.where(finite_mask, col_vec, 0.0)
                 blocks.append(col_vec[:, None])
         return np.hstack(blocks)
 
@@ -378,20 +423,28 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         volumes: np.ndarray,
         y: np.ndarray,
         x: np.ndarray,
+        *,
+        fit_mask: Optional[np.ndarray] = None,
     ) -> dict[str, Any]:
         """Assemble les résultats d'un ensemble de réseaux ajustés."""
         backend: dict[str, Any] = {**schema, "activation": self._activation, "networks": networks, "traces": traces}
-        mu_raw = volumes * np.mean([np.exp(np.clip(_forward(ws, x, self._activation)[0], -30.0, 30.0)) for ws in networks], axis=0)
-        backend["balance_factor"] = float(y.sum() / mu_raw.sum())
+        yf = y if fit_mask is None else y[fit_mask]
+        vf = volumes if fit_mask is None else volumes[fit_mask]
+        xf = x if fit_mask is None else x[fit_mask]
+        mu_raw = vf * np.mean([np.exp(np.clip(_forward(ws, xf, self._activation)[0], -30.0, 30.0)) for ws in networks], axis=0)
+        backend["balance_factor"] = float(yf.sum() / mu_raw.sum())
         mu = np.maximum(backend["balance_factor"] * mu_raw, 1e-12)
-        n, m = int(y.size), int(sum(w.size + b.size for w, b in networks[0]))
-        loglik = float(np.sum(y * np.log(mu) - mu - scipy.special.gammaln(y + 1.0)))
-        backend["train_mean_deviance"] = mean_poisson_deviance(y, mu)
+        n = int(yf.size)
+        m = int(sum(w.size + b.size for w, b in networks[0]))
+        n_total_params = len(networks) * m + 1
+        loglik = float(np.sum(yf * np.log(mu) - mu - scipy.special.gammaln(yf + 1.0)))
+        backend["train_mean_deviance"] = mean_poisson_deviance(yf, mu)
         backend["train_deviance"] = float(n * backend["train_mean_deviance"])
         backend["log_likelihood"] = loglik
-        backend["aic"] = float(2.0 * m - 2.0 * loglik)
-        backend["bic"] = float(math.log(max(n, 1)) * m - 2.0 * loglik)
+        backend["aic"] = float(2.0 * n_total_params - 2.0 * loglik)
+        backend["bic"] = float(math.log(max(n, 1)) * n_total_params - 2.0 * loglik)
         backend["n_weights"] = m
+        backend["n_total_params"] = n_total_params
         return backend
 
     def _run_training(
@@ -402,10 +455,12 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         rng: np.random.Generator,
         *,
         checkpoints: Optional[frozenset[int]] = None,
+        held: Optional[np.ndarray] = None,
     ) -> Any:
         """Exécute la descente de gradient pour un réseau et collecte optionnellement des points d'époque."""
-        held = np.zeros(y.size, dtype=bool) if self._validation_fraction is None else _stratified_holdout(y, self._validation_fraction, rng)
-        xf, yf, lf = (x, y, log_v) if self._validation_fraction is None else (x[~held], y[~held], log_v[~held])
+        if held is None:
+            held = np.zeros(y.size, dtype=bool) if self._validation_fraction is None else _stratified_holdout(y, self._validation_fraction, rng)
+        xf, yf, lf = (x, y, log_v) if not bool(held.any()) else (x[~held], y[~held], log_v[~held])
         xv, yv, lv = x[held], y[held], log_v[held]
         weights = _init_weights(x.shape[1], self._hidden_layers, math.log(yf.sum() / np.exp(lf).sum()), rng)
         if self._output_init == "zero":
@@ -459,9 +514,17 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         trace = _freeze_array(path)
         return frozen_best, {"best_epoch": best_epoch, "validation_mean_deviance": best_dev if yv.size else math.nan, "validation_path": trace, "uses_holdout": bool(yv.size)}
 
-    def _train_one(self, x: np.ndarray, y: np.ndarray, log_v: np.ndarray, rng: np.random.Generator) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
+    def _train_one(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        log_v: np.ndarray,
+        rng: np.random.Generator,
+        *,
+        held: Optional[np.ndarray] = None,
+    ) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict[str, Any]]:
         """Ajuste un réseau avec arrêt anticipé et renvoie les meilleurs poids ainsi que la trajectoire."""
-        return self._run_training(x, y, log_v, rng, checkpoints=None)
+        return self._run_training(x, y, log_v, rng, checkpoints=None, held=held)
 
     def _network_mean(self, x: np.ndarray) -> np.ndarray:
         """Renvoie la moyenne des fréquences annuelles des réseaux, avant équilibrage."""
@@ -469,14 +532,34 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         return np.mean([np.exp(np.clip(_forward(ws, x, be["activation"])[0], -30.0, 30.0)) for ws in be["networks"]], axis=0)
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste le ou les réseaux sur toutes les polices d'entraînement."""
-        y, volumes, log_v, schema, x = self._prepare_fit_arrays(prepared_dataset)
+        """Ajuste le ou les réseaux sur les polices d'entraînement."""
+        y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
+        if float(y.sum()) <= 0.0:
+            raise ValueError("no claim in the training sample: cannot fit PoissonNeuralNetworkFrequencyModel")
+        volumes = self._volume(prepared_dataset)
+        columns = self._columns(prepared_dataset)
+        raw = self._raw_values(prepared_dataset, columns, fitting=True)
+        exposures = np.asarray(self._exposure(prepared_dataset), dtype=np.float64)
         rng = np.random.default_rng(self._random_state)
+        if self._validation_fraction is None:
+            held = np.zeros(y.size, dtype=bool)
+            schema = self._learn_schema(raw, columns, exposures)
+        else:
+            held = _stratified_holdout(y, self._validation_fraction, rng)
+            fit_rows = np.flatnonzero(~held)
+            fit_raw = {col: arr[fit_rows] for col, arr in raw.items()}
+            schema = self._learn_schema(fit_raw, columns, exposures[fit_rows])
+        x = self._design(raw, schema)
+        log_v = np.log(volumes)
+        x.flags.writeable = False
+        y.flags.writeable = False
+        log_v.flags.writeable = False
         child_seeds = [int(rng.integers(0, 2**31 - 1)) for _ in range(self._n_networks)]
-        results = _run_parallel_networks(lambda s: self._train_one(x, y, log_v, np.random.default_rng(s)), child_seeds)
+        results = _run_parallel_networks(lambda s: self._train_one(x, y, log_v, np.random.default_rng(s), held=held), child_seeds)
         networks = tuple(tuple(ws) for ws, _ in results)
         traces = tuple(MappingProxyType(trace) for _, trace in results)
-        backend = self._build_backend(schema, networks, traces, volumes, y, x)
+        fit_mask = None if not bool(held.any()) else ~held
+        backend = self._build_backend(schema, networks, traces, volumes, y, x, fit_mask=fit_mask)
         return self._fitted_copy(prepared_dataset, _backend=MappingProxyType(backend))
 
     def fit_epoch_checkpoints(self, dataset: PolicyDataset, epochs_list: Sequence[int]) -> dict[int, Self]:
@@ -515,7 +598,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             nets = tuple(res[ep][0] for res in per_net)
             traces = tuple(res[ep][1] for res in per_net)
             backend = working_self._build_backend(schema, nets, traces, volumes, y, x)
-            fitted = working_self._fitted_copy(subset, _max_epochs=max(1, ep), _backend=MappingProxyType(backend))
+            fitted = working_self._fitted_copy(subset, _max_epochs=int(ep), _backend=MappingProxyType(backend))
             out[ep] = self._check_fitted_instance(fitted, dataset, n_before)
         return out
 
@@ -540,6 +623,7 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         traces = be["traces"]
         return {
             "n_weights": int(be["n_weights"]),
+            "n_total_params": int(be.get("n_total_params", be["n_weights"])),
             "train_deviance": float(be["train_deviance"]),
             "train_mean_deviance": float(be["train_mean_deviance"]),
             "log_likelihood": float(be["log_likelihood"]),
@@ -588,17 +672,62 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
         feat_schema = {**be, "columns": (feature,)}
         xg = x_base.copy()
         single_val = np.empty(1, dtype=object if categorical else np.float64)
+        has_base = self._base_model is not None
+        cached_base_log: Optional[np.ndarray] = None
+        geo_rep: Optional[dict[str, int]] = None
+        if has_base:
+            assert self._base_model is not None
+            base_feats = set(self._base_model.features)
+            if feature in _DERIVED_CATEGORICAL and _GEO_SOURCE in base_feats:
+                fn = _region if feature == _GEO_REGION else _province
+                pcs = np.unique(dataset.column_array(_GEO_SOURCE)).astype(np.int64)
+                for pc, lbl in zip(pcs.tolist(), fn(pcs).tolist()):
+                    if geo_rep is None:
+                        geo_rep = {}
+                    geo_rep.setdefault(str(lbl), int(pc))
+            else:
+                affects_base = (feature in base_feats) or (feature == YEAR_COLUMN and self._base_model.include_risk_year)
+                if not affects_base:
+                    cached_base_log = np.asarray(self._base_log_offset(dataset), dtype=np.float64)
         rows = []
         for value in grid:
             single_val[0] = str(value) if categorical else float(value)
             encoded_col = self._design({feature: single_val}, feat_schema)[0]
             xg[:, offset:offset + feat_width] = encoded_col
-            rows.append({"value": value, "annual_frequency": be["balance_factor"] * float(self._network_mean(xg).mean())})
+            freq = be["balance_factor"] * self._network_mean(xg)
+            if has_base:
+                if cached_base_log is not None:
+                    base_log = cached_base_log
+                elif feature == YEAR_COLUMN:
+                    base_log = np.asarray(self._base_log_offset(dataset.with_risk_year(int(value))), dtype=np.float64)
+                elif feature in _DERIVED_CATEGORICAL and geo_rep is not None:
+                    rep_pc = geo_rep.get(level_label(value))
+                    if rep_pc is None:
+                        base_log = np.asarray(self._base_log_offset(dataset), dtype=np.float64)
+                    else:
+                        base_log = np.asarray(
+                            self._base_log_offset(dataset._with_col_overrides({_GEO_SOURCE: np.full(dataset.size(), rep_pc, dtype=np.int64)})),
+                            dtype=np.float64,
+                        )
+                else:
+                    raw_arr = dataset.column_array(feature)
+                    if raw_arr.dtype.kind == "U":
+                        fill_arr = np.full(dataset.size(), level_label(value), dtype=raw_arr.dtype)
+                    elif feature == "driv_y_add_flg":
+                        lbl = level_label(value)
+                        v_num = np.nan if lbl == _MISSING_LEVEL else float(lbl)
+                        fill_arr = np.full(dataset.size(), v_num, dtype=np.float64)
+                    else:
+                        fill_arr = np.full(dataset.size(), float(value), dtype=np.float64)
+                    base_log = np.asarray(self._base_log_offset(dataset._with_col_overrides({feature: fill_arr})), dtype=np.float64)
+                freq = freq * np.exp(base_log)
+            rows.append({"value": value, "annual_frequency": float(freq.mean())})
         return pd.DataFrame(rows)
 
     def _rep_ok(self) -> bool:
         """Vérifie les hyperparamètres du réseau puis ceux de la classe parente."""
         hidden = getattr(self, "_hidden_layers", (1,))
+        min_epochs = 0 if getattr(self, "_is_fitted", False) else 1
         if not (
             isinstance(hidden, tuple) and len(hidden) >= 1 and all(_is_int(h, 1) for h in hidden)
             and getattr(self, "_activation", "tanh") in _ACTIVATIONS
@@ -608,11 +737,12 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             and _is_real(getattr(self, "_learning_rate", 0.001), 0.0, low_open=True)
             and _is_real(getattr(self, "_momentum", 0.9), 0.0, 1.0, high_open=True)
             and _is_int(getattr(self, "_batch_size", 1), 1)
-            and _is_int(getattr(self, "_max_epochs", 1), 1)
+            and _is_int(getattr(self, "_max_epochs", 1), min_epochs)
             and _is_int(getattr(self, "_patience", 1), 1)
             and _is_real(getattr(self, "_l2_penalty", 0.0), 0.0)
             and (getattr(self, "_validation_fraction", 0.15) is None or _is_real(self._validation_fraction, 0.0, 1.0, low_open=True, high_open=True))
             and _is_int(getattr(self, "_n_networks", 1), 1)
+            and getattr(self, "_geo_granularity", "region") in _GEO_COLUMNS
             and _is_real(getattr(self, "_min_category_exposure", 0.0), 0.0)
             and (getattr(self, "_random_state", None) is None or _is_int(self._random_state, 0))
         ):
@@ -624,5 +754,4 @@ class PoissonNeuralNetworkFrequencyModel(FrequencyModel):
             return backend is None
         return isinstance(backend, Mapping) and len(backend.get("networks", ())) == self._n_networks and backend["balance_factor"] > 0.0
 
-NeuralNetworkFrequencyModel = PoissonNeuralNetworkFrequencyModel
 NeuralNetFrequencyModel = PoissonNeuralNetworkFrequencyModel

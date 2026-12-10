@@ -2,8 +2,8 @@
 
 Pour chaque péril, une grille sur l'architecture cachée, la pénalité L2 et la durée
 d'apprentissage (nombre fixe d'époques ou arrêt anticipé sur 15 % des polices) est évaluée en
-validation croisée 5 plis avec mise en cache. Le modèle retenu applique la règle de parcimonie à
-une erreur-type appariée et produit `nn_<péril>_grid_cv.csv`, les figures `fig_nn_<péril>_*.png`,
+validation croisée 5 plis avec mise en cache. Le modèle retenu minimise la déviance moyenne de
+validation croisée et produit `nn_<péril>_grid_cv.csv`, les figures `fig_nn_<péril>_*.png`,
 `game_predictions_nn_<péril>.csv` et `summary_nn.csv`.
 """
 
@@ -33,8 +33,10 @@ from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached
 from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report, paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     BLUE,
+    CV_SEED,
     GRID,
     ML_FEATURES,
+    N_SPLITS,
     ORANGE,
     PERILS,
     PHASE,
@@ -50,12 +52,11 @@ from _common import (  # noqa: E402
     write_game_predictions,
 )
 
-# Grilles par péril ; durée 0 : arrêt sur 15 % tenus à l'écart, sinon nombre fixe d'époques.
-# L'échelle de la pénalité L2 suit celle de la déviance moyenne de Poisson (~0,18 en MD contre ~0,023 en BI),
-# afin de régulariser les indicatrices sans écraser les poids vers zéro sur le péril corporel rare.
+# Grilles par péril ; durée 0 : arrêt sur 15 % tenus à l'écart, sinon nombre fixe d'époques sur 100 % du pli.
+# Sur BI (sinistres rares), les durées fixes évitent le bruit d'un sous-échantillon d'arrêt à ~27 sinistres.
 GRIDS: dict[str, dict[str, tuple]] = {
-    "md": {"layers": ((5,), (10,), (20,), (10, 5)), "l2": (0.0, 1e-5, 1e-4), "epochs": (0, 15, 30)},
-    "bi": {"layers": ((2,), (4,), (8,)), "l2": (0.0, 1e-6, 1e-5), "epochs": (0, 15, 30)},
+    "md": {"layers": ((5,), (10,), (20,), (10, 5)), "l2": (3e-5, 1e-4, 2.5e-4), "epochs": (0, 20, 40)},
+    "bi": {"layers": ((2,), (4,), (8,)), "l2": (3e-5, 1e-4, 2e-4), "epochs": (15, 25, 40)},
 }
 N_NETWORKS = 5
 COMMON = dict(
@@ -64,6 +65,7 @@ COMMON = dict(
     learning_rate=0.003,
     batch_size=1024,
     patience=20,
+    geo_granularity="region",
     min_category_exposure=1000.0,
 )
 
@@ -105,14 +107,19 @@ def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.Data
             float(enriched.loc[idx, "dev_cv"]),
         ),
     )
+    min_idx = enriched.index[min_pos]
+    enriched["chosen_min_cv"] = enriched.index == min_idx
     enriched["chosen_1se"] = enriched.index == best_idx
     return enriched, enriched.loc[best_idx]
 
-def _nn(layers: tuple[int, ...], l2: float, epochs: int, seed: int) -> PoissonNeuralNetworkFrequencyModel:
+def _nn(layers: tuple[int, ...], l2: float, epochs: int, seed: int, *, geo_granularity: str | None = None) -> PoissonNeuralNetworkFrequencyModel:
     """Construit un ensemble de réseaux de neurones de fréquence pour un réglage donné."""
     stop = dict(max_epochs=300, validation_fraction=0.15) if epochs == 0 else dict(max_epochs=epochs, validation_fraction=None)
+    common = dict(COMMON)
+    if geo_granularity is not None:
+        common["geo_granularity"] = geo_granularity
     return PoissonNeuralNetworkFrequencyModel(PHASE, ML_FEATURES, hidden_layers=layers, l2_penalty=l2, n_networks=N_NETWORKS,
-                                              random_state=seed, include_risk_year=True, **stop, **COMMON)
+                                              random_state=seed, include_risk_year=True, **stop, **common)
 
 def _row(layers: tuple[int, ...], l2: float, epochs: int, cv) -> dict:
     """Formate une ligne de résultats de validation croisée pour un réglage du réseau."""
@@ -128,7 +135,10 @@ def _evaluate_stop(layers: tuple[int, ...], l2: float, data: PerilData, cache_di
 def _evaluate_fixed(layers: tuple[int, ...], l2: float, epochs: tuple[int, ...], data: PerilData, cache_dir: Path, seed: int) -> list[dict]:
     """Évalue en validation croisée 5 plis toutes les durées fixes d'un couple couches et pénalité L2."""
     key = cache_key("NN", data.peril)
-    sigs = {ep: build_cv_signature(data.train, _nn(layers, l2, ep, seed), _transformers()) for ep in epochs}
+    sigs = {
+        ep: build_cv_signature(data.train, _nn(layers, l2, ep, seed), _transformers(), n_splits=N_SPLITS, random_state=CV_SEED)
+        for ep in epochs
+    }
     hits = {ep: load_cached_oof_cv(cache_dir, key, sigs[ep], expected_size=data.train.size(), require_oof=True) for ep in epochs}
     if any(h is None for h in hits.values()):
         y_all = data.claims
@@ -142,9 +152,11 @@ def _evaluate_fixed(layers: tuple[int, ...], l2: float, epochs: tuple[int, ...],
                 pred = ckpts[ep].predict(va_f)
                 oofs[ep][va_idx] = pred
                 scores[ep].append(float(_poisson_deviance(ckpts[ep]._claim_counts(va_f), pred)))
+        fold_weights = [len(va_idx) for _, _, va_idx in data.folds]
         for ep in epochs:
-            save_cached_oof_cv(cache_dir, key, sigs[ep], build_cv_report(scores[ep]), oofs[ep], fids)
-            hits[ep] = (build_cv_report(scores[ep]), oofs[ep], fids)
+            report = build_cv_report(scores[ep], fold_weights=fold_weights)
+            save_cached_oof_cv(cache_dir, key, sigs[ep], report, oofs[ep], fids)
+            hits[ep] = (report, oofs[ep], fids)
     rows = []
     for ep in epochs:
         cv = hits[ep][0]
@@ -201,7 +213,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
         tasks += [delayed(_evaluate_fixed)(h, l2, fixed, data, cache_dir, args.seed) for l2 in g["l2"] for h in g["layers"]]
     grid = pd.DataFrame([r for rows in Parallel(n_jobs=args.jobs)(tasks) for r in rows]).sort_values(["epochs", "l2", "layers"]).reset_index(drop=True)
     probe_n_in = len(_nn((2,), 0.0, 1, args.seed)._prepare_fit_arrays(data.prepared)[3]["input_names"])
-    grid, best = _select_1se(grid, data, probe_n_in)
+    grid, best_1se = _select_1se(grid, data, probe_n_in)
+    best = grid.loc[grid["dev_cv"].idxmin()]
     save_table(outdir, f"nn_{peril}_grid_cv", grid, show=True)
     layers, l2, epochs = tuple(int(h) for h in str(best["layers"]).split("-")), float(best["l2"]), int(best["epochs"])
     model = _nn(layers, l2, epochs, args.seed)
@@ -216,11 +229,18 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
         "epochs": epochs or "arrêt",
         "n_networks": N_NETWORKS,
         "n_weights": diag["n_weights"],
+        "geo_granularity": COMMON["geo_granularity"],
         "numeric_scaling": COMMON["numeric_scaling"],
         "learning_rate": COMMON["learning_rate"],
         "batch_size": COMMON["batch_size"],
         "min_category_exposure": COMMON["min_category_exposure"],
+        "selection": "min-CV",
+        "se1_layers": best_1se["layers"],
+        "se1_l2": float(best_1se["l2"]),
+        "se1_epochs": int(best_1se["epochs"]) or "arrêt",
+        "se1_dev_cv": float(best_1se["dev_cv"]),
         "train_deviance": diag["train_deviance"],
+        "train_mean_deviance": diag["train_mean_deviance"],
         "aic": diag["aic"],
         "bic": diag["bic"],
         "median_best_epoch": float(np.median(diag["best_epochs"])),
@@ -228,7 +248,9 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     write_game_predictions(nn, data, outdir, "nn")
     plot_paths(data, nn, outdir)
     plot_partial_dependence(nn, glm, data, outdir / f"fig_nn_{peril}_partial_dependence.png", "Réseau de neurones")
-    print(f"[{data.tag}] réseau retenu : couches={layers}, l2={l2:g}, époques={epochs or 'arrêt'} ; terminé en {time.time() - start:.0f} s.", flush=True)
+    print(f"[{data.tag}] réseau retenu (minimum 5-CV) : couches={layers}, l2={l2:g}, époques={epochs or 'arrêt'} "
+          f"(règle 1-ET : couches={best_1se['layers']}, l2={float(best_1se['l2']):g}, époques={int(best_1se['epochs']) or 'arrêt'}) ; "
+          f"terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
 def main() -> None:

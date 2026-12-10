@@ -1,4 +1,4 @@
-"""Tests de la forêt aléatoire de Poisson : encodage hors pli, géographie, feuilles et diagnostics hors sac."""
+"""Tests de la forêt aléatoire de Poisson : tables de modalités par arbre, géographie, feuilles et tendances."""
 
 from __future__ import annotations
 
@@ -68,26 +68,65 @@ def test_geography_rare_levels_and_structural_missing(md_split):
     for level in make["levels"][:-1]:
         assert expo[labels == level].sum() >= 2000.0
 
-def test_oof_encoding_ignores_own_claims(md_split):
-    """Vérifie que l'encodage hors pli d'une police ne dépend pas de ses propres sinistres."""
-    train, _ = md_split
-    model = _rf()
-    y = _claims(train)
-    volumes = np.asarray(train.column_array("admi_risk_exposure"), dtype=np.float64)
-    schema = model._learn_schema(train, y, volumes)
-    x = model._training_matrix(train, schema, y, volumes, seed=11)
-    full = model._encode(train, schema, fitting=False)
-    oof_cols = [j for j, c in enumerate(schema["columns"]) if c in schema["categorical"] and schema["categorical"][c]["oof"]]
-    two_level = [j for j, c in enumerate(schema["columns"]) if c in schema["categorical"] and not schema["categorical"][c]["oof"]]
-    assert oof_cols and two_level
-    assert not np.allclose(x[:, oof_cols], full[:, oof_cols])
-    np.testing.assert_array_equal(x[:, two_level], full[:, two_level])
-    # Modifier les sinistres d'une police ne doit pas changer son propre encodage hors pli.
-    i = int(np.flatnonzero(y == 0)[0])
-    y2 = y.copy()
-    y2[i] = 5.0
-    x2 = model._training_matrix(train, schema, y2, volumes, seed=11)
-    np.testing.assert_array_equal(x2[i, oof_cols], x[i, oof_cols])
+def test_per_tree_modality_encoding_and_actuarial_trends(md_split):
+    """Vérifie l'unicité d'encodage par modalité, l'indépendance hors sac et le respect des tendances observées."""
+    from actuarial_pricing.modeling.frequency.glm import _region
+    from actuarial_pricing.modeling.frequency.random_forest import _bootstrap_counts, _encode_tree_views
+
+    train, valid = md_split
+    rf = _rf(n_estimators=40, max_features=6, min_samples_leaf=250).fit(train)
+    be = rf._backend
+    y_tr, v_tr = _claims(train), np.asarray(train.column_array("admi_risk_exposure"), dtype=np.float64)
+    x_base = rf._encode(train, be, fitting=True)
+    cat_specs = rf._cat_specs(train, be)
+    assert cat_specs and len(be["tree_tables"]) == 40
+
+    # Pour les catégorielles jusqu'à 5 modalités, toutes les polices en sac d'une même modalité ont la même
+    # valeur, indépendante de leurs propres sinistres ; au-delà, le découpage croisé disjoint évite le surajustement.
+    seed0 = int(be["seeds"][0])
+    rc = _bootstrap_counts(seed0, y_tr.size)
+    rows, oob_idx = np.flatnonzero(rc), np.flatnonzero(rc == 0)
+    c = rc[rows].astype(np.float64)
+    xr, xo, tables, has_xfit = _encode_tree_views(x_base, rows, oob_idx, c, y_tr[rows], v_tr[rows], cat_specs, seed0)
+    assert has_xfit
+    for (col_idx, codes, n_levels, _), lut in zip(cat_specs, tables):
+        if n_levels <= 5:
+            for code in np.unique(codes[rows]):
+                vals_in_level = np.unique(xr[codes[rows] == code, col_idx])
+                assert vals_in_level.size == 1
+        if oob_idx.size:
+            expected_oob = lut[np.where(codes[oob_idx] >= 0, codes[oob_idx], lut.size - 1)]
+            np.testing.assert_array_equal(xo[:, col_idx], expected_oob)
+
+    if oob_idx.size:
+        y_perturbed = y_tr.copy()
+        y_perturbed[oob_idx[0]] += 10.0
+        _, xo2, tables2, _ = _encode_tree_views(x_base, rows, oob_idx, c, y_perturbed[rows], v_tr[rows], cat_specs, seed0)
+        for t1, t2 in zip(tables, tables2):
+            np.testing.assert_array_equal(t1, t2)
+        np.testing.assert_array_equal(xo2, xo)
+
+    # La forêt bat nettement le modèle homogène sur validation et restitue les tendances majeures.
+    y_va = _claims(valid)
+    v_va = np.asarray(valid.column_array("admi_risk_exposure"), dtype=np.float64)
+    mu_va = rf.predict(valid)
+    null_mu = (y_tr.sum() / v_tr.sum()) * v_va
+    assert mean_poisson_deviance(y_va, mu_va) < mean_poisson_deviance(y_va, null_mu)
+    assert 0.95 <= be["balance_factor"] <= 1.05
+
+    ages = np.asarray(valid.column_array("driv_m_age"), dtype=np.float64)
+    sen = np.asarray(valid.column_array("cont_seniority"), dtype=np.float64)
+    regs = _region(np.asarray(valid.column_array("geo_postcode_2digits"), dtype=np.int64))
+    uses = np.asarray(valid.column_array("veh_use")).astype(str)
+    assert mu_va[ages <= 25].sum() / v_va[ages <= 25].sum() > mu_va[(ages >= 45) & (ages <= 60)].sum() / v_va[(ages >= 45) & (ages <= 60)].sum()
+    assert mu_va[sen <= 1].sum() / v_va[sen <= 1].sum() > mu_va[sen >= 10].sum() / v_va[sen >= 10].sum()
+    assert mu_va[regs == "Bruxelles"].sum() / v_va[regs == "Bruxelles"].sum() > mu_va[regs == "Flandre"].sum() / v_va[regs == "Flandre"].sum()
+    assert mu_va[uses == "professional"].sum() / v_va[uses == "professional"].sum() > mu_va[uses == "personal"].sum() / v_va[uses == "personal"].sum()
+
+    pdp_age = rf.partial_dependence(valid, "driv_m_age", grid=[20.0, 50.0], max_rows=2000)
+    assert float(pdp_age.loc[pdp_age["value"] == 20.0, "annual_frequency"].iloc[0]) > float(pdp_age.loc[pdp_age["value"] == 50.0, "annual_frequency"].iloc[0])
+    pdp_reg = rf.partial_dependence(valid, "geo_region", max_rows=2000).set_index("value")["annual_frequency"]
+    assert float(pdp_reg["Bruxelles"]) > float(pdp_reg["Flandre"])
 
 def test_noise_categorical_does_not_dominate(md_split):
     """Vérifie qu'une variable catégorielle purement aléatoire reste d'importance faible et ne dégrade pas la validation."""
@@ -177,3 +216,45 @@ def test_select_1se_prefers_large_leaves_then_small_mtry():
     assert (int(best_min["mtry"]), int(best_min["nodesize"])) == (6, 500)
     assert (int(best["mtry"]), int(best["nodesize"])) == (2, 1000)
     assert enriched["chosen_1se"].sum() == 1 and not bool(enriched.loc[enriched["nodesize"] == 5000, "within_1se"].iloc[0])
+
+def test_rf_partial_dependence_with_base_model(md_split):
+    """Vérifie que `partial_dependence` intègre l'offset d'un modèle de base."""
+    from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel
+
+    train, valid = md_split
+    base = PoissonGLMFrequencyModel(
+        GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("driv_m_age", "lin"), GLMTerm("geo_postcode_2digits", "region")))
+    ).fit(train)
+    rf_off = _rf(n_estimators=10, base_model=base).fit(train)
+    pdp = rf_off.partial_dependence(valid, "driv_m_age", grid=[25.0, 45.0, 65.0], max_rows=1000)
+    pdp_reg = rf_off.partial_dependence(valid, "geo_region", max_rows=1000)
+    assert np.all(np.isfinite(pdp["annual_frequency"])) and np.all(pdp["annual_frequency"] > 0.0)
+    assert set(pdp_reg["value"]) == {"Bruxelles", "Flandre", "Wallonie"} and float(pdp_reg["annual_frequency"].mean()) < 0.25
+    # Sans modèle de base, le résidu seul serait centré autour de 1 et non autour de la fréquence du portefeuille.
+    assert float(pdp["annual_frequency"].mean()) < 0.25
+
+def test_select_cv_candidates_includes_parsimonious_nodesizes():
+    """Vérifie que `select_cv_candidates` inclut le top OOB et le meilleur réglage de chaque `nodesize` plus grand."""
+    import pandas as pd
+
+    from run_frequency_rf import select_cv_candidates
+
+    grid = pd.DataFrame([
+        {"mtry": 4, "nodesize": 250, "dev_oob": 0.1800},
+        {"mtry": 6, "nodesize": 250, "dev_oob": 0.1801},
+        {"mtry": 3, "nodesize": 250, "dev_oob": 0.1802},
+        {"mtry": 9, "nodesize": 250, "dev_oob": 0.1803},
+        {"mtry": 4, "nodesize": 500, "dev_oob": 0.1804},
+        {"mtry": 6, "nodesize": 500, "dev_oob": 0.1806},
+        {"mtry": 4, "nodesize": 1000, "dev_oob": 0.1810},
+        {"mtry": 2, "nodesize": 1000, "dev_oob": 0.1808},
+        {"mtry": 3, "nodesize": 2500, "dev_oob": 0.1820},
+        {"mtry": 6, "nodesize": 2500, "dev_oob": 0.1825},
+        {"mtry": 4, "nodesize": 100, "dev_oob": 0.1830},
+    ])
+    cands = select_cv_candidates(grid, top_k=5)
+    pairs = list(zip(cands["mtry"].astype(int), cands["nodesize"].astype(int)))
+    assert len(pairs) == len(set(pairs))
+    # Les 5 meilleurs OOB + meilleur mtry pour nodesize=1000 (mtry=2) et nodesize=2500 (mtry=3) ; pas nodesize=100.
+    assert set(pairs) == {(4, 250), (6, 250), (3, 250), (9, 250), (4, 500), (2, 1000), (3, 2500)}
+    assert cands["dev_oob"].is_monotonic_increasing

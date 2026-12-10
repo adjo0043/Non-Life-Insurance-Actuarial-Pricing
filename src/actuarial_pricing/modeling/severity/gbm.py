@@ -105,11 +105,11 @@ class GBMSeverityModel(SeverityModel):
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Entraîne le GBM Gamma sur les polices sinistrées (`claim_number >= 1`) pondérées par `claim_number`."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        raise NotImplementedError("Modèle réservé hors périmètre d'exécution actuel.")
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le coût moyen par sinistre pour chaque police."""
-        raise NotImplementedError("À implémenter dans la phase de modélisation")
+        raise NotImplementedError("Modèle réservé hors périmètre d'exécution actuel.")
 
     def _rep_ok(self) -> bool:
         """Vérifie la validité des hyperparamètres et des contraintes de monotonie du GBM."""

@@ -52,7 +52,12 @@ def test_nn_scalings_and_binary_indicators(prepared_md):
 
         diag = nn.diagnostics_summary()
         assert diag["n_weights"] == _count_weights(len(names), (4,))
+        assert diag["n_total_params"] == 2 * diag["n_weights"] + 1
         assert diag["aic"] < diag["bic"]
+        # L'âge du conducteur secondaire absent est codé à 0.0 après normalisation.
+        ya_idx = names.index("driv_y_age")
+        absent_ya = ~np.isfinite(np.asarray(sub.column_array("driv_y_age"), dtype=np.float64))
+        assert absent_ya.any() and np.all(x[absent_ya, ya_idx] == 0.0)
 
     with pytest.raises(ValueError):
         PoissonNeuralNetworkFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE, numeric_scaling="unknown")
@@ -71,9 +76,23 @@ def test_nn_epoch_checkpoints_and_1se_selection(prepared_md):
         n_networks=2,
         random_state=7,
     )
-    ckpts = base.fit_epoch_checkpoints(sub, (2, 4))
+    ckpts = base.fit_epoch_checkpoints(sub, (0, 2, 4))
+    assert ckpts[0].hyperparameters["max_epochs"] == 0 and ckpts[2].hyperparameters["max_epochs"] == 2
     direct = base.fit(sub)
     assert np.allclose(ckpts[4].predict(sub), direct.predict(sub))
+
+    # Avec validation interne, le modèle s'ajuste sans erreur et produit des prédictions positives.
+    nn_hold = PoissonNeuralNetworkFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        ML_FEATURES,
+        hidden_layers=(4,),
+        validation_fraction=0.2,
+        max_epochs=6,
+        patience=3,
+        n_networks=2,
+        random_state=7,
+    ).fit(sub)
+    assert np.all(np.isfinite(nn_hold.predict(sub))) and np.all(nn_hold.predict(sub) > 0.0)
 
     fake_folds = tuple((None, SimpleNamespace(size=lambda: 1000), None) for _ in range(5))
     fake_data = SimpleNamespace(folds=fake_folds)
@@ -86,5 +105,62 @@ def test_nn_epoch_checkpoints_and_1se_selection(prepared_md):
     )
     enriched, chosen = _select_1se(grid, fake_data, n_in=50)
     assert chosen["layers"] == "5" and float(chosen["l2"]) == pytest.approx(1e-4)
-    assert int(enriched["chosen_1se"].sum()) == 1
+    assert int(enriched["chosen_1se"].sum()) == 1 and int(enriched["chosen_min_cv"].sum()) == 1
     assert not bool(enriched.loc[2, "within_1se"])
+
+
+def test_nn_geo_granularity_and_pdp(prepared_md):
+    """Vérifie l'agrégation géographique en entrée du réseau et la dépendance partielle avec modèle de base."""
+    from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel
+
+    ds_md = prepared_md[0].for_peril("md")
+    idx = np.sort(np.random.default_rng(2).choice(ds_md.size(), size=4000, replace=False))
+    sub = ds_md.subset_by_indices(idx)
+
+    nn_reg = PoissonNeuralNetworkFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        ML_FEATURES,
+        hidden_layers=(3,),
+        geo_granularity="region",
+        max_epochs=2,
+        validation_fraction=None,
+        min_category_exposure=25.0,
+        random_state=11,
+    ).fit(sub)
+    nn_raw = PoissonNeuralNetworkFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        ML_FEATURES,
+        hidden_layers=(3,),
+        geo_granularity="raw",
+        max_epochs=2,
+        validation_fraction=None,
+        min_category_exposure=25.0,
+        random_state=11,
+    ).fit(sub)
+
+    assert nn_reg.geo_granularity == "region" and nn_reg.hyperparameters["geo_granularity"] == "region"
+    assert "geo_region" in nn_reg._backend["columns"] and "geo_postcode_2digits" not in nn_reg._backend["columns"]
+    assert nn_reg.diagnostics_summary()["n_weights"] < nn_raw.diagnostics_summary()["n_weights"]
+
+    pdp = nn_reg.partial_dependence(sub, "geo_region", max_rows=1000)
+    assert set(pdp["value"]) == {"Bruxelles", "Flandre", "Wallonie"}
+    assert np.all(np.isfinite(pdp["annual_frequency"])) and np.all(pdp["annual_frequency"] > 0.0)
+
+    base_glm = PoissonGLMFrequencyModel(
+        GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("geo_postcode_2digits", "region")))
+    ).fit(sub)
+    nn_off = PoissonNeuralNetworkFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        ML_FEATURES,
+        hidden_layers=(3,),
+        geo_granularity="region",
+        max_epochs=2,
+        validation_fraction=None,
+        base_model=base_glm,
+        random_state=11,
+    ).fit(sub)
+    pdp_off = nn_off.partial_dependence(sub, "geo_region", max_rows=1000)
+    assert np.all(np.isfinite(pdp_off["annual_frequency"])) and float(pdp_off["annual_frequency"].mean()) < 0.25
+
+    with pytest.raises(ValueError):
+        PoissonNeuralNetworkFrequencyModel(ModelingPhase.PHASE_3_GEOGRAPHIC, ML_FEATURES, geo_granularity="commune")  # type: ignore[arg-type]

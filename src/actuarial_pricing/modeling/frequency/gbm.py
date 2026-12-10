@@ -158,36 +158,77 @@ def _node_statistics(tree_: Any, leaf: np.ndarray, y: np.ndarray, mu: np.ndarray
             expected[node] = expected[left[node]] + expected[right[node]]
     return claims, expected
 
+def _subtree_leaves(tree_: Any) -> dict[int, tuple[int, ...]]:
+    """Associe chaque nœud interne à la liste des indices de feuilles de son sous-arbre."""
+    left, right = tree_.children_left, tree_.children_right
+    leaves_of: dict[int, tuple[int, ...]] = {}
+    for node in range(tree_.node_count - 1, -1, -1):
+        if left[node] == -1:
+            leaves_of[node] = (node,)
+        else:
+            leaves_of[node] = leaves_of[left[node]] + leaves_of[right[node]]
+    return leaves_of
+
 def _leaf_steps(tree_: Any, leaf: np.ndarray, y: np.ndarray, mu: np.ndarray, prior: float, monotone: Optional[np.ndarray]) -> np.ndarray:
-    """Calcule les corrections logarithmiques des feuilles avec lissage a priori et contraintes de monotonie."""
+    """Calcule les corrections logarithmiques des feuilles par pooling pondéré respectant la monotonie."""
     claims, expected = _node_statistics(tree_, leaf, y, mu)
     prior = max(prior, 1e-8)
     raw = np.clip(np.log((prior + claims) / (prior + expected)), -_LEAF_STEP_CLIP, _LEAF_STEP_CLIP)
     if monotone is None or not bool(np.any(monotone != 0)):
         return raw
-    n_nodes = tree_.node_count
     left, right, feature = tree_.children_left, tree_.children_right, tree_.feature
-    lo, hi = np.full(n_nodes, -np.inf), np.full(n_nodes, np.inf)
-    # Borne récursivement les feuilles de haut en bas pour respecter la monotonie à chaque coupure.
-    for node in range(n_nodes):
+    leaves_of = _subtree_leaves(tree_)
+    # Collecte les contraintes d'ordre (feuilles gauches <= ou >= feuilles droites) aux coupures monotones.
+    constraints: list[tuple[tuple[int, ...], tuple[int, ...], int]] = []
+    for node in range(tree_.node_count):
         if left[node] == -1:
             continue
-        lc, rc = left[node], right[node]
-        lo[lc], hi[lc], lo[rc], hi[rc] = lo[node], hi[node], lo[node], hi[node]
         sign = int(monotone[feature[node]])
-        if sign == 0:
-            continue
-        v_left = float(np.clip(raw[lc], lo[node], hi[node]))
-        v_right = float(np.clip(raw[rc], lo[node], hi[node]))
-        if sign * (v_right - v_left) < 0.0:
-            mid = float(np.clip(raw[node], lo[node], hi[node]))
-        else:
-            mid = 0.5 * (v_left + v_right)
-        if sign > 0:
-            hi[lc], lo[rc] = min(hi[node], mid), max(lo[node], mid)
-        else:
-            lo[lc], hi[rc] = max(lo[node], mid), min(hi[node], mid)
-    return np.clip(raw, lo, hi)
+        if sign != 0:
+            constraints.append((leaves_of[left[node]], leaves_of[right[node]], sign))
+    if not constraints:
+        return raw
+    # Fusionne itérativement les groupes de feuilles qui violent le plus les contraintes d'ordre
+    # en agrégeant leurs statistiques suffisantes (sinistres, attendus, poids a priori).
+    leaf_ids = [node for node in range(tree_.node_count) if left[node] == -1]
+    owner = {lid: lid for lid in leaf_ids}
+    clusters: dict[int, list[int]] = {lid: [lid] for lid in leaf_ids}
+    c_sum = {lid: float(claims[lid]) for lid in leaf_ids}
+    e_sum = {lid: float(expected[lid]) for lid in leaf_ids}
+    p_sum = {lid: prior for lid in leaf_ids}
+    val = {lid: float(raw[lid]) for lid in leaf_ids}
+
+    for _ in range(len(leaf_ids)):
+        worst_gap = 1e-12
+        worst_pair: Optional[tuple[int, int]] = None
+        for l_leaves, r_leaves, sign in constraints:
+            if sign > 0:
+                cl_l = max({owner[i] for i in l_leaves}, key=lambda cid: val[cid])
+                cl_r = min({owner[i] for i in r_leaves}, key=lambda cid: val[cid])
+                gap = val[cl_l] - val[cl_r]
+            else:
+                cl_l = min({owner[i] for i in l_leaves}, key=lambda cid: val[cid])
+                cl_r = max({owner[i] for i in r_leaves}, key=lambda cid: val[cid])
+                gap = val[cl_r] - val[cl_l]
+            if cl_l != cl_r and gap > worst_gap:
+                worst_gap = gap
+                worst_pair = (cl_l, cl_r)
+        if worst_pair is None:
+            break
+        keep, drop = worst_pair
+        clusters[keep].extend(clusters.pop(drop))
+        c_sum[keep] += c_sum.pop(drop)
+        e_sum[keep] += e_sum.pop(drop)
+        p_sum[keep] += p_sum.pop(drop)
+        val.pop(drop)
+        val[keep] = float(np.clip(math.log((p_sum[keep] + c_sum[keep]) / (p_sum[keep] + e_sum[keep])), -_LEAF_STEP_CLIP, _LEAF_STEP_CLIP))
+        for lid in clusters[keep]:
+            owner[lid] = keep
+
+    out = raw.copy()
+    for lid in leaf_ids:
+        out[lid] = val[owner[lid]]
+    return out
 
 def _boosted_score(
     initial: float,
@@ -236,7 +277,8 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             de l'encodage hors pli au-delà de 12 modalités (>= 0).
         cat_l2: Pénalité L2 des coupures catégorielles natives sous `lightgbm` (>= 0).
         max_cat_to_onehot: Nombre maximal de modalités pour le découpage une contre toutes sous
-            `lightgbm` (>= 1).
+            `lightgbm` (>= 1 ; égal par défaut à `_MAX_ONEHOT_LEVELS` afin d'éviter les partitions
+            ensemblistes opportunistes sur les variables à cardinalité intermédiaire).
         random_state: Graine aléatoire (>= 0 ou `None`).
         n_jobs: Nombre de fils d'exécution de `lightgbm` (>= 1, ou -1 pour tous).
         include_risk_year: Si `True`, inclut l'exercice comme variable explicative.
@@ -273,7 +315,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         min_category_exposure: float = 1000.0,
         cat_smooth: float = 50.0,
         cat_l2: float = 10.0,
-        max_cat_to_onehot: int = 4,
+        max_cat_to_onehot: int = _MAX_ONEHOT_LEVELS,
         random_state: Optional[int] = None,
         n_jobs: int = 1,
         include_risk_year: bool = True,
@@ -542,12 +584,13 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         # Le schéma est appris uniquement sur les polices d'entraînement pour éviter toute fuite.
         fit_ds = prepared_dataset if fit_rows.size == y.size else prepared_dataset.subset_by_indices(fit_rows)
         schema = self._learn_schema(fit_ds, y[fit_rows], volumes[fit_rows])
-        x = self._encode(prepared_dataset, schema, fitting=True)
+        x_eval = self._encode(prepared_dataset, schema, fitting=True)
+        x = x_eval.copy()
         self._oof_target_encode(x, prepared_dataset, schema, y, volumes, fit_rows, rng)
         initial = math.log(float(y[fit_rows].sum()) / float(volumes[fit_rows].sum()))
         n_rounds = max(checkpoints) if checkpoints else int(self._n_estimators)
         train = self._train_lightgbm if self._engine == "lightgbm" else self._train_sklearn
-        core, points = train(schema, x, y, volumes, held, initial, rng, n_rounds, checkpoints)
+        core, points = train(schema, x, x_eval, y, volumes, held, initial, rng, n_rounds, checkpoints)
         trajectory_id = uuid.uuid4().hex
         digest = ids_digest(prepared_dataset)
         out: list[Self] = []
@@ -619,7 +662,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             params["monotone_constraints"] = list(schema["monotone"])
         return params
 
-    def _train_lightgbm(self, schema: Mapping[str, Any], x: np.ndarray, y: np.ndarray, volumes: np.ndarray, held: np.ndarray,
+    def _train_lightgbm(self, schema: Mapping[str, Any], x: np.ndarray, x_eval: np.ndarray, y: np.ndarray, volumes: np.ndarray, held: np.ndarray,
                         initial: float, rng: np.random.Generator, n_rounds: int,
                         checkpoints: Optional[tuple[int, ...]]) -> tuple[dict[str, Any], list[tuple[int, float, float]]]:
         """Entraîne les arbres avec `lightgbm` et retourne la trajectoire ainsi que les points retenus."""
@@ -627,6 +670,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
 
         fit = ~held
         xf, yf, vf = x[fit], y[fit], volumes[fit]
+        x_eval_f = x_eval[fit]
         cat_idx = list(schema["native_categorical"])
         params = self._lgb_params(schema, int(rng.integers(0, 2**31 - 1)))
         dtrain = lgb.Dataset(xf, label=yf, init_score=np.log(vf) + initial, feature_name=list(schema["matrix_names"]),
@@ -652,23 +696,25 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         n_run = int(dev_fit.size)
         dev_valid = 2.0 * (np.asarray(evals["valid"]["poisson"], dtype=np.float64) + const_v) if has_valid else np.full(n_run, np.nan)
         core = {"booster": booster, "trees": (), "steps": (), "tree_columns": (), "n_run": n_run, "path": {"fit": dev_fit, "validation": dev_valid}}
+        pred_kw = {"num_threads": int(self._n_jobs)} if self._n_jobs > 0 else {}
         if checkpoints:
-            points, score, done = [], np.full(y.size, initial, dtype=np.float64), 0
+            points, score, done = [], np.full(yf.size, initial, dtype=np.float64), 0
             for t in checkpoints:
-                score += np.asarray(booster.predict(x, raw_score=True, start_iteration=done, num_iteration=t - done), dtype=np.float64)
+                score += np.asarray(booster.predict(x_eval_f, raw_score=True, start_iteration=done, num_iteration=t - done, **pred_kw), dtype=np.float64)
                 done = t
-                points.append((t, *self._balance(y, volumes, score)))
+                points.append((t, *self._balance(yf, vf, score)))
             return core, points
         best = int(np.argmin(dev_valid)) + 1 if has_valid else n_run
-        score = initial + np.asarray(booster.predict(x, raw_score=True, num_iteration=best), dtype=np.float64)
-        return core, [(best, *self._balance(y, volumes, score))]
+        score = initial + np.asarray(booster.predict(x_eval_f, raw_score=True, num_iteration=best, **pred_kw), dtype=np.float64)
+        return core, [(best, *self._balance(yf, vf, score))]
 
-    def _train_sklearn(self, schema: Mapping[str, Any], x: np.ndarray, y: np.ndarray, volumes: np.ndarray, held: np.ndarray,
+    def _train_sklearn(self, schema: Mapping[str, Any], x: np.ndarray, x_eval: np.ndarray, y: np.ndarray, volumes: np.ndarray, held: np.ndarray,
                        initial: float, rng: np.random.Generator, n_rounds: int,
                        checkpoints: Optional[tuple[int, ...]]) -> tuple[dict[str, Any], list[tuple[int, float, float]]]:
         """Entraîne des arbres CART au critère de Newton avec feuilles estimées a posteriori en Poisson-Gamma."""
         fit = ~held
         xf, yf, vf = x[fit], y[fit], volumes[fit]
+        x_eval_f = x_eval[fit]
         xv, yv, vv = x[held], y[held], volumes[held]
         has_valid = yv.size > 0
         score_f, score_v = np.full(yf.size, initial), np.full(yv.size, initial)
@@ -726,17 +772,19 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             else:
                 dev_valid.append(math.nan)
             if m + 1 in targets:
-                points.append((m + 1, *self._balance(yf, vf, score_f)))
+                score_eval = _boosted_score(initial, trees, steps, tree_columns, x_eval_f)
+                points.append((m + 1, *self._balance(yf, vf, score_eval)))
         n_run = len(trees)
         core = {"booster": None, "trees": tuple(trees), "steps": tuple(steps), "tree_columns": tuple(tree_columns), "n_run": n_run,
                 "path": {"fit": np.array(dev_fit), "validation": np.array(dev_valid)}}
         if checkpoints:
             return core, points
         if not has_valid:
-            return core, [(n_run, *self._balance(yf, vf, score_f))]
+            score_eval = _boosted_score(initial, trees, steps, tree_columns, x_eval_f)
+            return core, [(n_run, *self._balance(yf, vf, score_eval))]
         best = max(best, 1)
-        score = _boosted_score(initial, trees[:best], steps[:best], tree_columns[:best], x)
-        return core, [(best, *self._balance(y, volumes, score))]
+        score_eval = _boosted_score(initial, trees[:best], steps[:best], tree_columns[:best], x_eval_f)
+        return core, [(best, *self._balance(yf, vf, score_eval))]
 
     @staticmethod
     def _raw_score(be: Mapping[str, Any], x: np.ndarray, start: int = 0, stop: Optional[int] = None, *, with_initial: bool = True) -> np.ndarray:
@@ -842,13 +890,6 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             raise KeyError(f"unknown feature {feature!r}; available: {list(be['columns'])}")
         return be["slices"][be["columns"].index(feature)]
 
-    def _sample_matrix(self, dataset: PolicyDataset, max_rows: int, random_state: int) -> np.ndarray:
-        """Construit la matrice des arbres sur au plus `max_rows` polices tirées sans remise."""
-        if dataset.size() > max_rows:
-            idx = np.sort(np.random.default_rng(random_state).choice(dataset.size(), size=max_rows, replace=False))
-            dataset = dataset.subset_by_indices(idx)
-        return self._encode(dataset, self._require_fitted(), fitting=False)
-
     def _default_grid(self, dataset: PolicyDataset, feature: str) -> list[Any]:
         """Construit la grille d'évaluation par défaut d'une variable à partir du schéma ou des observations."""
         be = self._require_fitted()
@@ -861,8 +902,17 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             values = np.unique(arr[np.isfinite(arr)])
         return values.tolist()
 
-    def partial_dependence(self, dataset: PolicyDataset, feature: str, grid: Optional[Sequence[Any]] = None, *, max_rows: int = 20000, random_state: int = 0) -> pd.DataFrame:
-        """Calcule la dépendance partielle de la fréquence annuelle par rapport à une variable.
+    def partial_dependence(
+        self,
+        dataset: PolicyDataset,
+        feature: str,
+        grid: Optional[Sequence[Any]] = None,
+        *,
+        max_rows: int = 20000,
+        random_state: int = 0,
+        scale: str = "response",
+    ) -> pd.DataFrame:
+        """Calcule la dépendance partielle par rapport à une variable, sur échelle réponse ou lien.
 
         Args:
             dataset: Jeu de données sur lequel les autres variables sont moyennées.
@@ -870,24 +920,41 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             grid: Valeurs ou modalités à évaluer ; utilise le schéma ou les valeurs observées par défaut.
             max_rows: Nombre maximal de polices échantillonnées pour le calcul.
             random_state: Graine aléatoire de l'échantillonnage.
+            scale: Échelle d'agrégation (`"response"` pour la fréquence annuelle, `"link"` pour le prédicteur log).
 
         Returns:
-            DataFrame contenant les colonnes `value` et `annual_frequency`.
+            DataFrame contenant `value` et `annual_frequency` (ou `link_score` si `scale="link"`).
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
             KeyError: Si `feature` ne fait pas partie des variables du modèle.
+            ValueError: Si `scale` n'est pas `"response"` ou `"link"`.
         """
+        if scale not in ("response", "link"):
+            raise ValueError(f"scale must be 'response' or 'link', got {scale!r}")
         be = self._require_fitted()
         a, b = self._column_slice(feature)
-        x = self._sample_matrix(dataset, max_rows, random_state)
+        if dataset.size() > max_rows:
+            sample_idx = np.sort(np.random.default_rng(random_state).choice(dataset.size(), size=max_rows, replace=False))
+            sample_ds = dataset.subset_by_indices(sample_idx)
+        else:
+            sample_ds = dataset
+        x = self._encode(sample_ds, be, fitting=False)
         if grid is None:
             grid = self._default_grid(dataset, feature)
+        has_base, cached_base_log, geo_rep = self._prepare_pdp_base(sample_ds, feature)
         rows = []
         xg = x.copy()
         for value in grid:
             xg[:, a:b] = self._value_block(be, feature, value)
-            rows.append({"value": value, "annual_frequency": float(self._unit_frequency(xg).mean())})
+            link = self._link_score(xg)
+            if has_base:
+                base_log = self._base_log_for_grid(sample_ds, feature, value, cached_base_log=cached_base_log, geo_rep=geo_rep)
+                link = link + base_log
+            if scale == "link":
+                rows.append({"value": value, "link_score": float(link.mean())})
+            else:
+                rows.append({"value": value, "annual_frequency": float(np.exp(link).mean())})
         return pd.DataFrame(rows)
 
     def _constraints_ok(self) -> bool:

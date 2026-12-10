@@ -18,7 +18,7 @@ from scipy.interpolate import BSpline
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
-from actuarial_pricing.modeling.base import FrequencyModel
+from actuarial_pricing.modeling.base import LOG_EXPOSURE_TERM, ExposureTreatment, FrequencyModel
 from actuarial_pricing.modeling.frequency.glm import (
     CONTINUOUS_FORMS,
     GLMDesign,
@@ -34,7 +34,6 @@ __all__ = ["GAMFrequencyModel", "PoissonGAMFrequencyModel", "smooth_variables"]
 
 _YEAR: Final[str] = "admi_risk_year"
 _LOG10_LAMBDA_GRID: Final[tuple[float, ...]] = tuple(float(v) for v in np.round(np.arange(-3.0, 7.01, 0.5), 2))
-_Z95: Final[float] = 1.959963984540054
 _MIN_DISTINCT_FOR_SMOOTH: Final[int] = 6
 _CRITERIA: Final[tuple[str, ...]] = ("ubre", "gcv")
 _KNOT_MODES: Final[tuple[str, ...]] = ("hybrid", "uniform")
@@ -108,7 +107,7 @@ def _difference_penalty(n_basis: int, order: int) -> np.ndarray:
     d = np.diff(np.eye(n_basis), n=order, axis=0)
     return d.T @ d
 
-def _constraint_null_space(constraints: np.ndarray, n_basis: int) -> np.ndarray:
+def _constraint_null_space(constraints: np.ndarray) -> np.ndarray:
     """Calcule une base orthogonale de l'espace nul des contraintes linéaires `constraints`."""
     q, r = np.linalg.qr(constraints.T, mode="complete")
     rank = int(np.sum(np.abs(np.diag(r)) > 1e-10 * max(1.0, float(np.abs(r).max()))))
@@ -209,9 +208,19 @@ def _pirls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, blocks: Sequence[_P
             new_log_lam = _select_lambdas(a, b, zwz, blocks, log_lam, grid, n, criterion=criterion, gamma=gamma)
             stable = stable + 1 if np.array_equal(new_log_lam, log_lam) else 0
             log_lam = new_log_lam
-            beta, _, _ = _solve_working(a, b, zwz, _penalty_matrix(p, blocks, 10.0**log_lam))
+            s_cur = _penalty_matrix(p, blocks, 10.0**log_lam)
+            beta_new, _, _ = _solve_working(a, b, zwz, s_cur)
+            obj_cur = _poisson_deviance(y, np.exp(np.clip(x @ beta + offset, -30.0, 30.0))) + float(beta @ s_cur @ beta)
+            step, cand = 1.0, beta_new
+            obj_new = _poisson_deviance(y, np.exp(np.clip(x @ cand + offset, -30.0, 30.0))) + float(cand @ s_cur @ cand)
+            while obj_new > obj_cur and step > 1e-6:
+                step *= 0.5
+                cand = beta + step * (beta_new - beta)
+                obj_new = _poisson_deviance(y, np.exp(np.clip(x @ cand + offset, -30.0, 30.0))) + float(cand @ s_cur @ cand)
+            beta_delta = float(np.max(np.abs(cand - beta)))
+            beta = cand
             a, b, zwz = working(beta)
-            if stable >= 2:
+            if stable >= 2 and beta_delta <= max(tol * 1e2, 1e-6):
                 break
     s = _penalty_matrix(p, blocks, 10.0**log_lam)
 
@@ -242,6 +251,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
 
     distribution: ClassVar[str] = "poisson"
     link_function: ClassVar[str] = "log"
+    _SUPPORTS_FREE_EXPOSURE: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -262,6 +272,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         min_level_exposure: float = 100.0,
         max_pirls_iter: int = 50,
         pirls_tol: float = 1e-8,
+        exposure_treatment: ExposureTreatment = "offset",
     ) -> None:
         """Initialise un GAM de Poisson non ajusté à partir d'une spécification de GLM.
 
@@ -317,7 +328,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             spec.variables,
             include_risk_year=_YEAR in spec.variables,
             reference_prediction_year=reference_prediction_year,
-            exposure_treatment="offset",
+            exposure_treatment=exposure_treatment,
         )
 
     @classmethod
@@ -333,8 +344,14 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             Nouvelle instance non ajustée de `PoissonGAMFrequencyModel`.
         """
         hp = glm.hyperparameters
-        return cls(glm.spec, name=name or glm.name.replace("GLM", "GAM"), reference_prediction_year=glm.reference_prediction_year,
-                   min_level_exposure=float(hp["min_level_exposure"]), **kwargs)
+        kwargs.setdefault("exposure_treatment", glm.exposure_treatment)
+        return cls(
+            glm.spec,
+            name=name or glm.name.replace("GLM", "GAM"),
+            reference_prediction_year=glm.reference_prediction_year,
+            min_level_exposure=float(hp["min_level_exposure"]),
+            **kwargs,
+        )
 
     @property
     def spec(self) -> GLMSpec:
@@ -400,16 +417,18 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         ua = u[act]
         if np.unique(ua).size < _MIN_DISTINCT_FOR_SMOOTH:
             return None
-        w = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)[act]
+        exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
+        w = exposure[act]
         xa = numeric_values(variable, ds)[act]
         lo, hi = _domain(ua, w, self._boundary_quantiles)
         knots = _spline_knots(ua, w, lo, hi, self._n_basis, self._degree, self._knots)
         fill = float(np.median(ua))
         uf = np.where(act, u, fill)
         basis = _bspline_basis(uf, knots, self._degree, lo, hi) * act[:, None]
-        # Identifiabilité : spline orthogonale à la constante et à la pente de u sur le sous-ensemble actif.
-        constraints = np.vstack([act.astype(np.float64) @ basis, (uf * act) @ basis])
-        null_space = _constraint_null_space(constraints, self._n_basis)
+        w_full = np.where(act, exposure, 0.0)
+        # Identifiabilité : spline orthogonale à la constante et à la pente de u, pondérée par l'exposition.
+        constraints = np.vstack([w_full @ basis, (uf * w_full) @ basis])
+        null_space = _constraint_null_space(constraints)
         penalty = null_space.T @ _difference_penalty(self._n_basis, self._penalty_order) @ null_space
         for arr in (knots, null_space):
             arr.flags.writeable = False
@@ -432,10 +451,12 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         """Construit une marge B-splines centrée pour un terme produit tensoriel `ti`."""
         u, act = self._scale_values(sm["variable"], ds, sm["transform"], sm["shift"])
         ua = u[act]
-        w = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)[act]
+        exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
+        w = exposure[act]
         knots = _spline_knots(ua, w, sm["u_min"], sm["u_max"], self._n_inter_basis, self._degree, self._knots)
         basis = _bspline_basis(np.where(act, u, sm["u_fill"]), knots, self._degree, sm["u_min"], sm["u_max"]) * act[:, None]
-        center = _constraint_null_space((act.astype(np.float64) @ basis)[None, :], self._n_inter_basis)
+        w_full = np.where(act, exposure, 0.0)
+        center = _constraint_null_space((w_full @ basis)[None, :])
         knots.flags.writeable = False
         center.flags.writeable = False
         return (basis @ center) * act[:, None], {"variable": sm["variable"], "transform": sm["transform"], "shift": sm["shift"],
@@ -460,12 +481,16 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         act = act_a & act_b
         if not bool(act.any()):
             return None
-        ua_c = np.where(act, ua - float(np.mean(ua[act])), 0.0)
-        ub_c = np.where(act, ub - float(np.mean(ub[act])), 0.0)
-        # Orthogonalité à [1, u_a, u_b, u_a * u_b, par_col] sur le domaine actif : garantit une moyenne nulle,
-        # la séparation des effets principaux et l'absence de composante non pénalisée quand lambda -> +infini.
-        c_rows = np.vstack([act.astype(np.float64), ua_c, ub_c, ua_c * ub_c, par_col]) @ tensor
-        null_space = _constraint_null_space(c_rows, tensor.shape[1])
+        exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
+        w_full = np.where(act, exposure, 0.0)
+        w_act = exposure[act]
+        ua_mean = float(np.average(ua[act], weights=w_act))
+        ub_mean = float(np.average(ub[act], weights=w_act))
+        ua_c = np.where(act, ua - ua_mean, 0.0)
+        ub_c = np.where(act, ub - ub_mean, 0.0)
+        # Orthogonalité pondérée par l'exposition à [1, u_a, u_b, u_a * u_b, par_col] sur le domaine actif.
+        c_rows = np.vstack([w_full, w_full * ua_c, w_full * ub_c, w_full * ua_c * ub_c, w_full * par_col]) @ tensor
+        null_space = _constraint_null_space(c_rows)
         if null_space.shape[1] == 0:
             return None
         ka, kb = ma.shape[1], mb.shape[1]
@@ -492,7 +517,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         spec = learn_spec_fusions(self._spec, prepared_dataset, make_model=self._fusion_glm)
         par_spec = _parametric_spec(spec)
         design = GLMDesign.learn(par_spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
-        x_par, names_par, slices = design.build(prepared_dataset, years)
+        x_par, names_par, slices = self._build_parametric(design, prepared_dataset, years)
         smooths, blocks, cols, names = [], [], [x_par], list(names_par)
         start = x_par.shape[1]
         learned: dict[str, dict[str, Any]] = {}
@@ -549,14 +574,17 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         df_resid = max(n - edf_total, 1.0)
         phi = float(np.sum((y - mu) ** 2 / mu) / df_resid)
         loglik = float(np.sum(y * np.log(mu) - mu - scipy.special.gammaln(y + 1.0)))
-        mu0 = np.exp(offset) * float(y.sum() / np.exp(offset).sum())
+        exp_off = np.exp(np.clip(offset, -30.0, 30.0))
+        mu0 = exp_off * float(y.sum() / exp_off.sum())
         deviance = _poisson_deviance(y, mu)
         aic = -2.0 * loglik + 2.0 * edf_total
         lam_by_cols: dict[tuple[int, int], list[float]] = {}
         for blk, lam in zip(norm_blocks, log_lam):
             lam_by_cols.setdefault((blk.cols.start, blk.cols.stop), []).append(float(lam))
         for sm in smooths:
-            sm["log10_lambda"] = min(lam_by_cols[(sm["cols"].start, sm["cols"].stop)])
+            lams = tuple(lam_by_cols[(sm["cols"].start, sm["cols"].stop)])
+            sm["log10_lambdas"] = lams
+            sm["log10_lambda"] = min(lams)
             sm["edf"] = float(np.trace(hat[sm["cols"], sm["cols"]]))
         stats = {
             "n_obs": int(n), "n_params": int(p), "n_parametric": int(x_par.shape[1]), "edf_total": edf_total,
@@ -575,15 +603,31 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             _slices=MappingProxyType(slices), _covariance=cov, _stats=MappingProxyType(stats), dispersion=phi,
         )
 
+    def _build_parametric(self, design: GLMDesign, dataset: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
+        """Assemble la partie paramétrique et ajoute le régresseur d'exposition si le mode est libre."""
+        x_par, names_par, slices = design.build(dataset, years)
+        if self.exposure_treatment == "free":
+            col = self._log_exposure_covariate(dataset)[:, None]
+            slices = dict(slices)
+            slices[LOG_EXPOSURE_TERM] = slice(len(names_par), len(names_par) + 1)
+            x_par = np.column_stack([x_par, col])
+            names_par = (*names_par, LOG_EXPOSURE_TERM)
+        return x_par, names_par, slices
+
     def _fusion_glm(self, spec: GLMSpec) -> PoissonGLMFrequencyModel:
-        """Construit le GLM paramétrique utilisé pour apprendre les regroupements `fuse_level`."""
-        return PoissonGLMFrequencyModel(spec, name=f"{self._name}_fusion", reference_prediction_year=self._reference_prediction_year,
-                                        min_level_exposure=self._min_level_exposure)
+        """Construit le GLM paramétrique utilisé pour apprendre les regroupements `fuse_level` ou `fuse_steps`."""
+        return PoissonGLMFrequencyModel(
+            spec,
+            name=f"{self._name}_fusion",
+            reference_prediction_year=self._reference_prediction_year,
+            min_level_exposure=self._min_level_exposure,
+            exposure_treatment=self.exposure_treatment,  # type: ignore[arg-type]
+        )
 
     def _design_matrix(self, dataset: PolicyDataset) -> np.ndarray:
         """Assemble la matrice de design complète (partie paramétrique et termes lisses)."""
         assert self._design is not None and self._smooths is not None
-        x_par, _, _ = self._design.build(dataset, self._effective_risk_years(dataset))
+        x_par, _, _ = self._build_parametric(self._design, dataset, self._effective_risk_years(dataset))
         return np.column_stack([x_par, *(self._smooth_columns(s, dataset) for s in self._smooths)])
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
@@ -631,13 +675,14 @@ class PoissonGAMFrequencyModel(FrequencyModel):
                     "scale": s.get("transform", "tensor"),
                     "edf_nonlinear": s["edf"],
                     "log10_lambda": s["log10_lambda"],
+                    "log10_lambdas": s.get("log10_lambdas", (s["log10_lambda"],)),
                     "n_coefficients": int(s["null_space"].shape[1]),
                     "x_min": s.get("x_min", math.nan),
                     "x_max": s.get("x_max", math.nan),
                 }
                 for s in self._smooths
             ],
-            columns=["variable", "kind", "scale", "edf_nonlinear", "log10_lambda", "n_coefficients", "x_min", "x_max"],
+            columns=["variable", "kind", "scale", "edf_nonlinear", "log10_lambda", "log10_lambdas", "n_coefficients", "x_min", "x_max"],
         )
 
     def coefficient_table(self) -> pd.DataFrame:
@@ -658,11 +703,14 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             for i in range(sl.start, sl.stop):
                 owner[i] = term
         beta = self._beta[:k]
-        se = np.sqrt(np.clip(np.diag(self._covariance)[:k], 0.0, None) * float(self.dispersion))
+        phi_eff = max(float(self.dispersion), 1.0)
+        df_resid = float(self._stats["df_resid"])
+        t_crit = float(scipy.stats.t.ppf(0.975, df=df_resid))
+        se = np.sqrt(np.clip(np.diag(self._covariance)[:k], 0.0, None) * phi_eff)
         with np.errstate(divide="ignore", invalid="ignore"):
-            p_q = 2.0 * scipy.stats.t.sf(np.abs(beta / se), df=float(self._stats["df_resid"]))
+            p_q = 2.0 * scipy.stats.t.sf(np.abs(beta / se), df=df_resid)
         return pd.DataFrame({"column": self._names[:k], "term": [owner[i] for i in range(k)], "beta": beta, "relativity": np.exp(beta),
-                             "ci_low": np.exp(beta - _Z95 * se), "ci_high": np.exp(beta + _Z95 * se), "se_quasipoisson": se, "p_quasipoisson": p_q})
+                             "ci_low": np.exp(beta - t_crit * se), "ci_high": np.exp(beta + t_crit * se), "se_quasipoisson": se, "p_quasipoisson": p_q})
 
     def smooth_effect(self, variable: str, grid: Optional[Sequence[float]] = None, *, reference: Optional[float] = None) -> pd.DataFrame:
         """Calcule l'effet principal complet d'une variable lissée relativement à une valeur de référence.
@@ -698,8 +746,10 @@ class PoissonGAMFrequencyModel(FrequencyModel):
 
         lmat = rows(xs) - rows(np.array([ref]))
         eff = lmat @ self._beta
-        se = np.sqrt(np.clip(np.einsum("ij,jk,ik->i", lmat, self._covariance * float(self.dispersion), lmat), 0.0, None))
-        return pd.DataFrame({"x": xs, "relativity": np.exp(eff), "ci_low": np.exp(eff - _Z95 * se), "ci_high": np.exp(eff + _Z95 * se)})
+        phi_eff = max(float(self.dispersion), 1.0)
+        t_crit = float(scipy.stats.t.ppf(0.975, df=float(self._stats["df_resid"])))
+        se = np.sqrt(np.clip(np.einsum("ij,jk,ik->i", lmat, self._covariance * phi_eff, lmat), 0.0, None))
+        return pd.DataFrame({"x": xs, "relativity": np.exp(eff), "ci_low": np.exp(eff - t_crit * se), "ci_high": np.exp(eff + t_crit * se)})
 
     def _rep_ok(self) -> bool:
         """Vérifie la validité des hyperparamètres et la cohérence de l'état d'ajustement."""

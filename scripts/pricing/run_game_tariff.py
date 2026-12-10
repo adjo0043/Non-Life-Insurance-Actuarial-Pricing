@@ -11,9 +11,11 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import scipy.stats  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 for _path in (PROJECT_ROOT / "src", PROJECT_ROOT / "scripts" / "severity"):
@@ -22,9 +24,13 @@ for _path in (PROJECT_ROOT / "src", PROJECT_ROOT / "scripts" / "severity"):
 
 from actuarial_pricing.domain.dataset import PolicyDataset  # noqa: E402
 from actuarial_pricing.domain.exceptions import ModelingPhase  # noqa: E402
-from actuarial_pricing.modeling.base import FrequencyModel, NUMERIC_FEATURES, SeverityModel  # noqa: E402
+from actuarial_pricing.modeling.base import FrequencyModel, NUMERIC_FEATURES, SeverityModel, cumulative_phase_features  # noqa: E402
+from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
+from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel, load_glm  # noqa: E402
+from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel  # noqa: E402
+from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomForestFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.severity import (  # noqa: E402
     BaselineMeanSeverityModel,
     CompositeSplicedSeverityModel,
@@ -66,12 +72,161 @@ def _default_freq_spec(peril: str) -> GLMSpec:
         )
     )
 
+_FREQ_ML_FEATURES: tuple[str, ...] = tuple(
+    f
+    for f in cumulative_phase_features(PHASE)
+    + ("flg_driv_m_age", "flg_driv_y_age", "flg_veh_age", "flg_missing_ycf")
+    if f != "veh_years_claim_free"
+)
+
+def _read_csv_peril_row(path: Path, peril: str) -> pd.Series | None:
+    """Lit la ligne correspondant à `peril` dans un tableau CSV de synthèse s'il existe."""
+    if not path.exists():
+        return None
+    df = pd.read_csv(path, sep=";", encoding="utf-8")
+    if "peril" not in df.columns:
+        return None
+    sub = df[df["peril"].astype(str).str.lower() == peril.lower()]
+    return None if sub.empty else sub.iloc[0]
+
+def _row_val(row: pd.Series | None, col: str, cast: Any, default: Any) -> Any:
+    """Extrait une valeur typée depuis une ligne de synthèse ou renvoie `default`."""
+    if row is not None and col in row.index and pd.notna(row[col]) and str(row[col]).strip() != "":
+        return cast(row[col])
+    return default
+
+def _as_bool(value: Any) -> bool:
+    """Convertit une chaîne issue d'un CSV de synthèse en booléen."""
+    return str(value).strip().lower() in ("true", "1", "1.0", "vrai")
+
 def _resolve_frequency_model(peril: str, root: Path, family: str) -> FrequencyModel:
     """Charge le modèle de fréquence retenu pour `peril` selon la famille demandée."""
     spec_path = root / "frequence_glm" / f"glm_{peril}_spec.json"
     glm = load_glm(spec_path) if spec_path.exists() else PoissonGLMFrequencyModel(_default_freq_spec(peril), name=f"GLM_{peril}")
-    if family == "gam":
-        return PoissonGAMFrequencyModel.from_glm(glm)
+
+    chosen = family.lower()
+    if chosen == "auto":
+        cmp_path = root / "frequence_comparaison" / f"comparison_{peril}_summary.csv"
+        if cmp_path.exists():
+            cmp_df = pd.read_csv(cmp_path, sep=";", encoding="utf-8")
+            if not cmp_df.empty and "meilleur_cv" in cmp_df.columns:
+                best_lbl = str(cmp_df.iloc[0]["meilleur_cv"]).strip().upper()
+                chosen = {
+                    "GLM": "glm",
+                    "GAM": "gam",
+                    "GLM+GBM": "boosted_glm",
+                    "RF": "rf",
+                    "GBM": "gbm",
+                    "NN": "nn",
+                }.get(best_lbl, "glm")
+            else:
+                chosen = "glm"
+        else:
+            chosen = "glm"
+
+    if chosen == "gam":
+        row = _read_csv_peril_row(root / "frequence_gam" / "summary_gam.csv", peril)
+        return PoissonGAMFrequencyModel.from_glm(
+            glm,
+            criterion=_row_val(row, "criterion", str, "ubre"),
+            gamma=_row_val(row, "gamma", float, 1.5),
+            n_basis=_row_val(row, "n_basis", lambda v: int(float(v)), 12),
+            knots=_row_val(row, "knots", str, "hybrid"),
+            interaction_smooths=_row_val(row, "interaction_smooths", _as_bool, False),
+        )
+    if chosen == "boosted_glm":
+        row = _read_csv_peril_row(root / "frequence_boosted_glm" / "summary_boosted_glm.csv", peril)
+        if row is None:
+            return glm
+        extra = {"max_cat_to_onehot": int(float(row["max_cat_to_onehot"]))} if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"]) else {}
+        return BoostedGLMFrequencyModel(
+            glm,
+            _FREQ_ML_FEATURES,
+            n_estimators=_row_val(row, "n_trees", lambda v: int(float(v)), 0),
+            learning_rate=_row_val(row, "learning_rate", float, 0.01),
+            interaction_depth=_row_val(row, "interaction_depth", lambda v: int(float(v)), 2),
+            min_child_samples=_row_val(row, "min_leaf", lambda v: int(float(v)), 1000),
+            subsample=_row_val(row, "subsample", float, 0.5),
+            colsample_bytree=_row_val(row, "colsample_bytree", float, 0.75),
+            min_sum_hessian_in_leaf=_row_val(row, "min_sum_hessian_in_leaf", float, 5.0),
+            reg_lambda=_row_val(row, "reg_lambda", float, 10.0),
+            geo_granularity=_row_val(row, "geo_granularity", str, "province_region"),
+            min_category_exposure=_row_val(row, "min_category_exposure", float, 1000.0),
+            random_state=CV_SEED,
+            include_risk_year=True,
+            backend=_row_val(row, "backend", str, "lightgbm"),
+            **extra,
+        )
+    if chosen == "gbm":
+        row = _read_csv_peril_row(root / "frequence_gbm" / "summary_gbm.csv", peril)
+        if row is None:
+            return glm
+        monotone = _row_val(row, "monotone_constraints", lambda v: json.loads(str(v)), {})
+        extra = {"max_cat_to_onehot": int(float(row["max_cat_to_onehot"]))} if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"]) else {}
+        return GBMFrequencyModel(
+            PHASE,
+            _FREQ_ML_FEATURES,
+            n_estimators=_row_val(row, "n_trees", lambda v: int(float(v)), 1000),
+            learning_rate=_row_val(row, "learning_rate", float, 0.01),
+            interaction_depth=_row_val(row, "interaction_depth", lambda v: int(float(v)), 2),
+            min_child_samples=_row_val(row, "min_leaf", lambda v: int(float(v)), 1000),
+            subsample=_row_val(row, "subsample", float, 0.5),
+            colsample_bytree=_row_val(row, "colsample_bytree", float, 0.75),
+            min_sum_hessian_in_leaf=_row_val(row, "min_sum_hessian_in_leaf", float, 5.0),
+            reg_lambda=_row_val(row, "reg_lambda", float, 10.0),
+            validation_fraction=None,
+            monotone_constraints=monotone or None,
+            geo_granularity=_row_val(row, "geo_granularity", str, "province_region"),
+            min_category_exposure=_row_val(row, "min_category_exposure", float, 1000.0),
+            random_state=CV_SEED,
+            include_risk_year=True,
+            backend=_row_val(row, "backend", str, "lightgbm"),  # type: ignore[arg-type]
+            **extra,
+        )
+    if chosen == "rf":
+        row = _read_csv_peril_row(root / "frequence_rf" / "summary_rf.csv", peril)
+        if row is None:
+            return glm
+        return PoissonRandomForestFrequencyModel(
+            PHASE,
+            _FREQ_ML_FEATURES,
+            n_estimators=_row_val(row, "n_trees", lambda v: int(float(v)), 500),
+            max_features=_row_val(row, "mtry", lambda v: int(float(v)), 4),
+            min_samples_leaf=_row_val(row, "nodesize", lambda v: int(float(v)), 1000),
+            min_leaf_exposure=_row_val(row, "min_leaf_exposure", float, 50.0),
+            leaf_prior_gamma=_row_val(row, "leaf_prior_gamma", float, 1.0),
+            geo_granularity=_row_val(row, "geo_granularity", str, "province_region"),
+            min_category_exposure=_row_val(row, "min_category_exposure", float, 1000.0),
+            cat_smooth=_row_val(row, "cat_smooth", float, 50.0),
+            compute_oob=False,
+            random_state=CV_SEED,
+            include_risk_year=True,
+        )
+    if chosen == "nn":
+        row = _read_csv_peril_row(root / "frequence_nn" / "summary_nn.csv", peril)
+        if row is None:
+            return glm
+        layers = tuple(int(h) for h in str(row["layers"]).split("-"))
+        raw_ep = str(row["epochs"]).strip().lower()
+        epochs = 0 if raw_ep in ("arrêt", "arret", "0", "0.0") else int(float(raw_ep))
+        stop = dict(max_epochs=300, validation_fraction=0.15) if epochs == 0 else dict(max_epochs=epochs, validation_fraction=None)
+        return PoissonNeuralNetworkFrequencyModel(
+            PHASE,
+            _FREQ_ML_FEATURES,
+            hidden_layers=layers,
+            l2_penalty=_row_val(row, "l2", float, 1e-4),
+            n_networks=_row_val(row, "n_networks", lambda v: int(float(v)), 5),
+            activation="tanh",
+            numeric_scaling=_row_val(row, "numeric_scaling", str, "standard"),
+            learning_rate=_row_val(row, "learning_rate", float, 0.003),
+            batch_size=_row_val(row, "batch_size", lambda v: int(float(v)), 1024),
+            patience=20,
+            geo_granularity=_row_val(row, "geo_granularity", str, "region"),
+            min_category_exposure=_row_val(row, "min_category_exposure", float, 1000.0),
+            random_state=CV_SEED,
+            include_risk_year=True,
+            **stop,
+        )
     return glm
 
 def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[SeverityModel, str]:
@@ -80,8 +235,14 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
     if spec_path.exists():
         glm = load_severity_glm(spec_path)
     else:
-        feats = ("driv_m_age", "veh_age", "veh_power", "veh_value", "veh_type", "geo_postcode_2digits") if peril == "md" else ("driv_m_age", "geo_postcode_2digits")
-        glm = GammaGLMSeverityModel(PHASE, feats, alpha=1e-4 if peril == "md" else 5e-3, geo_granularity="region")
+        feats = ("driv_m_age", "flg_missing_ycf") if peril == "md" else ("veh_value",)
+        glm = GammaGLMSeverityModel(
+            PHASE,
+            feats,
+            alpha=1e-4 if peril == "md" else 5e-3,
+            geo_granularity="region",
+            include_risk_year=peril == "md",
+        )
 
     chosen = family
     if family == "auto":
@@ -92,17 +253,20 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
             chosen = "glm"
 
     if chosen in ("gam", "gam_md", "gam_bi"):
-        core_num = ("driv_m_age", "veh_value") if peril == "md" else ("driv_m_age",)
-        gam_feats = tuple(f for f in dict.fromkeys([*glm.features, *core_num]) if f != "veh_years_claim_free")
-        smooth_terms = tuple(f for f in gam_feats if f in NUMERIC_FEATURES)
+        row = _read_csv_peril_row(root / "severite_gam" / "summary_sev_gam.csv", peril)
+        sm_method = _row_val(row, "smoothing_method", str, "gcv")
+        gamma_gcv = _row_val(row, "gamma_gcv", float, 1.5)
+        lam = _row_val(row, "smoothing_lambda", float, 10.0)
+        extra_smooth = () if any(f in NUMERIC_FEATURES for f in glm.features) else ("driv_m_age",)
         return (
-            GAMSeverityModel(
-                PHASE,
-                gam_feats,
-                spline_terms=smooth_terms,
+            GAMSeverityModel.from_glm(
+                glm,
                 n_splines=7 if peril == "md" else 5,
-                smoothing_lambda=10.0 if peril == "md" else 50.0,
-                geo_granularity=glm.geo_granularity,  # type: ignore[arg-type]
+                spline_order=3,
+                gamma_gcv=gamma_gcv,
+                smoothing_method=sm_method,  # type: ignore[arg-type]
+                smoothing_lambda=lam,
+                extra_smooth_features=extra_smooth,
             ),
             "GAM",
         )
@@ -111,13 +275,13 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
         return BaselineMeanSeverityModel(PHASE), "Baseline"
     if chosen == "baseline_annuel":
         alpha = float(dict(glm.hyperparameters).get("alpha", 1e-4 if peril == "md" else 5e-3))
-        return GammaGLMSeverityModel(PHASE, ("veh_type",), alpha=alpha, min_level_claims=1e9, include_risk_year=True), "Baseline_Annuel"
+        return GammaGLMSeverityModel(PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True), "Baseline_Annuel"
     if chosen in ("composite_gpd", "composite") and peril == "md":
         return CompositeSplicedSeverityModel(glm, threshold_quantile=0.95), "Composite_GPD"
     if chosen == "glm_lognormal":
         hp = dict(glm.hyperparameters)
         hp["distribution_family"] = "lognormal"
-        return GammaGLMSeverityModel(PHASE, glm.features, **hp), "GLM_LogNormal"
+        return GammaGLMSeverityModel(PHASE, glm.features, include_risk_year=glm.include_risk_year, **hp), "GLM_LogNormal"
     if chosen != "glm":
         raise ValueError(f"modèle de sévérité inconnu pour le péril {peril!r} : {chosen!r}")
     return glm, "GLM"
@@ -159,20 +323,68 @@ def _fit_single_peril_engine(
     """Ajuste les modèles fréquence et sévérité d'un péril puis assemble le moteur tarifaire calibré."""
     f_fit = freq_model.fit(prepared_ds)
     s_fit = sev_model.fit(prepared_ds)
-    if isinstance(s_fit, CompositeSplicedSeverityModel):
-        attr_m, prop_m, exc_m = s_fit.components
-        return TechnicalTariffEngine(
-            freq_model=f_fit,
-            sev_model=attr_m,
-            propensity_model=prop_m,
-            excess_sev_model=exc_m,
-            calibration_factor=calibration_factor * s_fit.total_balance_factor,
-        )
     return TechnicalTariffEngine(
         freq_model=f_fit,
         sev_model=s_fit,
         calibration_factor=calibration_factor,
     )
+
+def _freq_sev_independence_diagnostic(
+    peril: str,
+    ds: PolicyDataset,
+    oof_freq: np.ndarray,
+    oof_sev: np.ndarray,
+) -> dict[str, float | int | str]:
+    """Évalue hors pli l'indépendance conditionnelle entre fréquence prédite et résidu de sévérité."""
+    counts = np.asarray(ds.column_array("claim_number"), dtype=np.float64)
+    amounts = np.asarray(ds.column_array("claim_amount"), dtype=np.float64)
+    expo = np.maximum(np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64), 1e-12)
+    hit = counts >= 1.0
+    n_clm = int(np.sum(hit))
+    lam_hat = np.maximum(oof_freq[hit] / expo[hit], 1e-12)
+    obs_sev = amounts[hit] / counts[hit]
+    exp_sev = np.maximum(oof_sev[hit], 1e-12)
+    x = np.log(lam_hat)
+    y = np.log(np.maximum(obs_sev / exp_sev, 1e-12))
+
+    x_c = x - float(np.mean(x))
+    sxx = float(np.sum(x_c * x_c))
+    if n_clm > 2 and sxx > 1e-12:
+        slope = float(np.sum(x_c * (y - float(np.mean(y)))) / sxx)
+        resid = (y - float(np.mean(y))) - slope * x_c
+        se_slope = float(np.sqrt(max(float(np.sum(resid * resid)) / float(n_clm - 2), 0.0) / sxx))
+        t_stat = slope / se_slope if se_slope > 0.0 else 0.0
+        p_val = float(2.0 * scipy.stats.t.sf(abs(t_stat), df=n_clm - 2))
+    else:
+        slope, t_stat, p_val = float("nan"), float("nan"), float("nan")
+
+    sp = scipy.stats.spearmanr(x, y) if n_clm > 2 else None
+    sp_rho = float(sp.statistic) if sp is not None and np.isfinite(sp.statistic) else float("nan")
+    sp_p = float(sp.pvalue) if sp is not None and np.isfinite(sp.pvalue) else float("nan")
+
+    n_q = min(5, n_clm)
+    if n_q >= 2 and float(np.ptp(lam_hat)) > 1e-12:
+        bins = np.asarray(pd.qcut(lam_hat, q=n_q, labels=False, duplicates="drop"), dtype=np.int64)
+        oes = [
+            float(np.sum(counts[hit][bins == b] * obs_sev[bins == b]) / max(float(np.sum(counts[hit][bins == b] * exp_sev[bins == b])), 1e-12))
+            for b in sorted(set(bins.tolist()))
+        ]
+        oe_min, oe_max = min(oes), max(oes)
+    else:
+        oe_tot = float(np.sum(counts[hit] * obs_sev) / max(float(np.sum(counts[hit] * exp_sev)), 1e-12))
+        oe_min, oe_max = oe_tot, oe_tot
+
+    return {
+        "peril": peril,
+        "n_sinistres": n_clm,
+        "pente_log_lambda": slope,
+        "t_stat": t_stat,
+        "p_value": p_val,
+        "spearman_rho": sp_rho,
+        "spearman_p": sp_p,
+        "oe_quintile_freq_min": oe_min,
+        "oe_quintile_freq_max": oe_max,
+    }
 
 def main() -> None:
     """Valide hors pli le tarif MD + BI, le compare aux périls fusionnés et exporte les prédictions `game`."""
@@ -181,7 +393,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", "-i", default="Data/sample_auto_ulb.csv")
     parser.add_argument("--outdir", "-o", default="outputs/tarif_game")
-    parser.add_argument("--freq-family", choices=("glm", "gam"), default="glm", help="Famille de fréquence assemblée")
+    parser.add_argument(
+        "--freq-family",
+        choices=("auto", "glm", "gam", "boosted_glm", "gbm", "rf", "nn"),
+        default="glm",
+        help="Famille de fréquence assemblée",
+    )
     parser.add_argument("--sev-family", choices=("auto", "glm", "gam", "composite_gpd", "glm_lognormal", "baseline", "baseline_annuel"), default="auto")
     parser.add_argument(
         "--scope",
@@ -212,6 +429,9 @@ def main() -> None:
     # Évaluation hors pli et calibration d'équilibre par péril (MD et BI séparés).
     peril_oof: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
     engines_fitted: dict[str, TechnicalTariffEngine] = {}
+    full_cal_factors: dict[str, float] = {}
+    full_balance: dict[str, float] = {}
+    indep_rows: list[dict[str, float | int | str]] = []
     game_prepared_md: PolicyDataset | None = None
 
     for peril, obs_loss in (("md", loss_md_obs), ("bi", loss_bi_obs)):
@@ -226,10 +446,21 @@ def main() -> None:
         print(f"[{peril.upper()}] Assemblage : Fréquence={type(f_mod).__name__}, Sévérité={s_label}", flush=True)
 
         oof_f, oof_s, oof_pp = _oof_pure_premium(f_mod, s_mod, folds_p, n_train)
-        cal_factor = float(np.sum(obs_loss) / max(float(np.sum(oof_pp)), 1e-12))
-        oof_pp_cal = cal_factor * oof_pp
-        peril_oof[peril] = (oof_f, oof_s, oof_pp_cal, cal_factor)
-        engines_fitted[peril] = _fit_single_peril_engine(f_mod, s_mod, prep_tr, cal_factor)
+        indep_rows.append(_freq_sev_independence_diagnostic(peril, ds_p, oof_f, oof_s))
+        oof_cal_factor = float(np.sum(obs_loss) / max(float(np.sum(oof_pp)), 1e-12))
+        oof_pp_cal = oof_cal_factor * oof_pp
+        peril_oof[peril] = (oof_f, oof_s, oof_pp_cal, oof_cal_factor)
+
+        # Calibration exacte du moteur ajusté sur 100 % de train (distincte du facteur OOF de validation)
+        uncal_engine = _fit_single_peril_engine(f_mod, s_mod, prep_tr, 1.0)
+        raw_full_pp = uncal_engine.predict_technical_premium(prep_tr)
+        full_cal_factor = float(np.sum(obs_loss) / max(float(np.sum(raw_full_pp)), 1e-12))
+        full_cal_factors[peril] = full_cal_factor
+        engines_fitted[peril] = uncal_engine.with_recalibrated_factor(full_cal_factor)
+        full_pp = engines_fitted[peril].predict_technical_premium(prep_tr)
+        full_balance[peril] = float(np.sum(obs_loss) / max(float(np.sum(full_pp)), 1e-12))
+
+    save_table(outdir, "tariff_freq_sev_independence", pd.DataFrame(indep_rows), show=True)
 
     assert game_prepared_md is not None
     oof_tot_sep = peril_oof["md"][2] + peril_oof["bi"][2]
@@ -250,6 +481,10 @@ def main() -> None:
                 "charge_totale_pred_oof_eur": float(np.sum(oof_tot_sep)),
                 "calibration_md": peril_oof["md"][3],
                 "calibration_bi": peril_oof["bi"][3],
+                "calibration_full_md": full_cal_factors["md"],
+                "calibration_full_bi": full_cal_factors["bi"],
+                "equilibre_full_md": full_balance["md"],
+                "equilibre_full_bi": full_balance["bi"],
                 "rmse_contrat_eur": float(np.sqrt(np.mean((loss_tot_obs - oof_tot_sep) ** 2))),
             },
             {
@@ -258,6 +493,10 @@ def main() -> None:
                 "charge_totale_pred_oof_eur": float(np.sum(oof_pp_pool)),
                 "calibration_md": float("nan"),
                 "calibration_bi": float("nan"),
+                "calibration_full_md": float("nan"),
+                "calibration_full_bi": float("nan"),
+                "equilibre_full_md": float("nan"),
+                "equilibre_full_bi": float("nan"),
                 "rmse_contrat_eur": float(np.sqrt(np.mean((loss_tot_obs - oof_pp_pool) ** 2))),
             },
         ]

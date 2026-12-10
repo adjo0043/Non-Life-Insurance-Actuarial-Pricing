@@ -537,8 +537,9 @@ def severity_inflation_index(
         dataset: Jeu de données à cibles observées.
         base_year: Exercice de référence ramené au facteur 1,0.
         cap_quantile: Quantile optionnel dans `(0, 1)` (ex. `0.95`) plafonnant les coûts
-            unitaires `S_i = C_i / N_i` avant le calcul de `S_t` afin d'éviter que quelques
-            sinistres extrêmes ne biaisent l'indice d'un exercice. `None` conserve la moyenne brute.
+            unitaires `S_i = C_i / N_i` exercice par exercice avant le calcul de `S_t` afin d'éviter
+            qu'un plafond nominal unique ne biaise l'indice ou que quelques sinistres extrêmes ne
+            dominent un exercice. `None` conserve la moyenne brute.
 
     Returns:
         Mapping en lecture seule `{exercice: facteur}`.
@@ -562,12 +563,17 @@ def severity_inflation_index(
         pos = n >= 1.0
         if not bool(np.any(pos)):
             raise ValueError("No positive claim found: cannot build a capped severity index.")
-        unit_sev = np.zeros_like(c, dtype=np.float64)
-        unit_sev[pos] = c[pos] / n[pos]
-        cap_val = float(np.quantile(unit_sev[pos], float(cap_quantile)))
-        c_eff = np.where(pos, n * np.minimum(unit_sev, cap_val), 0.0)
-    else:
-        c_eff = c
+
+    def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+        if values.size == 1:
+            return float(values[0])
+        order = np.argsort(values, kind="mergesort")
+        v_s = values[order]
+        w_s = weights[order]
+        if np.allclose(w_s, w_s[0]):
+            return float(np.quantile(v_s, q))
+        cdf = (np.cumsum(w_s) - 0.5 * w_s) / max(float(np.sum(w_s)), 1e-12)
+        return float(np.interp(q, cdf, v_s))
 
     sev: dict[int, float] = {}
     for y in years:
@@ -575,7 +581,14 @@ def severity_inflation_index(
         n_sum = float(n[m].sum())
         if n_sum <= 0.0:
             raise ValueError(f"No claim in year {y}: cannot build a severity index.")
-        sev_y = float(c_eff[m].sum() / n_sum)
+        if cap_quantile is not None:
+            m_pos = m & (n >= 1.0)
+            unit_y = c[m_pos] / n[m_pos]
+            w_y = n[m_pos]
+            cap_y = _weighted_quantile(unit_y, w_y, float(cap_quantile))
+            sev_y = float(np.sum(w_y * np.minimum(unit_y, cap_y)) / n_sum)
+        else:
+            sev_y = float(c[m].sum() / n_sum)
         if sev_y <= 0.0:
             raise ValueError(f"Non-positive severity in year {y}: cannot build a severity index.")
         sev[y] = sev_y

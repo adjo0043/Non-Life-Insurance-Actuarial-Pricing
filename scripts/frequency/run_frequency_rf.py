@@ -1,9 +1,10 @@
 """Ajuste une forêt aléatoire de fréquence pour les périls matériel (MD) et corporel (BI).
 
 Pour chaque péril, une grille sur `mtry` et la taille minimale des feuilles est criblée par
-déviance hors sac, puis les cinq meilleurs couples sont confirmés en validation croisée 5 plis
-avec mise à l'échelle des feuilles à 80 %. Le modèle retenu applique la règle de parcimonie à une
-erreur-type appariée et produit `rf_<péril>_*.csv`, les figures `fig_rf_<péril>_*.png`,
+déviance hors sac (encodage en sac par arbre), puis les cinq meilleurs couples et le meilleur
+`mtry` de chaque taille de feuille plus parcimonieuse sont confirmés en validation croisée 5 plis
+avec mise à l'échelle des feuilles à 80 %. Le modèle retenu minimise la déviance moyenne de
+validation croisée et produit `rf_<péril>_*.csv`, les figures `fig_rf_<péril>_*.png`,
 `game_predictions_rf_<péril>.csv` et `summary_rf.csv`.
 """
 
@@ -64,12 +65,12 @@ N_CONFIRMED = 5
 IGNORED = frozenset({"compute_oob", "n_jobs"})
 
 def _rf(peril: str, mtry: int, nodesize: int, n_trees: int, seed: int, *, oob: bool, leaf_scale: float = 1.0) -> PoissonRandomForestFrequencyModel:
-    """Construit une forêt aléatoire de fréquence avec mise à l'échelle éventuelle des feuilles."""
+    """Construit une forêt aléatoire de fréquence avec mise à l'échelle éventuelle des seuils de volume."""
     st = SETTINGS[peril]
     return PoissonRandomForestFrequencyModel(
         PHASE, ML_FEATURES, n_estimators=n_trees, max_features=mtry, min_samples_leaf=max(1, int(round(leaf_scale * nodesize))),
         min_leaf_exposure=leaf_scale * st["min_leaf_exposure"], leaf_prior_gamma=st["leaf_prior_gamma"],
-        geo_granularity=GEO_GRANULARITY, min_category_exposure=st["min_category_exposure"], cat_smooth=st["cat_smooth"],
+        geo_granularity=GEO_GRANULARITY, min_category_exposure=leaf_scale * st["min_category_exposure"], cat_smooth=st["cat_smooth"],
         compute_oob=oob, random_state=seed, include_risk_year=True,
     )
 
@@ -92,6 +93,25 @@ def oob_grid(data: PerilData, n_trees: int, seed: int) -> pd.DataFrame:
             rows.append({"mtry": mtry, "nodesize": nodesize, "dev_oob": be["oob_mean_deviance"], "temps_s": time.time() - start})
             print(f"[{data.tag}] mtry={mtry:2d}  nodesize={nodesize:5d}  déviance hors sac={rows[-1]['dev_oob']:.6f}  ({rows[-1]['temps_s']:.0f} s)", flush=True)
     return pd.DataFrame(rows)
+
+def select_cv_candidates(grid: pd.DataFrame, top_k: int = N_CONFIRMED) -> pd.DataFrame:
+    """Sélectionne les candidats à confirmer en 5-CV : top `top_k` hors sac et meilleurs réglages plus parcimonieux.
+
+    Args:
+        grid: Grille des déviances hors sac contenant les colonnes `mtry`, `nodesize` et `dev_oob`.
+        top_k: Nombre minimal de meilleurs couples hors sac retenus globalement.
+
+    Returns:
+        Sous-ensemble dédupliqué et trié par déviance hors sac croissante.
+    """
+    min_ns = int(grid.loc[grid["dev_oob"].idxmin(), "nodesize"])
+    parts = [grid.nsmallest(top_k, "dev_oob")]
+    for ns in sorted(int(v) for v in grid["nodesize"].unique()):
+        if ns > min_ns:
+            sub = grid[grid["nodesize"] == ns]
+            parts.append(sub.nsmallest(1, "dev_oob"))
+    combined = pd.concat(parts, ignore_index=True)
+    return combined.drop_duplicates(subset=["mtry", "nodesize"], keep="first").sort_values("dev_oob").reset_index(drop=True)
 
 def select_1se(cv_grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
     """Sélectionne le couple le plus parcimonieux à moins d'une erreur-type appariée du minimum 5-CV.
@@ -138,7 +158,7 @@ def plot_grid(data: PerilData, grid: pd.DataFrame, best: pd.Series, outdir: Path
         ax.plot(sub["mtry"], sub["dev_oob"], marker="o", ms=4, lw=1.5, label=f"nodesize = {ns}")
     chosen = grid[(grid["mtry"] == best["mtry"]) & (grid["nodesize"] == best["nodesize"])]
     ax.scatter(chosen["mtry"], chosen["dev_oob"], s=140, facecolors="none", edgecolors="#222222", lw=2, zorder=5,
-               label=f"retenue en 5-CV, règle 1-SE (mtry={int(best['mtry'])}, nodesize={int(best['nodesize'])})")
+               label=f"retenue en 5-CV, minimum 5-CV (mtry={int(best['mtry'])}, nodesize={int(best['nodesize'])})")
     ax.set_xticks(sorted(grid["mtry"].unique()))
     ax.set_xlabel("Variables tirées par nœud (mtry)")
     ax.set_ylabel("Déviance moyenne hors sac")
@@ -204,39 +224,43 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     cache_dir = resolve_oof_cache_dir(outdir)
     grid = oob_grid(data, args.grid_trees, args.seed)
     save_table(outdir, f"rf_{peril}_grid_oob", grid)
+    candidates = select_cv_candidates(grid, N_CONFIRMED)
+    print(f"[{data.tag}] confirmation 5-CV ({args.trees} arbres) sur {len(candidates)} candidats retenus ...", flush=True)
     rows = []
-    for _, cand in grid.nsmallest(N_CONFIRMED, "dev_oob").iterrows():
+    for _, cand in candidates.iterrows():
+        t_cv = time.time()
         mtry, nodesize = int(cand["mtry"]), int(cand["nodesize"])
         model = _rf(peril, mtry, nodesize, args.trees, args.seed, oob=False, leaf_scale=CV_LEAF_SCALE)
         cv, _, _ = cross_validate(model, data, cache_dir, cache_key("RF", peril), ignore_hyperparams=IGNORED)
         rows.append({"mtry": mtry, "nodesize": nodesize, "nodesize_cv": model.hyperparameters["min_samples_leaf"],
                      "dev_oob": float(cand["dev_oob"]), "dev_cv": cv.mean_score, "dev_cv_sd": cv.std_score,
                      **{f"pli_{k + 1}": s for k, s in enumerate(cv.fold_scores)}})
-        print(f"[{data.tag}] 5-CV mtry={mtry:2d}  nodesize={nodesize:5d}  déviance={cv.mean_score:.6f}", flush=True)
-    cv_grid, best_min, best = select_1se(pd.DataFrame(rows), data)
+        print(f"[{data.tag}] 5-CV mtry={mtry:2d}  nodesize={nodesize:5d}  déviance={cv.mean_score:.6f}  ({time.time() - t_cv:.0f} s)", flush=True)
+    cv_grid, best_min, best_1se = select_1se(pd.DataFrame(rows), data)
     save_table(outdir, f"rf_{peril}_grid_cv", cv_grid, show=True)
-    mtry, nodesize = int(best["mtry"]), int(best["nodesize"])
+    mtry, nodesize = int(best_min["mtry"]), int(best_min["nodesize"])
     # Relu dans le cache : la forêt retenue a déjà été validée ci-dessus.
     cv_model = _rf(peril, mtry, nodesize, args.trees, args.seed, oob=False, leaf_scale=CV_LEAF_SCALE)
     cv, oof, _ = cross_validate(cv_model, data, cache_dir, cache_key("RF", peril), ignore_hyperparams=IGNORED)
     glm, glm_cv = glm_benchmark(data, outdir)
     rf = _rf(peril, mtry, nodesize, args.trees, args.seed, oob=True).fit(data.prepared)
     row = assess(f"RF_{peril}", cv, oof, data, glm_cv)
-    row |= {"mtry": mtry, "nodesize": nodesize, "nodesize_cv": int(best["nodesize_cv"]), "cv_leaf_scale": CV_LEAF_SCALE,
-            "n_trees": args.trees, **SETTINGS[peril], "geo_granularity": GEO_GRANULARITY,
+    row |= {"mtry": mtry, "nodesize": nodesize, "nodesize_cv": int(best_min["nodesize_cv"]), "cv_leaf_scale": CV_LEAF_SCALE,
+            "n_trees": args.trees, **SETTINGS[peril], "geo_granularity": GEO_GRANULARITY, "selection": "min-CV",
             "mtry_min_cv": int(best_min["mtry"]), "nodesize_min_cv": int(best_min["nodesize"]), "dev_cv_min": float(best_min["dev_cv"]),
-            "dev_oob": rf._backend["oob_mean_deviance"]}
+            "mtry_1se": int(best_1se["mtry"]), "nodesize_1se": int(best_1se["nodesize"]), "dev_cv_1se": float(best_1se["dev_cv"]),
+            "train_mean_deviance": float(rf._backend["train_mean_deviance"]), "dev_oob": float(rf._backend["oob_mean_deviance"])}
     importance = rf.permutation_importance(data.prepared, random_state=args.seed)
     save_table(outdir, f"rf_{peril}_importance", importance, show=True)
     path_df = rf.oob_deviance_path(data.prepared)
     save_table(outdir, f"rf_{peril}_oob_path", path_df)
     write_game_predictions(rf, data, outdir, "rf")
-    plot_grid(data, grid, best, outdir)
+    plot_grid(data, grid, best_min, outdir)
     plot_importance(data, importance, outdir)
     plot_oob_path(data, path_df, outdir)
     plot_partial_dependence(rf, glm, data, outdir / f"fig_rf_{peril}_partial_dependence.png", "Forêt aléatoire")
-    print(f"[{data.tag}] forêt retenue (1-SE) : mtry={mtry}, nodesize={nodesize} "
-          f"(minimum 5-CV : mtry={int(best_min['mtry'])}, nodesize={int(best_min['nodesize'])}) ; terminé en {time.time() - start:.0f} s.", flush=True)
+    print(f"[{data.tag}] forêt retenue (minimum 5-CV) : mtry={mtry}, nodesize={nodesize} "
+          f"(règle 1-ET : mtry={int(best_1se['mtry'])}, nodesize={int(best_1se['nodesize'])}) ; terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
 def main() -> None:

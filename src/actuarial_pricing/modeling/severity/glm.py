@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -21,6 +22,8 @@ from ._design import (
     GammaFitResult,
     SeverityDesign,
     fit_gamma_or_lognormal,
+    profile_gamma_dispersion,
+    severity_log_likelihood,
     weighted_gamma_deviance,
 )
 
@@ -189,16 +192,56 @@ class GammaGLMSeverityModel(SeverityModel):
 
         # Garantit l'équilibre global exact en euros (y compris lorsque model_value_ratio=True)
         euro_factor = 1.0
+        off_clean = np.nan_to_num(offset, nan=0.0, posinf=0.0, neginf=0.0)
+        raw_unit_preds = fit_res.balance_multiplier * np.exp(np.clip(x_mat @ fit_res.beta + off_clean, -30.0, 30.0))
+        if self.model_value_ratio:
+            veh_val = np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64)
+            euro_preds = raw_unit_preds * veh_val
+            euro_obs = y_raw_target * veh_val
+        else:
+            veh_val = None
+            euro_preds = raw_unit_preds
+            euro_obs = y_raw_target
         if self._recalibrate_balance:
-            raw_unit_preds = fit_res.balance_multiplier * np.exp(np.clip(x_mat @ fit_res.beta + offset, -30.0, 30.0))
-            if self.model_value_ratio:
-                veh_val = np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64)
-                euro_preds = raw_unit_preds * veh_val
-                euro_obs = y_raw_target * veh_val
-            else:
-                euro_preds = raw_unit_preds
-                euro_obs = y_raw_target
             euro_factor = float(np.sum(weights * euro_obs) / max(float(np.sum(weights * euro_preds)), 1e-12))
+
+        if self.model_value_ratio or abs(euro_factor - 1.0) > 1e-12:
+            final_euro_preds = np.maximum(euro_factor * euro_preds, 1e-12)
+            w_sum = float(np.sum(weights))
+            n_obs = prepared_dataset.size()
+            edf = fit_res.effective_df if fit_res.effective_df > 0.0 else float(x_mat.shape[1])
+            df_resid = max(float(n_obs) - edf, 1.0)
+            dev_final = float(w_sum * weighted_gamma_deviance(euro_obs, final_euro_preds, weights))
+            scale_null = np.exp(np.clip(off_clean, -30.0, 30.0))
+            if veh_val is not None:
+                scale_null = scale_null * veh_val
+            mu0_scale = float(np.sum(weights * euro_obs) / max(float(np.sum(weights * scale_null)), 1e-12))
+            null_dev_final = float(w_sum * weighted_gamma_deviance(euro_obs, np.maximum(mu0_scale * scale_null, 1e-12), weights))
+            if self._distribution_family == "lognormal":
+                log_loc_euro = x_mat @ fit_res.beta + off_clean + (np.log(np.maximum(veh_val, 1e-12)) if veh_val is not None else 0.0)
+                resid_log = np.log(np.maximum(euro_obs, 1e-12)) - log_loc_euro
+                disp_final = max(float(np.sum(weights * resid_log * resid_log) / df_resid), 1e-8)
+                ll_final = severity_log_likelihood(
+                    euro_obs,
+                    final_euro_preds,
+                    weights,
+                    disp_final,
+                    distribution="lognormal",
+                    log_location=log_loc_euro,
+                )
+            else:
+                disp_final = max(float(np.sum(weights * ((euro_obs - final_euro_preds) / final_euro_preds) ** 2) / df_resid), 1e-8)
+                phi_mle_final = profile_gamma_dispersion(euro_obs, final_euro_preds, weights)
+                ll_final = severity_log_likelihood(euro_obs, final_euro_preds, weights, phi_mle_final, distribution="gamma")
+            cov_final = fit_res.covariance * (disp_final / max(fit_res.dispersion, 1e-8))
+            fit_res = dataclasses.replace(
+                fit_res,
+                covariance=cov_final,
+                dispersion=disp_final,
+                deviance=dev_final,
+                null_deviance=null_dev_final,
+                log_likelihood=ll_final,
+            )
 
         return self._fitted_copy(
             prepared_dataset,
@@ -226,7 +269,7 @@ class GammaGLMSeverityModel(SeverityModel):
         """Construit le tableau des coefficients estimés et des relativités du modèle.
 
         Returns:
-            DataFrame contenant les termes, coefficients, erreurs-types asymptotiques, valeurs z, p-valeurs et relativités.
+            DataFrame contenant les termes, coefficients, erreurs-types, statistiques de Student, p-valeurs et relativités.
 
         Raises:
             UnfittedModelError: Si le modèle n'a pas encore été ajusté.
@@ -236,14 +279,16 @@ class GammaGLMSeverityModel(SeverityModel):
         beta = self._fit_result.beta.copy()
         beta[0] += math.log(max(self._fit_result.balance_multiplier * self._euro_balance_factor, 1e-12))
         se = np.sqrt(np.maximum(np.diag(self._fit_result.covariance), 1e-16))
-        z_stat = beta / se
-        p_val = 2.0 * scipy.stats.norm.sf(np.abs(z_stat))
+        edf = self._fit_result.effective_df if self._fit_result.effective_df > 0.0 else float(len(self._design.column_names))
+        df_resid = max(float(self._n_obs) - edf, 1.0)
+        t_stat = beta / se
+        p_val = 2.0 * scipy.stats.t.sf(np.abs(t_stat), df=df_resid)
         return pd.DataFrame(
             {
                 "term": list(self._design.column_names),
                 "coef": beta,
                 "std_error": se,
-                "z_value": z_stat,
+                "t_value": t_stat,
                 "p_value": p_val,
                 "relativity": np.exp(np.clip(beta, -20.0, 20.0)),
             }
@@ -253,7 +298,7 @@ class GammaGLMSeverityModel(SeverityModel):
         """Renvoie un résumé statistique du modèle GLM ajusté.
 
         Returns:
-            Dictionnaire contenant la distribution, les effectifs, les déviances, la dispersion, les critères pseudo-AIC/BIC et la convergence.
+            Dictionnaire contenant la distribution, les effectifs, les déviances, la dispersion, la log-vraisemblance, AIC/BIC et la convergence.
 
         Raises:
             UnfittedModelError: Si le modèle n'a pas encore été ajusté.
@@ -261,19 +306,30 @@ class GammaGLMSeverityModel(SeverityModel):
         if not self._is_fitted or self._design is None or self._fit_result is None:
             raise UnfittedModelError("GammaGLMSeverityModel must be fitted before diagnostics_summary()")
         k = len(self._design.column_names)
+        edf = self._fit_result.effective_df if self._fit_result.effective_df > 0.0 else float(k)
         n = max(self._n_obs, 1)
         dev = self._fit_result.deviance
         phi = max(self._fit_result.dispersion, 1e-8)
-        pseudo_aic = dev / phi + 2.0 * k
-        pseudo_bic = dev / phi + math.log(n) * k
+        ll = float(self._fit_result.log_likelihood)
+        k_ll = edf + 1.0
+        aic = -2.0 * ll + 2.0 * k_ll
+        aicc = aic + 2.0 * k_ll * (k_ll + 1.0) / max(float(n) - k_ll - 1.0, 1.0)
+        bic = -2.0 * ll + math.log(n) * k_ll
+        pseudo_aic = dev / phi + 2.0 * edf
+        pseudo_bic = dev / phi + math.log(n) * edf
         return {
             "distribution": self._distribution_family,
             "n_obs": self._n_obs,
             "total_claims": self._total_claims,
             "n_params": k,
+            "effective_df": edf,
             "deviance": dev,
             "null_deviance": self._fit_result.null_deviance,
             "dispersion": phi,
+            "log_likelihood": ll,
+            "aic": aic,
+            "aicc": aicc,
+            "bic": bic,
             "pseudo_aic": pseudo_aic,
             "pseudo_bic": pseudo_bic,
             "converged": self._fit_result.converged,

@@ -1,9 +1,9 @@
 """Ajuste un GLM boosté de fréquence pour les périls matériel (MD) et corporel (BI).
 
 Pour chaque péril, le GLM retenu sert d'offset réestimé dans chaque pli de validation croisée,
-puis un gradient boosting de Poisson corrige ses résidus. La sélection applique la règle de
-parcimonie à une erreur-type appariée (en incluant le GLM seul à 0 arbre) et produit
-`summary_boosted_glm.csv` ainsi que `game_predictions_boosted_glm_<péril>.csv`.
+puis un gradient boosting de Poisson corrige ses résidus. La sélection retient le réglage
+minimisant la déviance moyenne de validation croisée (en incluant le GLM seul à 0 arbre) et
+produit `summary_boosted_glm.csv` ainsi que `game_predictions_boosted_glm_<péril>.csv`.
 """
 
 from __future__ import annotations
@@ -51,11 +51,11 @@ from _common import (  # noqa: E402
 # BI étant beaucoup moins sinistré que MD, sa grille impose des feuilles plus grandes, une pénalité plus forte et moins d'arbres.
 GRIDS: dict[str, dict[str, Any]] = {
     "md": {"depth": (1, 2, 3), "min_leaf": 1000, "min_hessian": 5.0, "reg_lambda": 10.0, "min_category_exposure": 1000.0,
-           "trees": (0, *range(50, 1501, 50))},
-    "bi": {"depth": (1, 2, 3), "min_leaf": 3000, "min_hessian": 2.5, "reg_lambda": 20.0, "min_category_exposure": 2500.0,
-           "trees": (0, *range(50, 1001, 50))},
+           "colsample": 0.75, "trees": (0, *range(50, 1501, 50))},
+    "bi": {"depth": (1, 2, 3), "min_leaf": 1500, "min_hessian": 1.5, "reg_lambda": 20.0, "min_category_exposure": 2500.0,
+           "colsample": 1.0, "trees": (0, *range(50, 1001, 50))},
 }
-LEARNING_RATE = 0.02
+LEARNING_RATE = 0.01
 BAG_FRACTION = 0.5
 COLSAMPLE = 0.75
 GEO_GRANULARITY = "province_region"
@@ -88,9 +88,10 @@ def boosted_glm(glm: PoissonGLMFrequencyModel, peril: str, depth: int, n_trees: 
         Instance non ajustée de `BoostedGLMFrequencyModel`.
     """
     g = GRIDS[peril]
+    colsample = float(g.get("colsample", COLSAMPLE))
     return BoostedGLMFrequencyModel(
         glm, ML_FEATURES, n_estimators=n_trees, learning_rate=LEARNING_RATE, interaction_depth=depth,
-        min_child_samples=int(g["min_leaf"]), subsample=BAG_FRACTION, colsample_bytree=COLSAMPLE,
+        min_child_samples=int(g["min_leaf"]), subsample=BAG_FRACTION, colsample_bytree=colsample,
         min_sum_hessian_in_leaf=float(g["min_hessian"]), reg_lambda=float(g["reg_lambda"]),
         geo_granularity=GEO_GRANULARITY, min_category_exposure=float(g["min_category_exposure"]),
         random_state=seed, n_jobs=threads, include_risk_year=True, backend=backend,
@@ -122,15 +123,17 @@ def _evaluate_trajectory(depth: int, glm: PoissonGLMFrequencyModel, data: PerilD
             for t in trees:
                 oofs[t][np.asarray(va_idx)] = preds[t]
                 scores[t].append(float(_poisson_deviance(y_va, preds[t])))
+        fold_weights = [len(va_idx) for _, _, va_idx in data.folds]
         for t in trees:
-            report = build_cv_report(scores[t])
+            report = build_cv_report(scores[t], fold_weights=fold_weights)
             save_cached_oof_cv(cache_dir, key, sigs[t], report, oofs[t], fids)
             hits[t] = (report, oofs[t], fids)
     rows = []
     for t in trees:
-        fold_scores = tuple(hits[t][0].fold_scores)  # type: ignore[index]
-        rows.append({"interaction_depth": depth, "n_trees": t, "dev_cv": float(np.mean(fold_scores)),
-                     "dev_cv_sd": float(np.std(fold_scores, ddof=1)), **{f"pli_{k + 1}": v for k, v in enumerate(fold_scores)}})
+        report = hits[t][0]  # type: ignore[index]
+        fold_scores = tuple(report.fold_scores)
+        rows.append({"interaction_depth": depth, "n_trees": t, "dev_cv": float(report.mean_score),
+                     "dev_cv_sd": float(report.std_score), **{f"pli_{k + 1}": v for k, v in enumerate(fold_scores)}})
     best = min(rows, key=lambda r: r["dev_cv"])
     print(f"[{data.tag}] ID={depth}  meilleur T={best['n_trees']:4d}  déviance 5-CV={best['dev_cv']:.6f}  "
           f"(GLM seul : {rows[0]['dev_cv']:.6f} ; {time.time() - start:.0f} s)", flush=True)
@@ -188,13 +191,14 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     min_depth = min(GRIDS[peril]["depth"])
     grid = grid[(grid["n_trees"] > 0) | (grid["interaction_depth"] == min_depth)]
     grid = grid.sort_values(["interaction_depth", "n_trees"]).reset_index(drop=True)
-    grid, best_min, best = select_1se(grid, data)
+    grid, best_min, best_1se = select_1se(grid, data)
+    save_table(outdir, f"boosted_glm_{peril}_grid_cv", grid)
     print(f"\n### {data.tag} : meilleur T de chaque profondeur\n"
           + grid.loc[grid[grid["n_trees"] > 0].groupby("interaction_depth")["dev_cv"].idxmin(),
                      ["interaction_depth", "n_trees", "dev_cv", "delta_vs_min", "se_vs_min", "within_1se"]]
           .to_string(index=False, float_format=lambda v: f"{v:.5g}"), flush=True)
 
-    depth, t_star = int(best["interaction_depth"]), int(best["n_trees"])
+    depth, t_star = int(best_min["interaction_depth"]), int(best_min["n_trees"])
     model = boosted_glm(glm, peril, depth, t_star, seed=args.seed, backend=args.backend, threads=args.threads)
     cv, oof, _ = cross_validate(model, data, cache_dir, cache_key(MODEL_KEY, peril), ignore_hyperparams=IGNORED_HYPERPARAMS)
     _, glm_cv = glm_benchmark(data, outdir)
@@ -211,19 +215,23 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
         "min_sum_hessian_in_leaf": float(g["min_hessian"]),
         "learning_rate": LEARNING_RATE,
         "subsample": BAG_FRACTION,
-        "colsample_bytree": COLSAMPLE,
+        "colsample_bytree": float(g.get("colsample", COLSAMPLE)),
         "reg_lambda": float(g["reg_lambda"]),
         "min_category_exposure": float(g["min_category_exposure"]),
         "geo_granularity": GEO_GRANULARITY,
-        "selection": "1-ET",
+        "selection": "min-CV",
         "glm_seul_dev_cv": float(grid.loc[grid["n_trees"] == 0, "dev_cv"].iloc[0]),
         "min_cv_interaction_depth": int(best_min["interaction_depth"]),
         "min_cv_n_trees": int(best_min["n_trees"]),
         "min_cv_dev_cv": float(best_min["dev_cv"]),
+        "se1_interaction_depth": int(best_1se["interaction_depth"]),
+        "se1_n_trees": int(best_1se["n_trees"]),
+        "se1_dev_cv": float(best_1se["dev_cv"]),
     }
     label = "GLM seul" if t_star == 0 else f"ID={depth}, T={t_star}"
-    print(f"[{data.tag}] GLM boosté retenu (1-ET) : {label} ; minimum 5-CV : ID={int(best_min['interaction_depth'])}, "
-          f"T={int(best_min['n_trees'])} ; terminé en {time.time() - start:.0f} s.", flush=True)
+    se1_label = "GLM seul" if int(best_1se["n_trees"]) == 0 else f"ID={int(best_1se['interaction_depth'])}, T={int(best_1se['n_trees'])}"
+    print(f"[{data.tag}] GLM boosté retenu (minimum 5-CV) : {label} ; règle 1-ET : {se1_label} ; "
+          f"terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
 def _default_backend() -> str:

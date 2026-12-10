@@ -136,11 +136,13 @@ def test_interaction_smooths(prepared_md):
     assert list(ti["variable"]) == ["ti(driv_m_age,veh_age)"] and int(ti["n_coefficients"].iloc[0]) == 12
     assert abs(fitted.diagnostics_summary()["balance"] - 1.0) < 1e-6
     sm = next(s for s in fitted._smooths if s["kind"] == "ti")
+    assert len(ti["log10_lambdas"].iloc[0]) == 2
     cols = fitted._smooth_columns(sm, sub)
+    w = np.asarray(sub.column_array("admi_risk_exposure"), dtype=np.float64)
     x_par, _, slices = fitted._design.build(sub, fitted._effective_risk_years(sub))
     par = x_par[:, slices["driv_m_age x veh_age"]][:, 0]
-    np.testing.assert_allclose(cols.sum(axis=0), 0.0, atol=1e-6 * sub.size())
-    np.testing.assert_allclose(par @ cols, 0.0, atol=1e-6 * float(np.abs(par).sum()))
+    np.testing.assert_allclose(w @ cols, 0.0, atol=1e-6 * float(w.sum()))
+    np.testing.assert_allclose((w * par) @ cols, 0.0, atol=1e-6 * float(np.abs(w * par).sum()))
     pred = fitted.predict(game)
     assert np.all(np.isfinite(pred)) and np.all(pred > 0.0)
     # Même avec une interaction en charnière, ti s'annule à lissage infini faute d'espace nul non pénalisé.
@@ -167,3 +169,15 @@ def test_run_frequency_gam_main_passes_args(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["run_frequency_gam.py", "-o", str(tmp_path), "--perils", "md", "--gamma", "2.0"])
     gam_script.main()
     assert seen == [("data_md", 2.0, tmp_path)]
+
+def test_gam_free_exposure_mode(prepared_md):
+    """Vérifie l'ajustement du GAM avec coefficient libre sur `log(exposition)`."""
+    from actuarial_pricing.modeling.base import LOG_EXPOSURE_TERM
+
+    train, game = prepared_md
+    sub = _random_subset(train, size=15_000)
+    gam = PoissonGAMFrequencyModel(SPEC, exposure_treatment="free").fit(sub)
+    coef = gam.coefficient_table()
+    assert LOG_EXPOSURE_TERM in set(coef["column"])
+    pred = gam.predict(game.subset_by_indices(range(100)))
+    assert np.all(np.isfinite(pred)) and np.all(pred > 0.0)

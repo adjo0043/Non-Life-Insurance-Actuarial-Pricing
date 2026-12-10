@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Optional
 
 import numpy as np
-import pandas as pd
 import scipy.linalg
+import scipy.optimize
+import scipy.special
 import scipy.stats
 
 from actuarial_pricing.domain.dataset import PolicyDataset
@@ -25,6 +27,8 @@ __all__ = [
     "belgian_province",
     "belgian_region",
     "fit_gamma_or_lognormal",
+    "profile_gamma_dispersion",
+    "severity_log_likelihood",
     "weighted_gamma_deviance",
     "weighted_gamma_deviance_totals",
 ]
@@ -166,6 +170,57 @@ def weighted_gamma_deviance_totals(
     terms = w * np.maximum(0.0, 2.0 * ((y - mu) / mu - np.log(y / mu)))
     return np.bincount(inv, weights=terms).astype(np.float64)
 
+def severity_log_likelihood(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    weights: np.ndarray,
+    dispersion: float,
+    *,
+    distribution: str = "gamma",
+    log_location: Optional[np.ndarray] = None,
+) -> float:
+    """Calcule la log-vraisemblance exacte Gamma ou Log-Normale sur l'échelle des coûts observés.
+
+    Args:
+        y_true: Sévérités observées strictement positives.
+        y_pred: Sévérités moyennes prédites strictement positives.
+        weights: Poids (nombre de sinistres) associés à chaque observation.
+        dispersion: Paramètre de dispersion Gamma (`phi`) ou variance logarithmique Log-Normale (`sigma^2`).
+        distribution: Loi évaluée (`"gamma"` ou `"lognormal"`).
+        log_location: Espérance conditionnelle sur échelle logarithmique (optionnel pour `"lognormal"`).
+
+    Returns:
+        Log-vraisemblance totale sur l'échantillon.
+    """
+    y = np.maximum(np.asarray(y_true, dtype=np.float64), 1e-12)
+    mu = np.maximum(np.asarray(y_pred, dtype=np.float64), 1e-12)
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-12)
+    disp = max(float(dispersion), 1e-8)
+    log_y = np.log(y)
+    if distribution == "lognormal":
+        var_i = disp / w
+        loc = np.asarray(log_location, dtype=np.float64) if log_location is not None else (np.log(mu) - 0.5 * var_i)
+        ll = -0.5 * np.log(2.0 * math.pi * var_i) - 0.5 * ((log_y - loc) ** 2) / var_i - log_y
+        return float(np.sum(ll))
+    nu = w / disp
+    ll = nu * np.log(np.maximum(nu * y / mu, 1e-300)) - nu * (y / mu) - scipy.special.gammaln(nu) - log_y
+    return float(np.sum(ll))
+
+def profile_gamma_dispersion(y_true: np.ndarray, y_pred: np.ndarray, weights: np.ndarray) -> float:
+    """Estime la dispersion Gamma par maximum de vraisemblance profilé (pour AIC/AICc/BIC comparables)."""
+    y = np.maximum(np.asarray(y_true, dtype=np.float64), 1e-12)
+    mu = np.maximum(np.asarray(y_pred, dtype=np.float64), 1e-12)
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-12)
+    res = scipy.optimize.minimize_scalar(
+        lambda log_phi: -severity_log_likelihood(y, mu, w, math.exp(log_phi), distribution="gamma"),
+        bounds=(-12.0, 8.0),
+        method="bounded",
+    )
+    if res.success and math.isfinite(float(res.x)):
+        return max(math.exp(float(res.x)), 1e-8)
+    dev_mean = weighted_gamma_deviance(y, mu, w)
+    return max(dev_mean, 1e-8)
+
 @dataclass(frozen=True)
 class SeverityDesign:
     """Schéma d'encodage appris sans fuite pour les modèles paramétriques et semi-paramétriques de sévérité."""
@@ -224,7 +279,12 @@ class SeverityDesign:
                 if xa.size < 4 or float(np.ptp(xa)) <= 1e-12:
                     continue
                 med = float(np.median(xa))
-                lo, hi = float(np.min(xa)), float(np.max(xa))
+                if xa.size >= 20:
+                    lo, hi = float(np.quantile(xa, 0.01)), float(np.quantile(xa, 0.99))
+                    if hi <= lo:
+                        lo, hi = float(np.min(xa)), float(np.max(xa))
+                else:
+                    lo, hi = float(np.min(xa)), float(np.max(xa))
                 if np.unique(xa).size >= 6:
                     sm_specs.append(
                         MappingProxyType(
@@ -389,11 +449,12 @@ class SeverityDesign:
                     blocks.append((z * active)[:, None])
         return np.column_stack(blocks)
 
-    def build_smooth(self, dataset: PolicyDataset) -> Optional[np.ndarray]:
+    def build_smooth(self, dataset: PolicyDataset, *, unit_scale: bool = True) -> Optional[np.ndarray]:
         """Construit la matrice `X_smooth` bornée dans le support d'apprentissage.
 
         Args:
             dataset: Jeu de données à transformer.
+            unit_scale: Si `True`, normalise chaque variable lisse sur `[0, 1]`.
 
         Returns:
             Matrice NumPy 2D des variables lisses, ou `None` si aucun terme lisse n'est défini.
@@ -406,7 +467,10 @@ class SeverityDesign:
             raw_x = np.asarray(dataset.column_array(col), dtype=np.float64)
             active = _active_mask(col, dataset) & np.isfinite(raw_x)
             filled = np.where(active, raw_x, float(spec["median"]))
-            clipped = np.clip(filled, float(spec["lo"]), float(spec["hi"]))
+            lo, hi = float(spec["lo"]), float(spec["hi"])
+            clipped = np.clip(filled, lo, hi)
+            if unit_scale:
+                clipped = np.clip((clipped - lo) / max(hi - lo, 1e-12), 0.0, 1.0)
             cols.append(clipped)
         return np.column_stack(cols)
 
@@ -422,17 +486,12 @@ class GammaFitResult:
     balance_multiplier: float
     converged: bool
     iterations: int
+    effective_df: float = 0.0
+    log_likelihood: float = math.nan
 
 def _soft_threshold(v: np.ndarray, thresh: np.ndarray) -> np.ndarray:
     """Applique l'opérateur de seuillage doux élément par élément."""
     return np.sign(v) * np.maximum(np.abs(v) - thresh, 0.0)
-
-def _solve_spd(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Résout un système linéaire symétrique défini positif par Cholesky avec repli moindres carrés."""
-    try:
-        return scipy.linalg.cho_solve(scipy.linalg.cho_factor(a, check_finite=False), b, check_finite=False)
-    except scipy.linalg.LinAlgError:
-        return np.linalg.lstsq(a, b, rcond=None)[0]
 
 def fit_gamma_or_lognormal(
     x: np.ndarray,
@@ -478,22 +537,55 @@ def fit_gamma_or_lognormal(
     mu_null = np.maximum(mu0_scale * np.exp(np.clip(off, -30.0, 30.0)), 1e-12)
     null_dev = float(w_sum * weighted_gamma_deviance(y_b, mu_null, w))
 
-    l2_pen = max(float(alpha) * (1.0 - float(l1_ratio)), 0.0) * w_sum + 1e-6
+    l2_pen = max(float(alpha) * (1.0 - float(l1_ratio)), 0.0) * w_sum
     l1_pen = max(float(alpha) * float(l1_ratio), 0.0) * w_sum
     pen_diag = np.full(p, l2_pen, dtype=np.float64)
     pen_diag[0] = 0.0
 
     xw = x * w[:, None]
-    xtwx = x.T @ xw + np.diag(pen_diag)
+    xtwx_unpen = x.T @ xw
+    xtwx = xtwx_unpen + np.diag(pen_diag)
+
+    cho = None
+    try:
+        cho = scipy.linalg.cho_factor(xtwx, check_finite=False)
+    except scipy.linalg.LinAlgError:
+        if p > 1:
+            stab = np.full(p, 1e-8, dtype=np.float64)
+            stab[0] = 0.0
+            try:
+                cho = scipy.linalg.cho_factor(xtwx + np.diag(stab), check_finite=False)
+            except scipy.linalg.LinAlgError:
+                cho = None
+
+    inv_xtwx = (
+        scipy.linalg.cho_solve(cho, np.eye(p), check_finite=False)
+        if cho is not None
+        else np.linalg.pinv(xtwx)
+    )
+    edf = float(np.clip(np.trace(inv_xtwx @ xtwx_unpen), 1.0, float(p)))
+    df_resid = max(float(n) - edf, 1.0)
 
     if distribution == "lognormal":
+        if bool(np.any(w > 1.0 + 1e-9)):
+            warnings.warn(
+                "Le modèle Log-Normal suppose des observations unitaires (claim_number == 1).",
+                UserWarning,
+                stacklevel=2,
+            )
         z_log = np.log(y_f) - off
-        beta = _solve_spd(xtwx, xw.T @ z_log)
+        beta = (
+            scipy.linalg.cho_solve(cho, xw.T @ z_log, check_finite=False)
+            if cho is not None
+            else np.linalg.lstsq(xtwx, xw.T @ z_log, rcond=None)[0]
+        )
+        converged = True
+        it = 1
         if l1_pen > 0.0 and p > 1:
             diag_x = np.maximum(np.diag(xtwx), 1e-12)
-            thresh = np.zeros(p, dtype=np.float64)
-            thresh[1:] = l1_pen / diag_x[1:]
-            for _ in range(max_iter):
+            converged = False
+            it = 0
+            for it in range(1, max_iter + 1):
                 beta_prev = beta.copy()
                 r = z_log - x @ beta
                 beta[0] += float(np.sum(w * r) / w_sum)
@@ -502,18 +594,20 @@ def fit_gamma_or_lognormal(
                     rho = float(xw[:, j] @ rj)
                     beta[j] = float(_soft_threshold(np.array([rho]), np.array([l1_pen]))[0]) / diag_x[j]
                 if float(np.max(np.abs(beta - beta_prev))) <= tol:
+                    converged = True
                     break
         resid_log = z_log - x @ beta
-        df_resid = max(w_sum - float(p), 1.0)
-        sigma2 = float(np.sum(w * resid_log * resid_log) / df_resid)
-        # Facteur de correction smearing pondéré avant recalibrage exact d'équilibre
-        smearing = float(np.sum(w * np.exp(np.clip(resid_log, -20.0, 20.0))) / w_sum)
-        mu_raw = np.maximum(smearing * np.exp(np.clip(x @ beta + off, -30.0, 30.0)), 1e-12)
-        bal_mult = float(np.sum(w * y_b) / max(float(np.sum(w * mu_raw)), 1e-12)) if recalibrate_balance else 1.0
-        final_mult = smearing * bal_mult
-        mu_final = np.maximum(final_mult * np.exp(np.clip(x @ beta + off, -30.0, 30.0)), 1e-12)
+        sigma2 = max(float(np.sum(w * resid_log * resid_log) / df_resid), 1e-8)
+        eta_lin = np.clip(x @ beta + off, -30.0, 30.0)
+        exp_eta = np.exp(eta_lin)
+        if recalibrate_balance:
+            final_mult = float(np.sum(w * y_b) / max(float(np.sum(w * exp_eta)), 1e-12))
+        else:
+            final_mult = float(np.sum(w * np.exp(np.clip(resid_log, -20.0, 20.0))) / w_sum)
+        mu_final = np.maximum(final_mult * exp_eta, 1e-12)
         dev = float(w_sum * weighted_gamma_deviance(y_b, mu_final, w))
-        cov = sigma2 * _solve_spd(xtwx, np.eye(p))
+        ll = severity_log_likelihood(y_b, mu_final, w, sigma2, distribution="lognormal", log_location=x @ beta + off)
+        cov = sigma2 * inv_xtwx
         return GammaFitResult(
             beta=beta,
             covariance=cov,
@@ -521,8 +615,10 @@ def fit_gamma_or_lognormal(
             deviance=dev,
             null_deviance=null_dev,
             balance_multiplier=final_mult,
-            converged=True,
-            iterations=1,
+            converged=converged,
+            iterations=it,
+            effective_df=edf,
+            log_likelihood=ll,
         )
 
     # Pour une loi Gamma à lien log, le poids IRLS est constant et égal à w_i
@@ -541,10 +637,6 @@ def fit_gamma_or_lognormal(
     obj = _objective(beta, mu)
     converged = False
     it = 0
-    try:
-        cho = scipy.linalg.cho_factor(xtwx, check_finite=False)
-    except scipy.linalg.LinAlgError:
-        cho = None
 
     for it in range(1, max_iter + 1):
         z = (eta - off) + (y_f - mu) / mu
@@ -553,13 +645,16 @@ def fit_gamma_or_lognormal(
             # Descente de coordonnées proximale sur le sous-problème quadratique pondéré
             cand_full = beta.copy()
             diag_x = np.maximum(np.diag(xtwx), 1e-12)
-            for _ in range(25):
+            for _ in range(100):
+                cand_prev = cand_full.copy()
                 r = z - x @ cand_full
                 cand_full[0] += float(np.sum(w * r) / w_sum)
                 for j in range(1, p):
                     rj = z - (x @ cand_full - x[:, j] * cand_full[j])
                     rho = float(xw[:, j] @ rj)
                     cand_full[j] = float(_soft_threshold(np.array([rho]), np.array([l1_pen]))[0]) / diag_x[j]
+                if float(np.max(np.abs(cand_full - cand_prev))) <= tol:
+                    break
         else:
             cand_full = (
                 scipy.linalg.cho_solve(cho, rhs, check_finite=False)
@@ -589,15 +684,12 @@ def fit_gamma_or_lognormal(
 
     bal_mult = float(np.sum(w * y_b) / max(float(np.sum(w * mu)), 1e-12)) if recalibrate_balance else 1.0
     mu_final = np.maximum(bal_mult * mu, 1e-12)
-    df_resid = max(w_sum - float(p), 1.0)
     pearson_chi2 = float(np.sum(w * ((y_b - mu_final) / mu_final) ** 2))
     phi = max(pearson_chi2 / df_resid, 1e-8)
-    cov = phi * (
-        scipy.linalg.cho_solve(cho, np.eye(p), check_finite=False)
-        if cho is not None
-        else np.linalg.pinv(xtwx)
-    )
+    cov = phi * inv_xtwx
     dev_final = float(w_sum * weighted_gamma_deviance(y_b, mu_final, w))
+    phi_mle = profile_gamma_dispersion(y_b, mu_final, w)
+    ll_final = severity_log_likelihood(y_b, mu_final, w, phi_mle, distribution="gamma")
     return GammaFitResult(
         beta=beta,
         covariance=cov,
@@ -607,4 +699,6 @@ def fit_gamma_or_lognormal(
         balance_multiplier=bal_mult,
         converged=converged,
         iterations=it,
+        effective_df=edf,
+        log_likelihood=ll_final,
     )

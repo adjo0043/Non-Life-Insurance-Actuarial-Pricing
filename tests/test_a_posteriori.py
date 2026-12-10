@@ -9,11 +9,16 @@ import pytest
 from scipy import special
 
 from actuarial_pricing.modeling.frequency import (
+    BOUNDARY_LR_CRIT_95,
     LOG_A_BOUNDS,
+    aggregate_policy_history,
+    apply_exposure_recalibration,
     estimate_a,
     exposure_recalibration,
+    fit_exposure_recalibration,
     loglik_a,
     posterior_factor,
+    posterior_factor_panel,
 )
 from actuarial_pricing.modeling.frequency.a_posteriori import _profile_bounds
 
@@ -88,18 +93,19 @@ def test_profile_bounds_handles_upper_bound_beyond_grid():
     m = np.array([0.1, 0.2, 0.1, 0.1])
     # Force un écart négatif ou nul à la borne supérieure de la grille.
     ll_hi = loglik_a(math.exp(LOG_A_BOUNDS[1]), k, m, "censure")
-    low, high = _profile_bounds(10.0, ll_hi + 0.1, k, m, "censure")
-    assert math.isfinite(low) and math.isinf(high)
+    low, high, low_at_bound = _profile_bounds(10.0, ll_hi + 0.1, k, m, "censure")
+    assert math.isfinite(low) and math.isinf(high) and isinstance(low_at_bound, bool)
 
 def test_exposure_recalibration_edge_cases():
-    """Vérifie le recalage par tranches d'exposition dans les cas limites (tranche vide, exposition constante, masse à 1)."""
-    # Tranche sans sinistre : les espérances recalées doivent rester strictement positives.
+    """Vérifie le recalage par tranches d'exposition (fusion tranche vide, exposition constante, masse à 1)."""
+    # Tranche sans sinistre fusionnée avec sa voisine : espérances positives et équilibre global exact.
     k = np.array([0.0, 0.0, 1.0, 1.0])
     m = np.array([0.1, 0.1, 0.2, 0.2])
     e = np.array([0.2, 0.3, 0.8, 0.9])
-    recal = exposure_recalibration(k, m, e, n_bands=2)
+    recal_obj = fit_exposure_recalibration(k, m, e, n_bands=2)
+    recal = apply_exposure_recalibration(recal_obj, m, e)
     assert np.all(recal > 0.0)
-    assert float(recal[2:].sum()) == pytest.approx(2.0)
+    assert float(recal.sum()) == pytest.approx(float(k.sum()))
 
     # Exposition constante : une seule tranche est créée en préservant l'équilibre global.
     recal_const = exposure_recalibration(np.array([0.0, 1.0, 1.0]), np.array([0.2, 0.3, 0.5]), np.ones(3), n_bands=5)
@@ -115,3 +121,94 @@ def test_exposure_recalibration_edge_cases():
 
     with pytest.raises(ValueError):
         exposure_recalibration(k, m, e, n_bands=0)
+
+def test_posterior_factor_censored_exact_balance_and_validation():
+    """Vérifie la formule bayésienne exacte sous censure binaire, l'équilibre et la validation d'entrées."""
+    a, mu_val = 1.0, 0.2
+    fac = posterior_factor(a, np.array([0.0, 1.0]), np.array([mu_val, mu_val]), censored=True)
+    assert fac[0] == pytest.approx(5.0 / 6.0, rel=1e-12)
+    assert fac[1] == pytest.approx(11.0 / 6.0, rel=1e-12)
+    assert fac[1] > (a + 1.0) / (a + mu_val)
+
+    # Propriété d'équilibre bayésien exacte : P(N=0)*E[Theta|N=0] + P(N>=1)*E[Theta|N>=1] = 1
+    p0 = (1.0 + mu_val / a) ** (-a)
+    assert p0 * fac[0] + (1.0 - p0) * fac[1] == pytest.approx(1.0, rel=1e-12)
+
+    # Limites : nouveau contrat (mu=0, k=0) -> 1,0 ; mu -> 0+ -> (a+1)/a ; a -> +inf -> 1,0
+    assert posterior_factor(a, np.array([0.0]), np.array([0.0]), censored=True)[0] == pytest.approx(1.0)
+    assert posterior_factor(a, np.array([0.0]), np.array([0.0]), censored=False)[0] == pytest.approx(1.0)
+    assert posterior_factor(2.0, np.array([1.0]), np.array([1e-12]), censored=True)[0] == pytest.approx(1.5, rel=1e-6)
+    np.testing.assert_allclose(posterior_factor(math.inf, np.array([0.0, 1.0]), np.array([0.2, 0.2]), censored=True), 1.0)
+
+    for bad_a in (0.0, -1.0, math.nan, True):
+        with pytest.raises(ValueError):
+            posterior_factor(bad_a, np.array([0.0]), np.array([0.1]))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        posterior_factor(1.0, np.array([1.0]), np.array([0.0]))
+    with pytest.raises(ValueError):
+        posterior_factor(1.0, np.array([2.0]), np.array([0.2]), censored=True)
+    with pytest.raises(ValueError):
+        posterior_factor(1.0, np.array([-1.0]), np.array([0.2]))
+    with pytest.raises(ValueError):
+        posterior_factor(1.0, np.array([0.0]), np.array([-0.1]))
+
+def test_panel_aggregation_and_posterior_factor_panel_uncensored_and_censored():
+    """Vérifie l'agrégation de panel longitudinal et la mise à jour multi-périodes (complète et binaire)."""
+    pids = np.array([10, 10, 20, 20, 20, 30])
+    claims = np.array([0.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+    mu = np.array([0.15, 0.25, 0.20, 0.30, 0.10, 0.0])
+
+    uids, tot_k, tot_m, n_per = aggregate_policy_history(pids, claims, mu)
+    np.testing.assert_array_equal(uids, np.array([10, 20, 30]))
+    np.testing.assert_allclose(tot_k, np.array([1.0, 2.0, 0.0]))
+    np.testing.assert_allclose(tot_m, np.array([0.40, 0.60, 0.0]))
+    np.testing.assert_array_equal(n_per, np.array([2, 3, 1]))
+
+    # Mode non censuré : formule (a + k_tot) / (a + mu_tot), et 1,0 pour contrat sans historique
+    u_nc, f_nc = posterior_factor_panel(2.0, pids, claims, mu, censored=False)
+    np.testing.assert_array_equal(u_nc, uids)
+    np.testing.assert_allclose(f_nc, np.array([(2.0 + 1.0) / 2.40, (2.0 + 2.0) / 2.60, 1.0]))
+
+    # Mode censuré binaire : vérification par Monte-Carlo direct pour 1 et 2 périodes sinistrées
+    a = 1.5
+    u_c, f_c = posterior_factor_panel(a, pids, claims, mu, censored=True)
+    np.testing.assert_array_equal(u_c, uids)
+    assert f_c[2] == pytest.approx(1.0)
+    rng = np.random.default_rng(2026)
+    theta_mc = rng.gamma(shape=a, scale=1.0 / a, size=400_000)
+    w_id10 = np.exp(-0.15 * theta_mc) * (-np.expm1(-0.25 * theta_mc))
+    w_id20 = np.exp(-0.10 * theta_mc) * (-np.expm1(-0.20 * theta_mc)) * (-np.expm1(-0.30 * theta_mc))
+    mc_10 = float(np.sum(theta_mc * w_id10) / np.sum(w_id10))
+    mc_20 = float(np.sum(theta_mc * w_id20) / np.sum(w_id20))
+    assert f_c[0] == pytest.approx(mc_10, rel=1e-2)
+    assert f_c[1] == pytest.approx(mc_20, rel=1e-2)
+
+def test_boundary_lr_pvalue_binary_warning_and_oof_recalibration():
+    """Vérifie le seuil au bord 50/50, l'avertissement sur réponse binaire et le recalage hors pli."""
+    import sys
+    from pathlib import Path
+
+    assert BOUNDARY_LR_CRIT_95 == pytest.approx(2.70554345, rel=1e-5)
+
+    k_bin = np.tile([0.0, 1.0], 50)
+    m_bin = np.full(100, 0.5)
+    with pytest.warns(UserWarning):
+        est_mom = estimate_a(k_bin, m_bin, "moments")
+    assert est_mom.binary_response
+    with pytest.warns(UserWarning):
+        est_nb2 = estimate_a(k_bin, m_bin, "nb2")
+    assert est_nb2.binary_response and est_nb2.lr_pvalue == pytest.approx(1.0)
+
+    pricing_dir = str(Path(__file__).resolve().parents[1] / "scripts" / "pricing")
+    if pricing_dir not in sys.path:
+        sys.path.insert(0, pricing_dir)
+    from run_a_posteriori import _oof_exposure_recalibration
+
+    rng = np.random.default_rng(7)
+    n = 200
+    exp_arr = rng.uniform(0.1, 1.0, size=n)
+    mu_arr = 0.2 * exp_arr
+    clm_arr = (rng.random(n) < 0.15).astype(np.float64)
+    folds = ((None, None, np.arange(0, 100)), (None, None, np.arange(100, 200)))
+    recal_oof = _oof_exposure_recalibration(clm_arr, mu_arr, exp_arr, folds, n_bands=5)
+    assert recal_oof.shape == mu_arr.shape and np.all(np.isfinite(recal_oof)) and np.all(recal_oof > 0.0)

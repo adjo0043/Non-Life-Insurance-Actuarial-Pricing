@@ -38,6 +38,7 @@ from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequency
 from actuarial_pricing.modeling.frequency._tree_features import mean_poisson_deviance  # noqa: E402
 from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel  # noqa: E402
+from actuarial_pricing.modeling.frequency.glm import _region as _glm_region  # noqa: E402
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomForestFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir  # noqa: E402
@@ -88,7 +89,7 @@ CACHE_NAMES: dict[str, str] = {"GLM+GBM": "BoostedGLM"}
 INK, GREY, GRID, EXPO_BAR = "#191919", "#7a7a7a", "#e6e6e6", "#d9d9d9"
 
 # Hyperparamètres repris des scripts individuels pour garantir la correspondance des clés du cache OOF.
-_GBM_DEFAULTS: dict[str, Any] = dict(learning_rate=0.02, subsample=0.5, colsample_bytree=0.75, geo_granularity="province_region",
+_GBM_DEFAULTS: dict[str, Any] = dict(learning_rate=0.01, subsample=0.5, colsample_bytree=0.75, geo_granularity="province_region",
                                      n_jobs=max(1, os.cpu_count() or 1))
 # Le nombre de fils d'exécution ne change pas le modèle : il reste hors de la clé du cache.
 _GBM_IGNORED = frozenset({"n_jobs"})
@@ -98,60 +99,14 @@ _NN_COMMON = dict(
     learning_rate=0.003,
     batch_size=1024,
     patience=20,
+    geo_granularity="region",
     min_category_exposure=1000.0,
 )
 _RF_IGNORED = frozenset({"compute_oob", "n_jobs"})
 
-class _ColumnOverrideDataset(PolicyDataset):
-    """Vue légère d'un `PolicyDataset` remplaçant certaines colonnes sans copier le jeu complet."""
-
-    def __init__(self, base: PolicyDataset, overrides: Mapping[str, np.ndarray]) -> None:
-        """Initialise la vue avec le jeu de base et les colonnes de remplacement."""
-        object.__setattr__(self, "_base", base)
-        object.__setattr__(self, "_overrides", dict(overrides))
-
-    def column_array(self, name: str) -> np.ndarray:
-        """Retourne la colonne remplacée si présente, sinon celle du jeu de base."""
-        overrides = object.__getattribute__(self, "_overrides")
-        if name in overrides:
-            return overrides[name]
-        return object.__getattribute__(self, "_base").column_array(name)
-
-    def size(self) -> int:
-        """Retourne le nombre de polices du jeu sous-jacent."""
-        return int(object.__getattribute__(self, "_base").size())
-
-    def subset_by_indices(self, indices: Sequence[int] | np.ndarray) -> _ColumnOverrideDataset:
-        """Extrait un sous-ensemble par indices en conservant les remplacements."""
-        idx = np.asarray(indices)
-        base_sub = object.__getattribute__(self, "_base").subset_by_indices(idx)
-        overrides = {k: np.asarray(v)[idx] for k, v in object.__getattribute__(self, "_overrides").items()}
-        return _ColumnOverrideDataset(base_sub, overrides)
-
-    def with_exposure(self, exposure: float) -> _ColumnOverrideDataset:
-        """Retourne une vue à exposition constante en conservant les remplacements."""
-        base_unit = object.__getattribute__(self, "_base").with_exposure(exposure)
-        overrides = dict(object.__getattribute__(self, "_overrides"))
-        overrides.pop("admi_risk_exposure", None)
-        return _ColumnOverrideDataset(base_unit, overrides)
-
-    def with_risk_year(self, year: int) -> _ColumnOverrideDataset:
-        """Retourne une vue à exercice fixé en conservant les remplacements."""
-        base_yr = object.__getattribute__(self, "_base").with_risk_year(year)
-        overrides = dict(object.__getattribute__(self, "_overrides"))
-        overrides.pop("admi_risk_year", None)
-        return _ColumnOverrideDataset(base_yr, overrides)
-
-    def __getattr__(self, item: str) -> Any:
-        """Délègue l'accès aux autres attributs au jeu de données sous-jacent."""
-        return getattr(object.__getattribute__(self, "_base"), item)
-
 def _belgian_region(postcode_2digits: np.ndarray) -> np.ndarray:
     """Déduit la région belge (Bruxelles, Flandre, Wallonie) des deux premiers chiffres du code postal."""
-    pc = np.asarray(postcode_2digits, dtype=np.int64)
-    is_bxl = (pc >= 10) & (pc <= 12)
-    is_wal = ((pc >= 13) & (pc <= 14)) | ((pc >= 40) & (pc <= 79))
-    return np.where(is_bxl, "Bruxelles", np.where(is_wal, "Wallonie", "Flandre")).astype(object)
+    return _glm_region(np.asarray(postcode_2digits, dtype=np.int64)).astype(object)
 
 def _null_oof_predictions(ds: PolicyDataset, folds: tuple) -> tuple[np.ndarray, np.ndarray]:
     """Calcule les prédictions hors pli du modèle homogène (fréquence moyenne de chaque pli d'apprentissage)."""
@@ -186,6 +141,11 @@ def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFreq
     """Reconstruit le modèle GBM retenu par `run_frequency_gbm.py` à partir de sa ligne de synthèse."""
     monotone = _summary_value(row, "monotone_constraints", lambda v: json.loads(str(v)), {})
     engine = backend or _summary_value(row, "backend", str, "lightgbm")
+    extra = (
+        {"max_cat_to_onehot": int(float(row["max_cat_to_onehot"]))}
+        if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"])
+        else {}
+    )
     return GBMFrequencyModel(
         PHASE,
         ML_FEATURES,
@@ -205,6 +165,7 @@ def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFreq
         n_jobs=_GBM_DEFAULTS["n_jobs"],
         include_risk_year=True,
         backend=engine,  # type: ignore[arg-type]
+        **extra,
     )
 
 def _as_bool(value: Any) -> bool:
@@ -213,6 +174,11 @@ def _as_bool(value: Any) -> bool:
 
 def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str | None) -> BoostedGLMFrequencyModel:
     """Reconstruit le GLM boosté retenu par `run_frequency_boosted_glm.py` à partir de sa ligne de synthèse."""
+    extra = (
+        {"max_cat_to_onehot": int(float(row["max_cat_to_onehot"]))}
+        if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"])
+        else {}
+    )
     return BoostedGLMFrequencyModel(
         glm,
         ML_FEATURES,
@@ -230,6 +196,7 @@ def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str 
         n_jobs=_GBM_DEFAULTS["n_jobs"],
         include_risk_year=True,
         backend=backend or _summary_value(row, "backend", str, "lightgbm"),
+        **extra,
     )
 
 def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> dict[str, tuple[FrequencyModel, dict[str, Any]]]:
@@ -266,7 +233,7 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
             min_leaf_exposure=scale * _summary_value(rf_row, "min_leaf_exposure", float, 50.0),
             leaf_prior_gamma=_summary_value(rf_row, "leaf_prior_gamma", float, 1.0),
             geo_granularity=_summary_value(rf_row, "geo_granularity", str, "province_region"),
-            min_category_exposure=_summary_value(rf_row, "min_category_exposure", float, 1000.0),
+            min_category_exposure=scale * _summary_value(rf_row, "min_category_exposure", float, 1000.0),
             cat_smooth=_summary_value(rf_row, "cat_smooth", float, 50.0),
             compute_oob=False,
             random_state=seed,
@@ -286,6 +253,8 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
         epochs = 0 if raw_ep in ("arrêt", "arret", "0", "0.0") else int(float(raw_ep))
         n_nets = int(nn_row["n_networks"]) if "n_networks" in nn_row.index else 5
         nn_common = dict(_NN_COMMON)
+        if "geo_granularity" in nn_row.index and pd.notna(nn_row["geo_granularity"]):
+            nn_common["geo_granularity"] = str(nn_row["geo_granularity"])
         if "numeric_scaling" in nn_row.index and pd.notna(nn_row["numeric_scaling"]):
             nn_common["numeric_scaling"] = str(nn_row["numeric_scaling"])
         if "learning_rate" in nn_row.index and pd.notna(nn_row["learning_rate"]):
@@ -346,7 +315,7 @@ def _agnostic_pdp(
     dtype = np.asarray(sub.column_array(feature)).dtype
     out = np.empty(grid.size, dtype=np.float64)
     for k, val in enumerate(grid):
-        proxy = _ColumnOverrideDataset(sub, {feature: np.full(n, val, dtype=dtype)})
+        proxy = sub._with_col_overrides({feature: np.full(n, val, dtype=dtype)})
         out[k] = float(np.mean(model.predict_annual_frequency(proxy)))
     return out
 
@@ -369,7 +338,7 @@ def _agnostic_permutation_importance(
         deltas: dict[str, list[float]] = {name: [] for name in fitted_models}
         for _ in range(n_repeats):
             perm = col_vals[rng.permutation(n)]
-            proxy = _ColumnOverrideDataset(val_dataset, {feat: perm})
+            proxy = val_dataset._with_col_overrides({feat: perm})
             for name, model in fitted_models.items():
                 dev_p = mean_poisson_deviance(y, model.predict(proxy))
                 deltas[name].append(dev_p - base_dev[name])
@@ -785,7 +754,28 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
             g = game_preds[name]
             row |= {"game_mean": float(np.mean(g)), "game_std": float(np.std(g)), "game_p99": float(np.quantile(g, 0.99))}
         if args.with_oot:
-            oot = out_of_time_validation(models[name][0], data.train, _transformers())
+            oot_model = models[name][0]
+            if name == "RF":
+                years = np.asarray(data.train.column_array("admi_risk_year"), dtype=np.int64)
+                oot_scale = float(np.sum(years < int(years.max()))) / float(max(years.size, 1))
+                rf_row = _read_summary_row(root, MODEL_DIRS["RF"], "summary_rf.csv", peril)
+                if rf_row is not None:
+                    oot_model = PoissonRandomForestFrequencyModel(
+                        PHASE,
+                        ML_FEATURES,
+                        n_estimators=int(rf_row["n_trees"]),
+                        max_features=int(rf_row["mtry"]),
+                        min_samples_leaf=max(1, int(round(oot_scale * int(rf_row["nodesize"])))),
+                        min_leaf_exposure=oot_scale * _summary_value(rf_row, "min_leaf_exposure", float, 50.0),
+                        leaf_prior_gamma=_summary_value(rf_row, "leaf_prior_gamma", float, 1.0),
+                        geo_granularity=_summary_value(rf_row, "geo_granularity", str, "province_region"),
+                        min_category_exposure=oot_scale * _summary_value(rf_row, "min_category_exposure", float, 1000.0),
+                        cat_smooth=_summary_value(rf_row, "cat_smooth", float, 50.0),
+                        compute_oob=False,
+                        random_state=args.seed,
+                        include_risk_year=True,
+                    )
+            oot = out_of_time_validation(oot_model, data.train, _transformers())
             row |= {f"oot_{k}": v for k, v in oot.items()}
         rows.append(row)
 

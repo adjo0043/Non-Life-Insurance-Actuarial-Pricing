@@ -33,7 +33,6 @@ from _common import (  # noqa: E402
     BLUE,
     GREY,
     GRID,
-    ORANGE,
     PERILS,
     PHASE,
     PerilSeverityData,
@@ -47,17 +46,14 @@ from _common import (  # noqa: E402
     write_game_severity_predictions,
 )
 
-LAMBDA_GRID: dict[str, tuple[float, ...]] = {
-    "md": (2.0, 10.0, 50.0, 250.0),
-    "bi": (10.0, 50.0, 250.0, 1000.0),
-}
+GAMMA_GCV_GRID: tuple[float, ...] = (1.0, 1.5, 2.0, 3.0)
 N_SPLINES_BY_PERIL: dict[str, int] = {"md": 7, "bi": 5}
 
-def _gam_features(glm_features: tuple[str, ...], peril: str) -> tuple[str, ...]:
-    """Garantit la présence des variables continues clés pour tester l'apport du lissage."""
-    core_num = ("driv_m_age", "veh_value") if peril == "md" else ("driv_m_age",)
-    merged = list(dict.fromkeys([*glm_features, *core_num]))
-    return tuple(f for f in merged if f != "veh_years_claim_free")
+def _extra_smooth_features(glm_features: tuple[str, ...]) -> tuple[str, ...]:
+    """Ajoute `driv_m_age` uniquement si le GLM retenu ne contient aucune variable numérique."""
+    if any(f in NUMERIC_FEATURES for f in glm_features):
+        return ()
+    return ("driv_m_age",)
 
 def plot_gam_effects(fitted: GAMSeverityModel, data: PerilSeverityData, outdir: Path) -> None:
     """Trace les courbes de relativité lissées du GAM sur les variables continues actives.
@@ -105,47 +101,47 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     _, _, _, glm_totals = cross_validate_severity(glm, data)
     _, _, null_totals = null_severity_oof(data)
 
-    feats = _gam_features(glm.features, peril)
-    smooth_terms = tuple(f for f in feats if f in NUMERIC_FEATURES)
-    geo_gran = glm.geo_granularity
-    min_clm = float(glm.hyperparameters.get("min_level_claims", 15.0 if peril == "md" else 10.0))
+    extra_smooth = _extra_smooth_features(glm.features)
 
     grid_evals: list[tuple[float, GAMSeverityModel, Any, np.ndarray, np.ndarray]] = []
     grid_rows: list[dict[str, Any]] = []
-    for lam in LAMBDA_GRID[peril]:
-        gam_cand = GAMSeverityModel(
-            PHASE,
-            feats,
-            spline_terms=smooth_terms,
+    for gamma_gcv in GAMMA_GCV_GRID:
+        gam_cand = GAMSeverityModel.from_glm(
+            glm,
             n_splines=N_SPLINES_BY_PERIL[peril],
             spline_order=3,
-            smoothing_lambda=lam,
-            geo_granularity=geo_gran,  # type: ignore[arg-type]
-            min_level_claims=min_clm,
-            include_risk_year=True,
+            gamma_gcv=gamma_gcv,
+            smoothing_method="gcv",
+            extra_smooth_features=extra_smooth,
         )
         cv_c, oof_c, _, tot_c = cross_validate_severity(gam_cand, data)
-        grid_evals.append((lam, gam_cand, cv_c, oof_c, tot_c))
+        grid_evals.append((gamma_gcv, gam_cand, cv_c, oof_c, tot_c))
         grid_rows.append(
             {
-                "smoothing_lambda": lam,
+                "gamma_gcv": gamma_gcv,
                 "dev_gamma_cv": cv_c.mean_score,
                 "dev_gamma_sd": cv_c.std_score,
                 "oof_total_deviance": float(tot_c.sum()),
             }
         )
 
-    # Règle 1-ET : parmi les candidats à moins de 1 ET du meilleur, choisit le plus lisse (lambda maximal)
-    best_idx = int(np.argmin([float(e[4].sum()) for e in grid_evals]))
+    # Règle 1-ET vers un gamma_gcv plus grand (plus lisse et parcimonieux)
+    finite_evals = [(idx, e) for idx, e in enumerate(grid_evals) if bool(np.all(np.isfinite(e[4])))]
+    best_idx = min(finite_evals, key=lambda item: float(item[1][4].sum()))[0]
     best_totals = grid_evals[best_idx][4]
+    best_sum = float(best_totals.sum())
     eligible = []
-    for idx, (lam, m_c, cv_c, oof_c, tot_c) in enumerate(grid_evals):
-        pair_b = paired_fold_comparison(tot_c, best_totals, min_tolerance=0.5, n_std_errors=1.0)
-        within = bool(pair_b.delta <= pair_b.tolerance)
+    for idx, (gm, m_c, cv_c, oof_c, tot_c) in enumerate(grid_evals):
+        is_finite = bool(np.all(np.isfinite(tot_c)))
+        if is_finite:
+            pair_b = paired_fold_comparison(tot_c, best_totals, min_tolerance=0.5, n_std_errors=1.0)
+            within = bool(pair_b.delta <= pair_b.tolerance and float(tot_c.sum()) <= 1.25 * best_sum)
+        else:
+            within = False
         grid_rows[idx]["within_1se"] = within
         if within:
-            eligible.append((lam, m_c, cv_c, oof_c, tot_c, idx))
-    chosen_lam, chosen_gam, chosen_cv, chosen_oof, chosen_totals, chosen_idx = max(eligible, key=lambda t: t[0])
+            eligible.append((gm, m_c, cv_c, oof_c, tot_c, idx))
+    chosen_gamma, chosen_gam, chosen_cv, chosen_oof, chosen_totals, chosen_idx = max(eligible, key=lambda t: t[0])
     for idx in range(len(grid_rows)):
         grid_rows[idx]["chosen_1se"] = idx == chosen_idx
 
@@ -153,6 +149,8 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
 
     fitted = chosen_gam.fit(data.prepared)
     diag = fitted.diagnostics_summary()
+    lams = diag.get("smoothing_lambdas", ())
+    eff_lam = float(np.mean(lams)) if lams else float(chosen_gam.hyperparameters["smoothing_lambda"])
     row, cal = assess_severity(
         f"GAM_{peril}",
         chosen_cv,
@@ -163,7 +161,10 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
         null_total_dev=float(null_totals.sum()),
     )
     row |= {
-        "smoothing_lambda": chosen_lam,
+        "smoothing_method": diag["smoothing_method"],
+        "gamma_gcv": chosen_gamma,
+        "smoothing_lambda": eff_lam,
+        "train_gamma_deviance": float(diag["deviance"] / max(diag["total_claims"], 1e-12)),
         "edf_total": diag["edf_total"],
         "dispersion": diag["dispersion"],
         "converged": diag["converged"],
@@ -173,7 +174,7 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     write_game_severity_predictions(fitted, data, outdir, "gam")
     if not args.no_plots:
         plot_gam_effects(fitted, data, outdir)
-    print(f"[{tag}] GAM sévérité terminé en {time.time() - start:.1f} s (lambda={chosen_lam:g}).", flush=True)
+    print(f"[{tag}] GAM sévérité terminé en {time.time() - start:.1f} s (gamma_gcv={chosen_gamma:g}, edf={diag['edf_total']:.2f}).", flush=True)
     return row
 
 def main() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -30,11 +31,18 @@ def _freeze_array(arr: np.ndarray, dtype: type = np.float64) -> np.ndarray:
     out.flags.writeable = False
     return out
 
-def _extract_positive_severities(
+def _weighted_quantile_grid(values: np.ndarray, weights: np.ndarray, probs: np.ndarray) -> np.ndarray:
+    """Évalue une grille de quantiles pondérés sur des valeurs déjà triées."""
+    if values.size == 1 or np.allclose(weights, weights[0]):
+        return np.quantile(values, probs)
+    cdf = (np.cumsum(weights) - 0.5 * weights) / max(float(np.sum(weights)), 1e-12)
+    return np.interp(probs, cdf, values)
+
+def _extract_positive_severities_and_weights(
     dataset: PolicyDataset,
     inflation_index: Mapping[int, float] | None = None,
-) -> np.ndarray:
-    """Extrait les coûts moyens strictement positifs des polices sinistrées."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extrait les coûts moyens strictement positifs et leurs poids en nombre de sinistres."""
     if not isinstance(dataset, PolicyDataset):
         raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
     if dataset.size() == 0:
@@ -44,8 +52,8 @@ def _extract_positive_severities(
     if pos_ds.size() == 0:
         raise EmptyDatasetError("No positive claims found in dataset.")
 
-    counts = pos_ds.column_array("claim_number")
-    amounts = pos_ds.column_array("claim_amount")
+    counts = np.asarray(pos_ds.column_array("claim_number"), dtype=np.float64)
+    amounts = np.asarray(pos_ds.column_array("claim_amount"), dtype=np.float64)
     severities = amounts / counts
     if inflation_index is not None:
         years = pos_ds.column_array("admi_risk_year").astype(np.int64)
@@ -56,10 +64,18 @@ def _extract_positive_severities(
         if not np.all(np.isfinite(factors) & (factors > 0.0)):
             raise ValueError("inflation_index factors must be finite and > 0.")
         severities = severities * factors
-    severities = severities[np.isfinite(severities) & (severities > 0.0)]
+    valid = np.isfinite(severities) & (severities > 0.0) & np.isfinite(counts) & (counts > 0.0)
+    severities = severities[valid]
+    weights = counts[valid]
     if severities.size == 0:
         raise ValueError("No strictly positive claim severities found.")
-    return severities
+    if bool(np.any(weights > 1.0 + 1e-9)):
+        warnings.warn(
+            "Les diagnostics de valeurs extrêmes supposent une granularité sinistre individuel (claim_number == 1).",
+            UserWarning,
+            stacklevel=3,
+        )
+    return severities, weights
 
 def compute_mean_excess(
     dataset: PolicyDataset,
@@ -90,10 +106,13 @@ def compute_mean_excess(
     if min_exceedances < 1:
         raise ValueError(f"min_exceedances must be >= 1, got {min_exceedances}.")
 
-    severities = np.sort(_extract_positive_severities(dataset, inflation_index))
+    raw_sev, raw_w = _extract_positive_severities_and_weights(dataset, inflation_index)
+    order = np.argsort(raw_sev, kind="mergesort")
+    severities = raw_sev[order]
+    weights = raw_w[order]
 
     if thresholds is None:
-        raw_grid = np.unique(np.quantile(severities, np.linspace(0.10, 0.985, 45)))
+        raw_grid = np.unique(_weighted_quantile_grid(severities, weights, np.linspace(0.10, 0.985, 45)))
         candidate_u = [float(u) for u in raw_grid if float(u) > 0.0]
     else:
         if not isinstance(thresholds, Sequence) or isinstance(thresholds, (str, bytes)):
@@ -116,19 +135,21 @@ def compute_mean_excess(
     hill_u: list[float] = []
 
     for u in candidate_u:
-        exceed = severities[severities > u] - u
-        k_u = int(exceed.size)
-        if k_u >= min_exceedances:
-            m_u = float(np.mean(exceed))
-            s_u = float(np.std(exceed, ddof=1)) if k_u >= 2 else 0.0
-            hw = 1.96 * s_u / math.sqrt(float(k_u))
+        mask = severities > u
+        exceed = severities[mask] - u
+        w_exc = weights[mask]
+        k_w = float(np.sum(w_exc))
+        if k_w >= float(min_exceedances):
+            m_u = float(np.sum(w_exc * exceed) / k_w)
+            s_u = float(np.sqrt(np.sum(w_exc * (exceed - m_u) ** 2) / max(k_w - 1.0, 1.0))) if k_w > 1.0 else 0.0
+            hw = 1.96 * s_u / math.sqrt(k_w)
             valid_u.append(u)
             mean_ex.append(m_u)
             ci_half.append(hw)
             ci_low.append(m_u - hw)
             ci_high.append(m_u + hw)
-            counts.append(k_u)
-            hill_u.append(float(np.mean(np.log(severities[severities > u] / u))))
+            counts.append(int(round(k_w)))
+            hill_u.append(float(np.sum(w_exc * np.log(severities[mask] / u)) / k_w))
 
     return MappingProxyType(
         {
@@ -175,7 +196,11 @@ def compute_hill_estimator(
     if max_k < min_k:
         raise ValueError(f"max_k must be >= min_k, got max_k={max_k} < min_k={min_k}.")
 
-    s = np.sort(_extract_positive_severities(dataset, inflation_index))
+    raw_s, raw_w = _extract_positive_severities_and_weights(dataset, inflation_index)
+    if bool(np.any(raw_w > 1.0 + 1e-9)):
+        s = np.sort(np.repeat(raw_s, np.maximum(np.round(raw_w).astype(np.int64), 1)))
+    else:
+        s = np.sort(raw_s)
     log_s = np.log(s)
     upper_k = min(max_k, int(s.size) - 1)
 

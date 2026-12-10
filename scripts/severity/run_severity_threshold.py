@@ -10,7 +10,7 @@ Centralise les diagnostics de queue des coûts unitaires :
 from __future__ import annotations
 
 import argparse
-import os
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -21,7 +21,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from scipy.stats import genpareto  # noqa: E402
+from scipy.optimize import minimize  # noqa: E402
+from scipy.stats import gamma as gamma_dist, genpareto, lognorm as lognorm_dist  # noqa: E402
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SRC = _PROJECT_ROOT / "src"
@@ -226,6 +227,59 @@ def plot_gpd_qq(severities: np.ndarray, u: float, path: str) -> None:
         f"plus grand excédent observé {excess[-1]:.0f} € contre {theory[-1]:.0f} € sous la loi ajustée"
     )
 
+def _right_censored_bi_means(values: np.ndarray, cap: float) -> tuple[float, float]:
+    """Estime la moyenne non censurée par maximum de vraisemblance Gamma et Log-Normale au plafond `cap`."""
+    y = np.asarray(values, dtype=np.float64)
+    cens = np.abs(y - cap) <= 1e-6
+    y_unc = y[~cens]
+    n_cen = int(np.sum(cens))
+    obs_mean = float(np.mean(y))
+    if n_cen == 0 or y_unc.size < 2:
+        return obs_mean, obs_mean
+
+    def _gamma_nll(params: np.ndarray) -> float:
+        k = math.exp(float(np.clip(params[0], -5.0, 5.0)))
+        mu = math.exp(float(np.clip(params[1], -5.0, 20.0)))
+        scale = mu / k
+        ll_unc = float(np.sum(gamma_dist.logpdf(y_unc, a=k, scale=scale)))
+        ll_cen = float(n_cen * gamma_dist.logsf(cap, a=k, scale=scale))
+        val = -(ll_unc + ll_cen)
+        return val if math.isfinite(val) else 1e18
+
+    res_g = minimize(
+        _gamma_nll,
+        x0=np.array([0.0, math.log(max(obs_mean, 1.0))], dtype=np.float64),
+        method="L-BFGS-B",
+        bounds=[(-4.0, 4.0), (math.log(max(obs_mean * 0.1, 1.0)), math.log(max(obs_mean * 50.0, 10.0)))],
+    )
+    mean_gamma = math.exp(float(res_g.x[1])) if res_g.success and math.isfinite(float(res_g.x[1])) else float("nan")
+
+    log_y = np.log(np.maximum(y, 1e-6))
+    mu0 = float(np.mean(log_y))
+    sig0 = max(float(np.std(log_y, ddof=1)), 0.1)
+
+    def _ln_nll(params: np.ndarray) -> float:
+        mu_l = float(params[0])
+        sig_l = math.exp(float(np.clip(params[1], -5.0, 3.0)))
+        ll_unc = float(np.sum(lognorm_dist.logpdf(y_unc, s=sig_l, scale=math.exp(mu_l))))
+        ll_cen = float(n_cen * lognorm_dist.logsf(cap, s=sig_l, scale=math.exp(mu_l)))
+        val = -(ll_unc + ll_cen)
+        return val if math.isfinite(val) else 1e18
+
+    res_ln = minimize(
+        _ln_nll,
+        x0=np.array([mu0, math.log(sig0)], dtype=np.float64),
+        method="L-BFGS-B",
+        bounds=[(mu0 - 5.0, mu0 + 5.0), (-4.0, 2.0)],
+    )
+    if res_ln.success and bool(np.all(np.isfinite(res_ln.x))):
+        mu_l_hat = float(res_ln.x[0])
+        sig_l_hat = math.exp(float(res_ln.x[1]))
+        mean_ln = math.exp(mu_l_hat + 0.5 * sig_l_hat * sig_l_hat)
+    else:
+        mean_ln = float("nan")
+    return mean_gamma, mean_ln
+
 def run_bi_tail_diagnostic(train_bi: PolicyDataset, outdir: Path, threshold_quantile: float) -> pd.DataFrame:
     """Produit le diagnostic descriptif de queue et d'écrêtement pour le péril corporel BI.
 
@@ -244,6 +298,13 @@ def run_bi_tail_diagnostic(train_bi: PolicyDataset, outdir: Path, threshold_quan
     n_micro = int(np.sum(nom < 10.0))
     q_u = float(np.quantile(nom, threshold_quantile))
     n_above_q = int(np.sum(nom > q_u))
+    obs_mean = float(np.mean(nom))
+    mean_unc_gamma, mean_unc_ln = _right_censored_bi_means(nom, max_val)
+    loading_gamma_pct = (
+        round(100.0 * (mean_unc_gamma / max(obs_mean, 1e-12) - 1.0), 2)
+        if math.isfinite(mean_unc_gamma)
+        else float("nan")
+    )
 
     diag_df = pd.DataFrame(
         [
@@ -252,7 +313,10 @@ def run_bi_tail_diagnostic(train_bi: PolicyDataset, outdir: Path, threshold_quan
                 "n_sinistres": n,
                 "n_micro_lt_10eur": n_micro,
                 "mediane_eur": float(np.median(nom)),
-                "moyenne_eur": float(np.mean(nom)),
+                "moyenne_eur": obs_mean,
+                "moyenne_non_censuree_gamma_eur": mean_unc_gamma,
+                "moyenne_non_censuree_lognormal_eur": mean_unc_ln,
+                "chargement_plafond_gamma_pct": loading_gamma_pct,
                 "p90_eur": float(np.quantile(nom, 0.90)),
                 "p95_eur": float(np.quantile(nom, 0.95)),
                 "max_cut_eur": max_val,

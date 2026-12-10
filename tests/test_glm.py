@@ -72,7 +72,7 @@ def test_fit_balance_and_persistence(prepared_md, tmp_path):
     with pytest.raises(KeyError):
         model.continuous_effect("veh_type")
     table, test = annual_stability(model, train)
-    assert not table.empty and 0.0 <= test["p_value"] <= 1.0
+    assert not table.empty and 0.0 <= test["p_value"] <= 1.0 and "f_statistic" in test
 
 def test_selection_rule_on_subsample(portfolio, standard_transformers):
     """Vérifie la règle d'entrée par validation croisée et le maintien de l'exercice en base."""
@@ -242,14 +242,17 @@ def test_year_excluded_from_interactions_and_transform_reps(small_selection):
     assert cands.str.contains("admi_risk_year").any() and not cands.str.contains("hinge").any()
 
 def test_prefused_factor(small_selection):
-    """Vérifie la pré-fusion des modalités géographiques indiscernables lors de la génération des candidats."""
+    """Vérifie la pré-fusion sans fuite par pli des modalités géographiques lors de la génération des candidats."""
     base = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("driv_m_age", "quad")))
-    fused = small_selection._prefused(base, GLMTerm("geo_postcode_2digits", "postcode"))
-    assert fused is not None and fused.groups
+    cands = small_selection._entry_candidates(base, ("geo_postcode_2digits",), prefuse=True)
+    labels = [lab for lab, _ in cands]
+    assert any("pré-fusionné" in lab for lab in labels)
+    pc_spec = next(spec for lab, spec in cands if "postcode pré-fusionné" in lab)
+    resolved_spec = small_selection._fold_spec(small_selection._folds[0], pc_spec)
+    fused = resolved_spec.term("geo_postcode_2digits")
+    assert fused.groups
     n_raw = np.unique(np.asarray(small_selection.reference.column_array("geo_postcode_2digits"))).size
     assert len({g for _, g in fused.groups}) < n_raw
-    labels = [lab for lab, _ in small_selection._entry_candidates(base, ("geo_postcode_2digits",), prefuse=True)]
-    assert any("pré-fusionné" in lab for lab in labels)
     with_region = base.with_term(GLMTerm("geo_postcode_2digits", "region"))
     re_labels = [lab for lab, _ in small_selection._entry_candidates(with_region, ("geo_postcode_2digits",), prefuse=True)]
     assert any("region -> province pré-fusionné" in lab for lab in re_labels)
@@ -325,3 +328,37 @@ def test_sandwich_robust_inference(prepared_md):
     tests = model.term_tests()
     assert {"wald_robust", "p_robust"} <= set(tests.columns)
     assert np.all(np.isfinite(tests["wald_robust"])) and np.all((tests["p_robust"] >= 0.0) & (tests["p_robust"] <= 1.0))
+
+def test_glm_fuse_steps_and_free_exposure(prepared_md, tmp_path):
+    """Vérifie `fuse_steps`, l'équilibre par modalité sans ridge et le mode d'exposition libre."""
+    train, game = prepared_md
+    sub = train.subset_by_indices(list(range(0, train.size(), 15)))
+    with pytest.raises(ValueError):
+        GLMTerm("veh_type", "factor", fuse_level=0.05, fuse_steps=1)
+    with pytest.raises(ValueError):
+        GLMTerm("veh_type", "factor", fuse_steps=0)
+
+    spec_steps = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("geo_postcode_2digits", "province", fuse_steps=2)))
+    assert GLMSpec.from_dict(spec_steps.to_dict()) == spec_steps
+    fitted_steps = PoissonGLMFrequencyModel(spec_steps).fit(sub)
+    assert fitted_steps.spec.term("geo_postcode_2digits").fuse_steps == 2
+    assert len(fitted_steps.spec.term("geo_postcode_2digits").groups) > 0
+
+    # Sans pénalité ridge, l'équilibre marginal tient par modalité de facteur.
+    fitted_unpen = PoissonGLMFrequencyModel(SPEC, ridge=0.0).fit(sub)
+    y = np.asarray(sub.column_array("claim_number"), dtype=np.float64)
+    mu = fitted_unpen.predict(sub)
+    x, _, slices = fitted_unpen.design_matrix(sub)
+    sl_vt = slices["veh_type"]
+    np.testing.assert_allclose(x[:, sl_vt].T @ (y - mu), 0.0, atol=1e-5)
+
+    # Mode exposition libre et persistance JSON.
+    from actuarial_pricing.modeling.base import LOG_EXPOSURE_TERM
+
+    glm_free = PoissonGLMFrequencyModel(SPEC, exposure_treatment="free").fit(sub)
+    assert LOG_EXPOSURE_TERM in set(glm_free.coefficient_table()["column"])
+    path = tmp_path / "glm_free.json"
+    glm_free.to_json(path)
+    reloaded = load_glm(path)
+    assert reloaded.exposure_treatment == "free"
+    np.testing.assert_allclose(reloaded.fit(sub).predict(game.subset_by_indices(range(50))), glm_free.predict(game.subset_by_indices(range(50))), rtol=1e-10)

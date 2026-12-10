@@ -128,6 +128,9 @@ def test_geography_schema_and_diagnostics(md_split, backend):
     pdp = additive.partial_dependence(train, "geo_region", max_rows=1000)
     assert list(pdp.columns) == ["value", "annual_frequency"]
     assert len(pdp) == pdp["value"].nunique() > 1
+    pdp_link = additive.partial_dependence(train, "geo_region", max_rows=1000, scale="link")
+    assert list(pdp_link.columns) == ["value", "link_score"]
+    assert np.all(np.isfinite(pdp_link["link_score"]))
 
 def test_hyperparameter_contract_and_immutability(md_split):
     """Vérifie la validation des hyperparamètres et l'immuabilité du modèle avant et après ajustement."""
@@ -142,6 +145,8 @@ def test_hyperparameter_contract_and_immutability(md_split):
     fitted = model.fit(md_split[0])
     assert not model.is_fitted and fitted.is_fitted and fitted._rep_ok()
     assert model.hyperparameters["monotone_constraints"] is None
+    assert model.hyperparameters["max_cat_to_onehot"] == 12
+    assert fitted._lgb_params(fitted._backend, 0)["max_cat_to_onehot"] == 12
 
 def test_select_1se_prefers_parsimony():
     """Vérifie que la règle à une erreur-type privilégie la profondeur la plus faible puis le moins d'arbres."""
@@ -249,3 +254,15 @@ def test_boosted_glm_select_1se_falls_back_to_glm():
     _, best_min, best = select_1se(grid(np.full(5, 1e-3)), data)
     assert int(best_min["interaction_depth"]) == 2
     assert (int(best["interaction_depth"]), int(best["n_trees"])) == (1, 500)
+
+def test_gbm_partial_dependence_with_base_model(md_split):
+    """Vérifie que `partial_dependence` du GBM intègre le modèle de base en échelle réponse et lien."""
+    train, valid = md_split
+    fitted = _boosted(n_estimators=10).fit(train)
+    assert fitted.booster is not None
+    pdp_resp = fitted.booster.partial_dependence(valid, "driv_m_age", grid=[25.0, 45.0, 65.0], max_rows=1000, scale="response")
+    pdp_link = fitted.booster.partial_dependence(valid, "driv_m_age", grid=[25.0, 45.0, 65.0], max_rows=1000, scale="link")
+    pdp_reg = fitted.booster.partial_dependence(valid, "geo_region", grid=["Bruxelles", "Flandre", "Wallonie"], max_rows=1000, scale="response")
+    assert float(pdp_resp["annual_frequency"].mean()) < 0.25
+    assert float(pdp_link["link_score"].mean()) < -1.0
+    assert set(pdp_reg["value"]) == {"Bruxelles", "Flandre", "Wallonie"} and float(pdp_reg["annual_frequency"].mean()) < 0.25

@@ -21,8 +21,10 @@ from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import (
     CATEGORICAL_FEATURES,
+    LOG_EXPOSURE_TERM,
     NUMERIC_FEATURES,
     PHASE_FEATURES,
+    ExposureTreatment,
     FrequencyModel,
 )
 from actuarial_pricing.modeling.validation import paired_fold_comparison
@@ -158,30 +160,40 @@ class GLMTerm:
             ou `region`, `province`, `postcode` pour la géographie).
         groups: Fusions de modalités sous forme de couples `(modalité, groupe)`.
         fuse_level: Seuil de significativité pour apprendre les fusions par tests de Wald
-            quasi-Poisson sur chaque échantillon d'apprentissage ; `groups` conserve alors
-            les groupes appris sur l'ensemble d'entraînement à titre descriptif.
+            sur chaque échantillon d'apprentissage ; `groups` conserve alors les groupes
+            appris sur l'ensemble d'entraînement à titre descriptif.
+        fuse_steps: Nombre maximal de fusions pas à pas apprises sur chaque échantillon
+            d'apprentissage (mutuellement exclusif avec `fuse_level`).
 
     Raises:
-        ValueError: Si la forme, les groupes ou `fuse_level` sont invalides.
+        ValueError: Si la forme, les groupes, `fuse_level` ou `fuse_steps` sont invalides.
     """
 
     variable: str
     form: str
     groups: tuple[tuple[str, str], ...] = ()
     fuse_level: Optional[float] = None
+    fuse_steps: Optional[int] = None
 
     def __post_init__(self) -> None:
-        """Valide la forme, les groupes et le seuil de fusion du terme."""
+        """Valide la forme, les groupes et les paramètres de fusion du terme."""
         if self.form not in _allowed_forms(self.variable):
             raise ValueError(f"form {self.form!r} is not allowed for {self.variable!r}")
         if self.groups and not _is_factor(self):
             raise ValueError(f"groups are only allowed on factor terms, got {self!r}")
+        if self.fuse_level is not None and self.fuse_steps is not None:
+            raise ValueError("fuse_level and fuse_steps are mutually exclusive")
         if self.fuse_level is not None:
             if not _is_factor(self):
                 raise ValueError(f"fuse_level is only allowed on factor terms, got {self!r}")
             if not 0.0 < float(self.fuse_level) < 1.0:
                 raise ValueError(f"fuse_level must lie in (0, 1), got {self.fuse_level!r}")
             object.__setattr__(self, "fuse_level", float(self.fuse_level))
+        if self.fuse_steps is not None:
+            if not _is_factor(self):
+                raise ValueError(f"fuse_steps is only allowed on factor terms, got {self!r}")
+            if isinstance(self.fuse_steps, bool) or not isinstance(self.fuse_steps, int) or self.fuse_steps < 1:
+                raise ValueError(f"fuse_steps must be an int >= 1, got {self.fuse_steps!r}")
         object.__setattr__(self, "groups", tuple(sorted((str(a), str(b)) for a, b in self.groups)))
 
     @property
@@ -356,6 +368,8 @@ class GLMSpec:
             item: dict[str, Any] = {"variable": t.variable, "form": t.form, "groups": [list(g) for g in t.groups]}
             if t.fuse_level is not None:
                 item["fuse_level"] = t.fuse_level
+            if t.fuse_steps is not None:
+                item["fuse_steps"] = t.fuse_steps
             terms.append(item)
         out: dict[str, Any] = {"terms": terms, "interactions": [list(p) for p in self.interactions]}
         if self.interaction_reps:
@@ -373,8 +387,13 @@ class GLMSpec:
             Instance `GLMSpec` reconstruite.
         """
         terms = tuple(
-            GLMTerm(str(t["variable"]), str(t["form"]), tuple((str(a), str(b)) for a, b in t.get("groups", ())),
-                    None if t.get("fuse_level") is None else float(t["fuse_level"]))
+            GLMTerm(
+                str(t["variable"]),
+                str(t["form"]),
+                tuple((str(a), str(b)) for a, b in t.get("groups", ())),
+                None if t.get("fuse_level") is None else float(t["fuse_level"]),
+                None if t.get("fuse_steps") is None else int(t["fuse_steps"]),
+            )
             for t in data["terms"]
         )
         reps = tuple(tuple(str(v) for v in r) for r in data.get("interaction_reps", ()))
@@ -389,7 +408,7 @@ class GLMSpec:
         parts = []
         for t in self.terms:
             groups = f" ({len({g for _, g in t.groups})} groupes fusionnés)" if t.groups else ""
-            if t.fuse_level is not None:
+            if t.fuse_level is not None or t.fuse_steps is not None:
                 groups = f" (fusion apprise par pli, {len({g for _, g in t.groups})} groupes fusionnés sur train)"
             parts.append(f"{t.label}{groups}")
         for a, b in self.interactions:
@@ -685,10 +704,17 @@ def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     return float(2.0 * np.sum(term - (y - mu)))
 
 def _solve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Résout le système linéaire `a x = b` par Cholesky ou moindres carrés en secours."""
+    """Résout le système linéaire `a x = b` par Cholesky, stabilisation diagonale ou moindres carrés."""
     try:
         return scipy.linalg.cho_solve(scipy.linalg.cho_factor(a, check_finite=False), b, check_finite=False)
     except (np.linalg.LinAlgError, scipy.linalg.LinAlgError):
+        if a.shape[0] > 1:
+            jitter = np.zeros(a.shape[0], dtype=np.float64)
+            jitter[1:] = 1e-8
+            try:
+                return scipy.linalg.cho_solve(scipy.linalg.cho_factor(a + np.diag(jitter), check_finite=False), b, check_finite=False)
+            except (np.linalg.LinAlgError, scipy.linalg.LinAlgError):
+                pass
         return np.linalg.lstsq(a, b, rcond=None)[0]
 
 @dataclass(frozen=True)
@@ -758,6 +784,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
 
     distribution: ClassVar[str] = "poisson"
     link_function: ClassVar[str] = "log"
+    _SUPPORTS_FREE_EXPOSURE: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -766,9 +793,10 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         name: str = "GLM",
         reference_prediction_year: int = 2024,
         min_level_exposure: float = 100.0,
-        ridge: float = 1e-4,
+        ridge: float = 0.0,
         max_iter: int = 50,
         tol: float = 1e-10,
+        exposure_treatment: ExposureTreatment = "offset",
     ) -> None:
         """Initialise le modèle GLM avec sa spécification et ses réglages."""
         if not isinstance(spec, GLMSpec):
@@ -792,7 +820,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             spec.variables,
             include_risk_year=_YEAR in spec.variables,
             reference_prediction_year=reference_prediction_year,
-            exposure_treatment="offset",
+            exposure_treatment=exposure_treatment,
         )
 
     @property
@@ -815,8 +843,16 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         Returns:
             Instance non ajustée de `PoissonGLMFrequencyModel`.
         """
-        return PoissonGLMFrequencyModel(spec, name=self._name if name is None else name, reference_prediction_year=self._reference_prediction_year,
-                                        min_level_exposure=self._min_level_exposure, ridge=self._ridge, max_iter=self._max_iter, tol=self._tol)
+        return PoissonGLMFrequencyModel(
+            spec,
+            name=self._name if name is None else name,
+            reference_prediction_year=self._reference_prediction_year,
+            min_level_exposure=self._min_level_exposure,
+            ridge=self._ridge,
+            max_iter=self._max_iter,
+            tol=self._tol,
+            exposure_treatment=self.exposure_treatment,  # type: ignore[arg-type]
+        )
 
     def _hyperparameters(self) -> Mapping[str, Any]:
         """Retourne les hyperparamètres sérialisables du modèle."""
@@ -840,6 +876,17 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         object.__setattr__(clone, "_features", spec.variables)
         return clone
 
+    def _build_design(self, design: GLMDesign, dataset: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
+        """Assemble la matrice de design et ajoute le régresseur d'exposition si le mode est libre."""
+        x, names, slices = design.build(dataset, years)
+        if self.exposure_treatment == "free":
+            col = self._log_exposure_covariate(dataset)[:, None]
+            slices = dict(slices)
+            slices[LOG_EXPOSURE_TERM] = slice(len(names), len(names) + 1)
+            x = np.column_stack([x, col])
+            names = (*names, LOG_EXPOSURE_TERM)
+        return x, names, slices
+
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Ajuste le GLM de Poisson par IRLS et calcule les covariances."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
@@ -849,22 +896,26 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         # Les regroupements appris sur la réponse le sont ici, sur ce seul échantillon (pas de fuite en CV).
         spec = learn_spec_fusions(self._spec, prepared_dataset, make_model=self.with_spec)
         design = GLMDesign.learn(spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
-        x, names, slices = design.build(prepared_dataset, years)
+        x, names, slices = self._build_design(design, prepared_dataset, years)
         offset = np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64)
         fit = _irls(x, y, offset, ridge=self._ridge, max_iter=self._max_iter, tol=self._tol)
         n, p = x.shape
         mu = fit.mu
-        phi = float(np.sum((y - mu) ** 2 / mu) / max(n - p, 1))
+        cov = np.linalg.pinv(fit.information)
+        info_unpen = x.T @ (x * mu[:, None])
+        edf = float(p) if self._ridge == 0.0 else float(np.trace(cov @ info_unpen))
+        df_resid = max(n - edf, 1.0)
+        phi = float(np.sum((y - mu) ** 2 / mu) / df_resid)
         loglik = float(np.sum(y * np.log(mu) - mu - scipy.special.gammaln(y + 1.0)))
-        mu0 = np.exp(offset) * float(y.sum() / np.exp(offset).sum())
-        aic = -2.0 * loglik + 2.0 * p
+        exp_off = np.exp(np.clip(offset, -30.0, 30.0))
+        mu0 = exp_off * float(y.sum() / exp_off.sum())
+        aic = -2.0 * loglik + 2.0 * edf
         stats = {
-            "n_obs": int(n), "n_params": int(p), "deviance": _poisson_deviance(y, mu),
+            "n_obs": int(n), "n_params": int(p), "edf": edf, "deviance": _poisson_deviance(y, mu),
             "null_deviance": _poisson_deviance(y, mu0), "log_likelihood": loglik, "phi_pearson": phi,
-            "aic": aic, "aicc": aic + 2.0 * p * (p + 1) / max(n - p - 1, 1), "bic": -2.0 * loglik + p * math.log(n),
+            "aic": aic, "aicc": aic + 2.0 * edf * (edf + 1.0) / max(n - edf - 1.0, 1.0), "bic": -2.0 * loglik + edf * math.log(n),
             "balance": float(y.sum() / mu.sum()), "iterations": fit.iterations, "converged": fit.converged,
         }
-        cov = np.linalg.pinv(fit.information)
         # Covariance sandwich (Huber-White, HC0) : robuste à une surdispersion qui varie entre polices,
         # comme celle des courtes expositions, qui pèsent sur la statistique de Pearson globale.
         meat = x.T @ (x * ((y - mu) ** 2)[:, None])
@@ -881,7 +932,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         """Prédit les nombres attendus de sinistres sur le jeu de données."""
         assert self._design is not None and self._beta is not None
         years = self._effective_risk_years(dataset)
-        x, _, _ = self._design.build(dataset, years)
+        x, _, _ = self._build_design(self._design, dataset, years)
         eta = x @ self._beta + self._total_log_offset(dataset)
         return np.exp(np.clip(eta, -30.0, 30.0))
 
@@ -1051,7 +1102,7 @@ class PoissonGLMFrequencyModel(FrequencyModel):
         """
         self._require_fitted()
         assert self._design is not None
-        x, names, slices = self._design.build(dataset, self._effective_risk_years(dataset))
+        x, names, slices = self._build_design(self._design, dataset, self._effective_risk_years(dataset))
         return x, names, slices
 
     def to_json(self, path: str | Path, **extra: Any) -> None:
@@ -1061,8 +1112,15 @@ class PoissonGLMFrequencyModel(FrequencyModel):
             path: Chemin du fichier JSON à écrire.
             **extra: Champs supplémentaires inclus dans le fichier sérialisé.
         """
-        payload = {"name": self._name, "spec": self._spec.to_dict(), "reference_prediction_year": self._reference_prediction_year,
-                   "min_level_exposure": self._min_level_exposure, "ridge": self._ridge, **extra}
+        payload = {
+            "name": self._name,
+            "spec": self._spec.to_dict(),
+            "reference_prediction_year": self._reference_prediction_year,
+            "min_level_exposure": self._min_level_exposure,
+            "ridge": self._ridge,
+            "exposure_treatment": self.exposure_treatment,
+            **extra,
+        }
         Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def _rep_ok(self) -> bool:
@@ -1086,25 +1144,35 @@ class PoissonGLMFrequencyModel(FrequencyModel):
 
 # Fusion de modalités apprise sur la réponse
 def _strip_fuse_levels(spec: GLMSpec, *, reset_groups: bool = False) -> GLMSpec:
-    """Retire `fuse_level` de tous les termes pour éviter les réapprentissages imbriqués."""
-    if not any(t.fuse_level is not None for t in spec.terms):
+    """Retire `fuse_level` et `fuse_steps` de tous les termes pour éviter les réapprentissages imbriqués."""
+    if not any(t.fuse_level is not None or t.fuse_steps is not None for t in spec.terms):
         return spec
     terms = tuple(
-        GLMTerm(t.variable, t.form, () if (reset_groups and t.fuse_level is not None) else t.groups)
+        GLMTerm(
+            t.variable,
+            t.form,
+            () if (reset_groups and (t.fuse_level is not None or t.fuse_steps is not None)) else t.groups,
+        )
         for t in spec.terms
     )
     return GLMSpec(terms, spec.interactions, spec.interaction_reps)
 
+def _group_token_key(token: str) -> tuple[int, float, str]:
+    """Clé de tri plaçant les valeurs numériques par ordre croissant avant les libellés textuels."""
+    try:
+        return (0, float(token), token)
+    except ValueError:
+        return (1, 0.0, token)
+
 def closest_pair_stat(model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[tuple[str, str], float]]:
-    """Renvoie le couple de groupes le plus proche et sa statistique de Wald de Poisson.
+    """Renvoie le couple de groupes le plus proche et sa statistique de Wald robuste (HC0).
 
     Args:
         model: Modèle GLM de Poisson déjà ajusté.
         term: Terme en facteur dont on compare les groupes.
 
     Returns:
-        Couple `((groupe_a, groupe_b), statistique)` avant correction de dispersion, ou `None`
-        s'il y a moins de trois groupes.
+        Couple `((groupe_a, groupe_b), statistique)` ou `None` s'il y a moins de trois groupes.
     """
     assert model._design is not None and model._beta is not None and model._covariance is not None and model._slices is not None
     basis = model._design.bases[term.variable]
@@ -1113,6 +1181,11 @@ def closest_pair_stat(model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optiona
         return None
     sl = model._slices[term.variable]
     idx = {g: (None if g == basis["reference"] else sl.start + basis["levels"].index(g)) for g in groups}
+    cov_mat = (
+        model._robust_covariance
+        if model._robust_covariance is not None
+        else model._covariance * max(float(model.dispersion or 1.0), 1.0)
+    )
     if _kind(term.variable) == "continuous":
         def position(group: str) -> float:
             """Extrait la borne numérique inférieure d'un groupe pour trier les modalités ordonnées."""
@@ -1130,9 +1203,9 @@ def closest_pair_stat(model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optiona
         ia, ib = idx[a], idx[b]
         ba = 0.0 if ia is None else float(model._beta[ia])
         bb = 0.0 if ib is None else float(model._beta[ib])
-        var = (0.0 if ia is None else model._covariance[ia, ia]) + (0.0 if ib is None else model._covariance[ib, ib])
+        var = (0.0 if ia is None else cov_mat[ia, ia]) + (0.0 if ib is None else cov_mat[ib, ib])
         if ia is not None and ib is not None:
-            var -= 2.0 * model._covariance[ia, ib]
+            var -= 2.0 * cov_mat[ia, ib]
         stat = (ba - bb) ** 2 / max(float(var), 1e-12)
         if stat < best_stat:
             best, best_stat = (a, b), stat
@@ -1149,13 +1222,13 @@ def merge_groups(term: GLMTerm, model: PoissonGLMFrequencyModel, data: PolicyDat
         b: Libellé du second groupe.
 
     Returns:
-        Nouveau `GLMTerm` sans `fuse_level` réunissant les groupes `a` et `b`.
+        Nouveau `GLMTerm` sans `fuse_level` ni `fuse_steps` réunissant les groupes `a` et `b`.
     """
     assert model._design is not None
     basis = model._design.bases[term.variable]
     labels = {str(lab) for lab in _labels(term, data, np.asarray(data.column_array(_YEAR), dtype=np.int64))}
     gmap = {lab: basis["groups"].get(lab, lab) for lab in labels}
-    new = "+".join(sorted({*a.split("+"), *b.split("+")}, key=lambda s: (len(s), s)))
+    new = "+".join(sorted({*a.split("+"), *b.split("+")}, key=_group_token_key))
     for lab, grp in gmap.items():
         if grp in (a, b):
             gmap[lab] = new
@@ -1166,32 +1239,37 @@ def learn_fusion(
     term: GLMTerm,
     data: PolicyDataset,
     *,
-    level: float,
+    level: Optional[float] = None,
+    max_steps: Optional[int] = None,
     make_model: Callable[[GLMSpec], PoissonGLMFrequencyModel],
 ) -> GLMTerm:
-    """Apprend le regroupement d'un terme en facteur sur `data` par tests de Wald quasi-Poisson.
+    """Apprend le regroupement d'un terme en facteur sur `data` par tests de Wald robustes.
 
     Args:
         spec: Spécification courante du modèle.
         term: Terme en facteur à regrouper.
         data: Échantillon d'apprentissage utilisé pour estimer les fusions.
         level: Seuil de significativité en dessous duquel deux groupes ne sont plus fusionnés.
+        max_steps: Nombre maximal de fusions pas à pas à effectuer (alternatif à `level`).
         make_model: Fabrique créant un GLM non ajusté à partir d'une spécification.
 
     Returns:
-        Terme sans `fuse_level` portant les groupes appris (vide si aucune fusion n'a lieu).
+        Terme sans `fuse_level` ni `fuse_steps` portant les groupes appris.
     """
-    threshold = float(scipy.stats.chi2.ppf(1.0 - level, 1))
-    # Retire fuse_level des autres termes pour éviter des réapprentissages imbriqués à chaque itération.
+    threshold = None if level is None else float(scipy.stats.chi2.ppf(1.0 - level, 1))
+    steps_limit = _MAX_ROUNDS if max_steps is None else min(int(max_steps), _MAX_ROUNDS)
+    # Retire les directives de fusion des autres termes pour éviter des réapprentissages imbriqués.
     base = _strip_fuse_levels(spec)
     current = GLMTerm(term.variable, term.form)
-    for _ in range(_MAX_ROUNDS):
+    for _ in range(steps_limit):
         try:
             model = make_model(base.with_term(current)).fit(data)
         except (_FormUnavailable, ValueError, np.linalg.LinAlgError):
             break
         found = closest_pair_stat(model, current)
-        if found is None or found[1] / max(float(model.dispersion or 1.0), 1.0) >= threshold:
+        if found is None:
+            break
+        if threshold is not None and found[1] >= threshold:
             break
         current = merge_groups(current, model, data, *found[0])
     return current
@@ -1202,7 +1280,7 @@ def learn_spec_fusions(
     *,
     make_model: Callable[[GLMSpec], PoissonGLMFrequencyModel],
 ) -> GLMSpec:
-    """Apprend sur `data` le regroupement de chaque terme muni de `fuse_level`.
+    """Apprend sur `data` le regroupement de chaque terme muni de `fuse_level` ou `fuse_steps`.
 
     Args:
         spec: Spécification de départ.
@@ -1210,18 +1288,17 @@ def learn_spec_fusions(
         make_model: Fabrique créant un GLM non ajusté à partir d'une spécification.
 
     Returns:
-        Spécification mise à jour conservant `fuse_level` et portant les groupes appris sur `data`.
+        Spécification mise à jour conservant `fuse_level`/`fuse_steps` et portant les groupes appris sur `data`.
     """
-    fuse_terms = [t for t in spec.terms if t.fuse_level is not None]
+    fuse_terms = [t for t in spec.terms if t.fuse_level is not None or t.fuse_steps is not None]
     if not fuse_terms:
         return spec
     # Réinitialise les groupes descriptifs des termes à fusion apprise pour éviter toute fuite en validation croisée.
     working = _strip_fuse_levels(spec, reset_groups=True)
     for t in fuse_terms:
-        assert t.fuse_level is not None
-        learned = learn_fusion(working, t, data, level=t.fuse_level, make_model=make_model)
+        learned = learn_fusion(working, t, data, level=t.fuse_level, max_steps=t.fuse_steps, make_model=make_model)
         working = working.with_term(learned)
-        spec = spec.with_term(GLMTerm(t.variable, t.form, learned.groups, t.fuse_level))
+        spec = spec.with_term(GLMTerm(t.variable, t.form, learned.groups, t.fuse_level, t.fuse_steps))
     return spec
 
 def load_glm(path: str | Path) -> PoissonGLMFrequencyModel:
@@ -1239,7 +1316,8 @@ def load_glm(path: str | Path) -> PoissonGLMFrequencyModel:
         name=str(data.get("name", "GLM")),
         reference_prediction_year=int(data.get("reference_prediction_year", 2024)),
         min_level_exposure=float(data.get("min_level_exposure", 100.0)),
-        ridge=float(data.get("ridge", 1e-4)),
+        ridge=float(data.get("ridge", 0.0)),
+        exposure_treatment=str(data.get("exposure_treatment", "offset")),  # type: ignore[arg-type]
     )
 
 def annual_stability(model: PoissonGLMFrequencyModel, dataset: PolicyDataset) -> tuple[pd.DataFrame, dict[str, float]]:
@@ -1259,7 +1337,7 @@ def annual_stability(model: PoissonGLMFrequencyModel, dataset: PolicyDataset) ->
         raise UnfittedModelError("annual_stability needs a fitted model")
     x, names, slices = model.design_matrix(dataset)
     y = np.asarray(dataset.column_array("claim_number"), dtype=np.float64)
-    offset = np.log(np.asarray(dataset.column_array("admi_risk_exposure"), dtype=np.float64))
+    offset = np.asarray(model._total_log_offset(dataset), dtype=np.float64)
     years = np.asarray(dataset.column_array(_YEAR), dtype=np.int64)
     year_cols = set(range(slices[_YEAR].start, slices[_YEAR].stop)) if _YEAR in slices else set()
     keep = [j for j in range(x.shape[1]) if j not in year_cols]
@@ -1275,9 +1353,21 @@ def annual_stability(model: PoissonGLMFrequencyModel, dataset: PolicyDataset) ->
         for j, b in zip(used, fit.beta):
             rows.append({"year": int(yr), "column": names[keep[j]], "beta": float(b), "relativity": float(np.exp(b))})
     df = p_sep - int(stats["n_params"])
-    stat = (float(stats["deviance"]) - dev_sep) / float(stats["phi_pearson"])
-    return pd.DataFrame(rows), {"pooled_deviance": float(stats["deviance"]), "separate_deviance": dev_sep, "df": float(df),
-                                "scaled_statistic": stat, "p_value": float(scipy.stats.chi2.sf(stat, max(df, 1)))}
+    phi_eff = max(float(stats["phi_pearson"]), 1.0)
+    dev_diff = max(float(stats["deviance"]) - dev_sep, 0.0)
+    stat = dev_diff / phi_eff
+    df_num = max(df, 1)
+    df_den = max(int(stats["n_obs"]) - p_sep, 1)
+    f_stat = (dev_diff / df_num) / phi_eff
+    p_val = float(scipy.stats.f.sf(f_stat, df_num, df_den)) if df > 0 else 1.0
+    return pd.DataFrame(rows), {
+        "pooled_deviance": float(stats["deviance"]),
+        "separate_deviance": dev_sep,
+        "df": float(df),
+        "scaled_statistic": stat,
+        "f_statistic": float(f_stat),
+        "p_value": p_val,
+    }
 
 # Sélection par phases
 @dataclass(frozen=True)
@@ -1303,7 +1393,7 @@ class SelectionConfig:
     n_std_errors: float = 1.0
     min_level_exposure: float = 100.0
     max_interaction_df: int = 20
-    ridge: float = 1e-4
+    ridge: float = 0.0
     reference_prediction_year: int = 2024
     include_redundant_ycf: bool = False
     allow_year_interactions: bool = False
@@ -1427,16 +1517,22 @@ class PhasedGLMSelection:
         return fold.blocks[term]
 
     def _fold_spec(self, fold: _Fold, spec: GLMSpec) -> GLMSpec:
-        """Remplace chaque terme à `fuse_level` par le regroupement appris sur `fold.train`."""
-        fuse_terms = [t for t in spec.terms if t.fuse_level is not None]
+        """Remplace chaque terme à fusion apprise par le regroupement estimé sur `fold.train`."""
+        fuse_terms = [t for t in spec.terms if t.fuse_level is not None or t.fuse_steps is not None]
         if not fuse_terms:
             return spec
         # Réinitialise les groupes descriptifs des termes non encore résolus pour éviter toute fuite hors pli.
         working = _strip_fuse_levels(spec, reset_groups=True)
         for t in fuse_terms:
-            assert t.fuse_level is not None
             if t not in fold.fusions:
-                fold.fusions[t] = learn_fusion(working, t, fold.train, level=t.fuse_level, make_model=self.config.model)
+                fold.fusions[t] = learn_fusion(
+                    working,
+                    t,
+                    fold.train,
+                    level=t.fuse_level,
+                    max_steps=t.fuse_steps,
+                    make_model=self.config.model,
+                )
             working = working.with_term(fold.fusions[t])
         return working
 
@@ -1531,6 +1627,15 @@ class PhasedGLMSelection:
             out.append(form)
         return tuple(out)
 
+    def _has_mergeable_levels(self, term: GLMTerm) -> bool:
+        """Indique si le facteur compte au moins trois modalités suffisamment exposées (sans lire la cible)."""
+        years = np.asarray(self.reference.column_array(_YEAR), dtype=np.int64)
+        exposure = np.asarray(self.reference.column_array("admi_risk_exposure"), dtype=np.float64)
+        labels = _labels(term, self.reference, years)
+        names, inverse = np.unique(labels.astype(str), return_inverse=True)
+        expo = np.bincount(inverse, weights=exposure, minlength=names.size)
+        return int(np.sum(expo >= self.config.min_level_exposure)) >= 3
+
     def _entry_candidates(self, spec: GLMSpec, variables: Sequence[str], prefuse: bool) -> list[tuple[str, GLMSpec]]:
         """Construit les spécifications candidates à l'ajout d'une variable."""
         present = set(spec.variables)
@@ -1539,10 +1644,10 @@ class PhasedGLMSelection:
             if v in present:
                 # Si la géographie est entrée en région, la réentrée propose aussi les provinces pré-fusionnées.
                 if prefuse and _kind(v) == "geo" and spec.term(v).form == "region":
-                    fused = self._prefused(spec, GLMTerm(v, "province"))
-                    if fused is not None:
-                        n_groups = len({g for _, g in fused.groups})
-                        out.append((f"{v} : region -> province pré-fusionné ({n_groups} groupes fusionnés)", spec.with_term(fused)))
+                    prov_term = GLMTerm(v, "province")
+                    if self._has_mergeable_levels(prov_term):
+                        fused = GLMTerm(v, "province", fuse_level=self.config.prefuse_level)
+                        out.append((f"{v} : region -> province pré-fusionné", spec.with_term(fused)))
                 continue
             parent = _PARENT.get(v)
             base, prefix = spec, ""
@@ -1554,11 +1659,9 @@ class PhasedGLMSelection:
             for form in self._forms_to_try(v):
                 term = GLMTerm(v, form)
                 out.append((f"{prefix}+ {v}:{form}", base.with_term(term)))
-                if prefuse and not prefix and _is_factor(term) and v != _YEAR:
-                    fused = self._prefused(base, term)
-                    if fused is not None:
-                        n_groups = len({g for _, g in fused.groups})
-                        out.append((f"+ {v}:{form} pré-fusionné ({n_groups} groupes fusionnés)", base.with_term(fused)))
+                if prefuse and not prefix and _is_factor(term) and v != _YEAR and self._has_mergeable_levels(term):
+                    fused = GLMTerm(v, form, fuse_level=self.config.prefuse_level)
+                    out.append((f"+ {v}:{form} pré-fusionné", base.with_term(fused)))
         return out
 
     def _forward(self, current: _Eval, phase_name: str, variables: Sequence[str], *, prefuse: bool = False) -> _Eval:
@@ -1596,41 +1699,20 @@ class PhasedGLMSelection:
             current = chosen
         return current
 
-    def _closest_pair(self, model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[str, str]]:
-        """Identifie le couple de groupes le plus proche au sens du test de Wald."""
-        found = self._closest_pair_stat(model, term)
-        return None if found is None else found[0]
-
-    def _prefused(self, spec: GLMSpec, term: GLMTerm) -> Optional[GLMTerm]:
-        """Prépare une version de `term` munie de `fuse_level` si des groupes fusionnent sur la référence."""
-        learned = learn_fusion(spec, term, self.reference, level=self.config.prefuse_level, make_model=self.config.model)
-        if not learned.groups:
-            return None
-        return GLMTerm(term.variable, term.form, learned.groups, self.config.prefuse_level)
-
-    def _closest_pair_stat(self, model: PoissonGLMFrequencyModel, term: GLMTerm) -> Optional[tuple[tuple[str, str], float]]:
-        """Renvoie le couple de groupes le plus proche et sa statistique de Wald de Poisson."""
-        return closest_pair_stat(model, term)
-
-    def _merge(self, term: GLMTerm, model: PoissonGLMFrequencyModel, a: str, b: str) -> GLMTerm:
-        """Construit le terme issu de la fusion des groupes `a` et `b`."""
-        return merge_groups(term, model, self.reference, a, b)
-
     def _fuse(self, current: _Eval) -> _Eval:
-        """Fusionne pas à pas les modalités proches des termes en facteur."""
+        """Fusionne pas à pas les modalités proches des termes en facteur, avec apprentissage strict dans chaque pli."""
         for _ in range(_MAX_ROUNDS):
-            model = self.config.model(current.spec).fit(self.reference)
             cands = []
             for t in current.spec.terms:
-                # Un terme à fusion apprise réapprend son regroupement à chaque ajustement : pas de fusion manuelle.
                 if not _is_factor(t) or t.variable == _YEAR or t.fuse_level is not None:
                     continue
-                pair = self._closest_pair(model, t)
-                if pair is None:
+                if not self._has_mergeable_levels(t):
                     continue
-                ev = self.evaluate(current.spec.with_term(self._merge(t, model, *pair)), warm=None)
-                if ev is not None:
-                    cands.append((f"{t.variable} : {pair[0]} = {pair[1]}", ev))
+                next_steps = (t.fuse_steps or 0) + 1
+                cand_term = GLMTerm(t.variable, t.form, fuse_steps=next_steps)
+                ev = self.evaluate(current.spec.with_term(cand_term), warm=None)
+                if ev is not None and ev.n_params < current.n_params:
+                    cands.append((f"{t.variable} : fusion étape {next_steps}", ev))
             if not cands:
                 return current
             chosen = self._choose("fusion", "vérification", current, cands)
