@@ -56,6 +56,7 @@ from _common import (  # noqa: E402
 
 BLUE, GREY, INK, GRID = "#2a78d6", "#8c8c8c", "#191919", "#e6e6e6"
 
+
 def _null_oof_deviance(ds: PolicyDataset, folds: tuple) -> float:
     """Calcule la déviance hors pli totale du modèle homogène ajusté sur chaque pli d'apprentissage."""
     y = np.asarray(ds.column_array("claim_number"), dtype=np.float64)
@@ -66,6 +67,7 @@ def _null_oof_deviance(ds: PolicyDataset, folds: tuple) -> float:
         mu[val_idx] = rate * e[val_idx]
         fid[val_idx] = k
     return float(fold_deviance_totals(y, mu, fid).sum())
+
 
 def _continuous_effects(model: PoissonGLMFrequencyModel) -> pd.DataFrame:
     """Extrait les courbes de relativités de chaque variable continue sur son domaine d'apprentissage."""
@@ -78,14 +80,9 @@ def _continuous_effects(model: PoissonGLMFrequencyModel) -> pd.DataFrame:
         frames.append(eff.assign(variable=term.variable, form=term.form))
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["variable", "form", "x", "relativity", "ci_low", "ci_high"])
 
-def plot_selection(tag: str, path: pd.DataFrame, outdir: Path) -> None:
-    """Trace la déviance hors pli moyenne le long des décisions retenues par la sélection.
 
-    Args:
-        tag: Libellé du péril en majuscules.
-        path: Tableau de la trajectoire des décisions retenues.
-        outdir: Dossier de sortie de la figure.
-    """
+def plot_selection(tag: str, path: pd.DataFrame, outdir: Path) -> None:
+    """Trace la déviance hors pli moyenne le long des décisions retenues par la sélection."""
     fig, ax = plt.subplots(figsize=(9.0, 0.45 * len(path) + 1.6))
     y = np.arange(len(path))[::-1]
     ax.plot(path["cv_mean_deviance"], y, color=BLUE, lw=2, marker="o", ms=6)
@@ -102,20 +99,15 @@ def plot_selection(tag: str, path: pd.DataFrame, outdir: Path) -> None:
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_selection.png", dpi=150)
     plt.close(fig)
 
+
 _FORM_LABELS: dict[str, str] = {
     "lin": "linéaire", "log": "logarithme", "quad": "quadratique",
     "ns3": "spline naturelle, 2 ddl", "ns4": "spline naturelle, 3 ddl", "ns5": "spline naturelle, 4 ddl",
 }
 
-def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdir: Path) -> None:
-    """Trace les relativités des variables continues avec intervalle de confiance et histogramme d'exposition.
 
-    Args:
-        tag: Libellé du péril en majuscules.
-        effects: Tableau des relativités et intervalles de confiance par variable continue.
-        prepared: Jeu d'apprentissage préparé fournissant la distribution d'exposition.
-        outdir: Dossier de sortie de la figure.
-    """
+def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdir: Path) -> None:
+    """Trace les relativités des variables continues avec intervalle de confiance et histogramme d'exposition."""
     variables = list(dict.fromkeys(effects["variable"]))
     if not variables:
         return
@@ -144,14 +136,9 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_effects.png", dpi=150)
     plt.close(fig)
 
-def plot_calibration(tag: str, exposure: pd.DataFrame, outdir: Path) -> None:
-    """Trace le rapport observé sur attendu hors pli par tranche de durée d'exposition.
 
-    Args:
-        tag: Libellé du péril en majuscules.
-        exposure: Tableau d'équilibre hors pli par tranche d'exposition.
-        outdir: Dossier de sortie de la figure.
-    """
+def plot_calibration(tag: str, exposure: pd.DataFrame, outdir: Path) -> None:
+    """Trace le rapport observé sur attendu hors pli par tranche de durée d'exposition."""
     fig, ax = plt.subplots(figsize=(6.4, 3.8))
     ax.bar(np.arange(len(exposure)), exposure["oe_ratio"], color=BLUE, width=0.6)
     ax.axhline(1.0, color=GREY, lw=0.8)
@@ -164,6 +151,7 @@ def plot_calibration(tag: str, exposure: pd.DataFrame, outdir: Path) -> None:
     fig.tight_layout()
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_calibration.png", dpi=150)
     plt.close(fig)
+
 
 def _ablation_claim_free(
     selected_spec: GLMSpec,
@@ -215,32 +203,28 @@ def _ablation_claim_free(
         rows.append(row)
     return pd.DataFrame(rows)
 
+
 def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
-    """Exécute la sélection, la validation croisée, les diagnostics et les exports GLM d'un péril.
-
-    Args:
-        data: Données et plis préparés du péril.
-        args: Arguments issus de la ligne de commande.
-        outdir: Dossier de sortie des tableaux, spécifications et figures.
-
-    Returns:
-        Dictionnaire récapitulatif des indicateurs d'ajustement et de validation du GLM retenu.
-    """
+    """Exécute la sélection, la validation croisée, les diagnostics et les exports GLM d'un péril."""
     start, tag, peril = time.time(), data.tag, data.peril
     ds, folds, prepared = data.train, data.folds, data.prepared
     config = SelectionConfig()
     spec_path = outdir / f"glm_{peril}_spec.json"
+    n_decisions: int | None = None
     if args.reuse_selection and spec_path.exists():
         model = load_glm(spec_path)
-        print(f"[{tag}] Spécification relue dans {spec_path} : {model.spec.describe()}", flush=True)
     else:
-        result = PhasedGLMSelection(folds, prepared, config=config, log=lambda m: print(m, flush=True)).run()
+        print(f"[{tag}] Sélection par phases...", flush=True)
+        result = PhasedGLMSelection(
+            folds, prepared, config=config,
+            log=lambda m: print(m, flush=True) if m.startswith("  [") else None,
+        ).run()
+        n_decisions = len(result.path) - 1
         save_table(outdir, f"selection_{peril}_trace", result.trace)
-        save_table(outdir, f"selection_{peril}_path", result.path, show=True)
+        save_table(outdir, f"selection_{peril}_path", result.path)
         model = config.model(result.spec, name=f"GLM_{peril}")
         if not args.no_plots:
             plot_selection(tag, result.path, outdir)
-    print(f"[{tag}] GLM retenu : {model.spec.describe()}", flush=True)
 
     report, oof, fids = cached_cross_validate_with_oof(
         model, ds, cache_dir=resolve_oof_cache_dir(outdir), model_key=cache_key("GLM", peril),
@@ -249,17 +233,17 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     y = np.asarray(ds.column_array("claim_number"), dtype=np.float64)
     oof_dev, null_dev = float(fold_deviance_totals(y, oof, fids).sum()), _null_oof_deviance(ds, folds)
     fitted = model.fit(prepared)
-    save_table(outdir, f"glm_{peril}_coefficients", fitted.coefficient_table(), show=True)
-    save_table(outdir, f"glm_{peril}_term_tests", fitted.term_tests(), show=True)
+    save_table(outdir, f"glm_{peril}_coefficients", fitted.coefficient_table())
+    save_table(outdir, f"glm_{peril}_term_tests", fitted.term_tests())
     save_table(outdir, f"glm_{peril}_levels", fitted.level_relativities())
     effects = _continuous_effects(fitted)
     save_table(outdir, f"glm_{peril}_effects", effects)
     annual, stability = annual_stability(fitted, prepared)
     save_table(outdir, f"glm_{peril}_annual_coefficients", annual)
     exposure = oof_exposure_table(ds, oof)
-    save_table(outdir, f"glm_{peril}_exposure_oof", exposure, show=True)
+    save_table(outdir, f"glm_{peril}_exposure_oof", exposure)
     ablation_ycf = _ablation_claim_free(model.spec, folds, prepared, ds, config, skip_oot=args.skip_oot)
-    save_table(outdir, f"glm_{peril}_ycf_ablation", ablation_ycf, show=True)
+    save_table(outdir, f"glm_{peril}_ycf_ablation", ablation_ycf)
     stats = fitted.diagnostics_summary()
     summary = {
         "peril": peril, "model": model.name, "specification": fitted.spec.describe(), "k": stats["n_params"],
@@ -277,8 +261,25 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     if not args.no_plots:
         plot_effects(tag, effects, prepared, outdir)
         plot_calibration(tag, exposure, outdir)
-    print(f"[{tag}] terminé en {time.time() - start:.0f} s.", flush=True)
+
+    origin = f"{n_decisions} décisions" if n_decisions is not None else "spec relue"
+    print(f"[{tag}] GLM retenu (k={summary['k']}, {origin}, {time.time() - start:.0f} s) : {summary['specification']}", flush=True)
+    print(
+        f"  CV 5 plis : déviance={summary['cv_mean_deviance']:.5f} ± {summary['cv_sd']:.5f} | "
+        f"gain OOF={summary['oof_gain_pct']:+.2f}% | équilibre={summary['oof_balance']:.4f} | phi={summary['phi_pearson']:.2f}",
+        flush=True,
+    )
+    oot_msg = (
+        f" | OOT {int(summary['oot_test_year'])} : déviance={summary['oot_mean_deviance']:.5f} "
+        f"({summary['oot_gain_pct']:+.2f}%, O/E={summary['oot_oe_ratio']:.3f})"
+        if not args.skip_oot else ""
+    )
+    print(
+        f"  Stabilité annuelle : stat={summary['annual_stat']:.2f} (ddl={int(summary['annual_df'])}, p={summary['annual_p']:.3f}){oot_msg}",
+        flush=True,
+    )
     return summary
+
 
 def main() -> None:
     """Exécute la sélection et les diagnostics GLM pour les périls demandés."""
@@ -296,8 +297,12 @@ def main() -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     data = load_perils(args.input, args.perils)
     summaries = [run_peril(data[peril], args, outdir) for peril in args.perils]
-    save_table(outdir, "summary_glm", pd.DataFrame(summaries), show=True)
-    print(f"[TERMINÉ] sorties dans {outdir}")
+    summary_df = pd.DataFrame(summaries)
+    save_table(outdir, "summary_glm", summary_df)
+    cols = [c for c in ("peril", "k", "cv_mean_deviance", "oof_gain_pct", "oof_balance", "phi_pearson", "annual_p", "oot_mean_deviance", "oot_oe_ratio") if c in summary_df.columns]
+    print(f"\n### Synthèse GLM\n{summary_df[cols].to_string(index=False, float_format=lambda v: f'{v:.5g}')}", flush=True)
+    print(f"[TERMINÉ] sorties détaillées enregistrées dans {outdir}", flush=True)
+
 
 if __name__ == "__main__":
     main()
