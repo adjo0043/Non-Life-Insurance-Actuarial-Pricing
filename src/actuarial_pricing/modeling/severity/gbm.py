@@ -1,4 +1,4 @@
-"""Modèle de gradient boosting (GBM) Gamma à lien logarithmique pour la sévérité."""
+"""Modèle de gradient boosting (GBM) Gamma / Log-Normal à lien logarithmique pour la sévérité."""
 
 from __future__ import annotations
 
@@ -17,13 +17,19 @@ from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import ActuarialModel, SeverityModel
 
-from ._design import SeverityDesign, weighted_gamma_deviance
+from ._design import (
+    SeverityDesign,
+    profile_gamma_dispersion,
+    severity_log_likelihood,
+    weighted_gamma_deviance,
+)
 
 if TYPE_CHECKING:
     from .glm import GammaGLMSeverityModel
 
 __all__ = ["GBMSeverityModel", "load_severity_gbm"]
 
+_DISTRIBUTIONS: Final[frozenset[str]] = frozenset({"gamma", "lognormal"})
 _GEO_GRANULARITIES: Final[frozenset[str]] = frozenset({"region", "province", "postcode"})
 _CONTINUOUS_FORMS: Final[frozenset[str]] = frozenset({"lin", "log", "quad"})
 
@@ -41,7 +47,7 @@ def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_o
 
 
 class GBMSeverityModel(SeverityModel):
-    """Modèle de gradient boosting Gamma à lien logarithmique pour la sévérité."""
+    """Modèle de gradient boosting (LightGBM) Gamma / Log-Normal à lien logarithmique pour la sévérité."""
 
     distribution: ClassVar[str] = "gamma"
     link_function: ClassVar[str] = "log"
@@ -51,16 +57,18 @@ class GBMSeverityModel(SeverityModel):
         phase: ModelingPhase,
         features: Optional[Sequence[str]] = None,
         *,
-        max_iter: int = 200,
+        n_estimators: int = 300,
         learning_rate: float = 0.05,
-        max_depth: int = -1,
-        max_leaf_nodes: int = 31,
-        min_samples_leaf: int = 20,
-        l2_regularization: float = 0.0,
-        early_stopping: bool = True,
+        max_depth: int = 5,
+        num_leaves: int = 31,
+        min_child_samples: int = 20,
+        subsample: float = 0.8,
+        colsample_bytree: float = 0.8,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        early_stopping_rounds: Optional[int] = 20,
         validation_fraction: float = 0.1,
-        n_iter_no_change: int = 10,
-        tol: float = 1e-6,
+        distribution_family: Literal["gamma", "lognormal"] = "gamma",
         geo_granularity: Literal["region", "province", "postcode"] = "region",
         min_level_claims: float = 10.0,
         continuous_forms: Optional[Mapping[str, str]] = None,
@@ -73,21 +81,23 @@ class GBMSeverityModel(SeverityModel):
         min_severity_floor: float = 0.0,
         random_state: int = 42,
     ) -> None:
-        """Initialise un modèle GBM Gamma de sévérité non ajusté.
+        """Initialise un modèle GBM de sévérité non ajusté.
 
         Args:
             phase: Phase de modélisation du tarif.
             features: Variables explicatives retenues.
-            max_iter: Nombre maximal d'itérations (arbres).
+            n_estimators: Nombre maximal d'arbres.
             learning_rate: Taux d'apprentissage des arbres.
             max_depth: Profondeur maximale des arbres (-1 : non limitée).
-            max_leaf_nodes: Nombre maximal de feuilles par arbre.
-            min_samples_leaf: Nombre minimal d'observations par feuille.
-            l2_regularization: Régularisation L2 des feuilles.
-            early_stopping: Arrêt anticipé sur fraction de validation si True.
+            num_leaves: Nombre maximal de feuilles par arbre.
+            min_child_samples: Nombre minimal d'observations par feuille.
+            subsample: Fraction d'observations tirée pour chaque arbre (bagging).
+            colsample_bytree: Fraction de features tirée pour chaque arbre.
+            reg_alpha: Régularisation L1 des feuilles.
+            reg_lambda: Régularisation L2 des feuilles.
+            early_stopping_rounds: Nombre d'itérations sans amélioration avant arrêt, ou None.
             validation_fraction: Proportion du jeu d'ajustement réservée à l'arrêt anticipé.
-            n_iter_no_change: Nombre d'itérations sans amélioration avant arrêt.
-            tol: Tolérance de convergence pour l'arrêt anticipé.
+            distribution_family: Famille de distribution (`'gamma'` ou `'lognormal'`).
             geo_granularity: Granularité géographique (`'region'`, `'province'` ou `'postcode'`).
             min_level_claims: Nombre minimal de sinistres pour conserver une modalité.
             continuous_forms: Transformation par variable continue (`'lin'`, `'log'` ou `'quad'`).
@@ -112,28 +122,42 @@ class GBMSeverityModel(SeverityModel):
             model_value_ratio=model_value_ratio,
             min_severity_floor=min_severity_floor,
         )
-        self._max_iter = max_iter
+        self._n_estimators = n_estimators
         self._learning_rate = (
             float(learning_rate)
             if isinstance(learning_rate, int) and not isinstance(learning_rate, bool)
             else learning_rate
         )
         self._max_depth = max_depth
-        self._max_leaf_nodes = max_leaf_nodes
-        self._min_samples_leaf = min_samples_leaf
-        self._l2_regularization = (
-            float(l2_regularization)
-            if isinstance(l2_regularization, int) and not isinstance(l2_regularization, bool)
-            else l2_regularization
+        self._num_leaves = num_leaves
+        self._min_child_samples = min_child_samples
+        self._subsample = (
+            float(subsample)
+            if isinstance(subsample, int) and not isinstance(subsample, bool)
+            else subsample
         )
-        self._early_stopping = early_stopping
+        self._colsample_bytree = (
+            float(colsample_bytree)
+            if isinstance(colsample_bytree, int) and not isinstance(colsample_bytree, bool)
+            else colsample_bytree
+        )
+        self._reg_alpha = (
+            float(reg_alpha)
+            if isinstance(reg_alpha, int) and not isinstance(reg_alpha, bool)
+            else reg_alpha
+        )
+        self._reg_lambda = (
+            float(reg_lambda)
+            if isinstance(reg_lambda, int) and not isinstance(reg_lambda, bool)
+            else reg_lambda
+        )
+        self._early_stopping_rounds = early_stopping_rounds
         self._validation_fraction = (
             float(validation_fraction)
             if isinstance(validation_fraction, int) and not isinstance(validation_fraction, bool)
             else validation_fraction
         )
-        self._n_iter_no_change = n_iter_no_change
-        self._tol = float(tol) if isinstance(tol, int) and not isinstance(tol, bool) else tol
+        self._distribution_family = distribution_family
         self._geo_granularity = geo_granularity
         self._min_level_claims = (
             float(min_level_claims)
@@ -149,35 +173,45 @@ class GBMSeverityModel(SeverityModel):
         self._design: Optional[SeverityDesign] = None
         self._booster: Optional[lgb.Booster] = None
         self._balance_factor: float = 1.0
-        self._n_obs: int = 0
-        self._total_claims: float = 0.0
         self._diagnostics: Optional[Mapping[str, Any]] = None
 
         if not self._rep_ok():
             raise ValueError("Invalid hyperparameters for GBMSeverityModel")
         assert self._rep_ok()
 
+    @property
+    def distribution_family(self) -> str:
+        """Famille de distribution modélisée (`'gamma'` ou `'lognormal'`)."""
+        return self._distribution_family
+
+    @property
+    def geo_granularity(self) -> str:
+        """Granularité géographique appliquée à `geo_postcode_2digits`."""
+        return self._geo_granularity
+
     @classmethod
     def from_glm(
         cls,
         glm: GammaGLMSeverityModel,
         *,
-        max_iter: int = 200,
+        n_estimators: int = 300,
         learning_rate: float = 0.05,
-        max_depth: int = -1,
-        max_leaf_nodes: int = 31,
-        min_samples_leaf: int = 20,
+        max_depth: int = 5,
+        num_leaves: int = 31,
+        min_child_samples: int = 20,
+        early_stopping_rounds: Optional[int] = 20,
         random_state: int = 42,
     ) -> GBMSeverityModel:
-        """Construit un GBM Gamma dérivé de la spécification d'un `GammaGLMSeverityModel`.
+        """Construit un GBM dérivé de la spécification d'un `GammaGLMSeverityModel`.
 
         Args:
             glm: Modèle GLM de sévérité (ajusté ou non) servant de référence.
-            max_iter: Nombre maximal d'itérations.
+            n_estimators: Nombre maximal d'arbres.
             learning_rate: Taux d'apprentissage.
             max_depth: Profondeur maximale des arbres.
-            max_leaf_nodes: Nombre maximal de feuilles par arbre.
-            min_samples_leaf: Nombre minimal d'observations par feuille.
+            num_leaves: Nombre maximal de feuilles.
+            min_child_samples: Nombre minimal d'observations par feuille.
+            early_stopping_rounds: Patience de l'arrêt anticipé.
             random_state: Graine aléatoire.
 
         Returns:
@@ -187,12 +221,14 @@ class GBMSeverityModel(SeverityModel):
         return cls(
             glm.phase,
             glm.features,
-            max_iter=max_iter,
+            n_estimators=n_estimators,
             learning_rate=learning_rate,
             max_depth=max_depth,
-            max_leaf_nodes=max_leaf_nodes,
-            min_samples_leaf=min_samples_leaf,
+            num_leaves=num_leaves,
+            min_child_samples=min_child_samples,
+            early_stopping_rounds=early_stopping_rounds,
             random_state=random_state,
+            distribution_family=str(hp.get("distribution_family", "gamma")),  # type: ignore[arg-type]
             geo_granularity=str(hp.get("geo_granularity", "region")),  # type: ignore[arg-type]
             min_level_claims=float(hp.get("min_level_claims", 10.0)),
             continuous_forms=dict(hp.get("continuous_forms", {})),
@@ -208,16 +244,18 @@ class GBMSeverityModel(SeverityModel):
     def _hyperparameters(self) -> Mapping[str, Any]:
         """Renvoie le dictionnaire des hyperparamètres spécifiques au GBM."""
         return {
-            "max_iter": self._max_iter,
+            "n_estimators": self._n_estimators,
             "learning_rate": self._learning_rate,
             "max_depth": self._max_depth,
-            "max_leaf_nodes": self._max_leaf_nodes,
-            "min_samples_leaf": self._min_samples_leaf,
-            "l2_regularization": self._l2_regularization,
-            "early_stopping": self._early_stopping,
+            "num_leaves": self._num_leaves,
+            "min_child_samples": self._min_child_samples,
+            "subsample": self._subsample,
+            "colsample_bytree": self._colsample_bytree,
+            "reg_alpha": self._reg_alpha,
+            "reg_lambda": self._reg_lambda,
+            "early_stopping_rounds": self._early_stopping_rounds,
             "validation_fraction": self._validation_fraction,
-            "n_iter_no_change": self._n_iter_no_change,
-            "tol": self._tol,
+            "distribution_family": self._distribution_family,
             "geo_granularity": self._geo_granularity,
             "min_level_claims": self._min_level_claims,
             "continuous_forms": dict(self._continuous_forms),
@@ -226,10 +264,30 @@ class GBMSeverityModel(SeverityModel):
             "random_state": self._random_state,
         }
 
+    def _build_lgb_params(self) -> dict[str, Any]:
+        """Construit le dictionnaire de paramètres LightGBM selon la famille."""
+        objective = "gamma" if self._distribution_family == "gamma" else "regression"
+        return {
+            "objective": objective,
+            "learning_rate": self._learning_rate,
+            "max_depth": self._max_depth,
+            "num_leaves": self._num_leaves,
+            "min_child_samples": self._min_child_samples,
+            "bagging_fraction": self._subsample,
+            "bagging_freq": 1 if self._subsample < 1.0 else 0,
+            "feature_fraction": self._colsample_bytree,
+            "lambda_l1": self._reg_alpha,
+            "lambda_l2": self._reg_lambda,
+            "seed": self._random_state,
+            "verbose": -1,
+        }
+
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste le GBM Gamma sur les polices sinistrées pondérées par `claim_number`."""
+        """Ajuste le GBM sur les polices sinistrées pondérées par `claim_number`."""
         y_raw_target = np.asarray(self._observed_target(prepared_dataset), dtype=np.float64)
+        y_raw_target = np.nan_to_num(y_raw_target, nan=0.0, posinf=0.0, neginf=0.0)
         weights = np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64)
+        weights = np.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
         offset = np.nan_to_num(
             np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64),
             nan=0.0,
@@ -238,11 +296,11 @@ class GBMSeverityModel(SeverityModel):
         )
         eff_years = self._effective_risk_years(prepared_dataset, fitting=True)
 
+        # Écrêtage optionnel de la cible (même ordre que GAM : plancher puis plafond)
+        y_fit = np.maximum(y_raw_target, 1e-8)
         if self._winsorize_quantile is not None:
-            cap = float(np.quantile(y_raw_target, self._winsorize_quantile))
-            y_fit = np.minimum(y_raw_target, cap)
-        else:
-            y_fit = y_raw_target
+            cap = float(np.quantile(y_fit, self._winsorize_quantile))
+            y_fit = np.minimum(y_fit, cap)
 
         design = SeverityDesign.learn(
             prepared_dataset,
@@ -257,64 +315,64 @@ class GBMSeverityModel(SeverityModel):
         )
         x_mat = design.build_parametric(prepared_dataset, effective_years=eff_years)
 
-        # Transformation pour absorber l'offset : on ajuste sur y / exp(offset).
-        # La déviance Gamma est invariante d'échelle, donc minimiser D(y_adj, mu_adj)
-        # revient à minimiser D(y, mu_adj * exp(offset)).
-        y_adj = np.maximum(y_fit, 1e-8) * np.exp(-offset)
+        # Offset absorbé par transformation de cible (invariance d'échelle Gamma)
+        y_adj = y_fit * np.exp(-np.clip(offset, -30.0, 30.0))
+        if self._distribution_family == "lognormal":
+            train_target = np.log(np.maximum(y_adj, 1e-12))
+        else:
+            train_target = y_adj
 
-        params: dict[str, Any] = {
-            "objective": "gamma",
-            "learning_rate": self._learning_rate,
-            "max_depth": self._max_depth,
-            "num_leaves": self._max_leaf_nodes,
-            "min_child_samples": self._min_samples_leaf,
-            "reg_lambda": self._l2_regularization,
-            "random_state": self._random_state,
-            "verbose": -1,
-        }
-
+        params = self._build_lgb_params()
         n_obs = x_mat.shape[0]
-        if self._early_stopping and n_obs >= 10:
+        use_early_stopping = (
+            self._early_stopping_rounds is not None
+            and self._early_stopping_rounds > 0
+            and n_obs >= 20
+        )
+
+        if use_early_stopping:
             rng = np.random.default_rng(self._random_state)
             order = rng.permutation(n_obs)
             n_val = max(int(n_obs * self._validation_fraction), 1)
             val_idx, tr_idx = order[:n_val], order[n_val:]
-            train_data = lgb.Dataset(
+            train_set = lgb.Dataset(
                 x_mat[tr_idx],
-                label=y_adj[tr_idx],
+                label=train_target[tr_idx],
                 weight=weights[tr_idx],
                 free_raw_data=False,
             )
-            valid_data = lgb.Dataset(
+            valid_set = lgb.Dataset(
                 x_mat[val_idx],
-                label=y_adj[val_idx],
+                label=train_target[val_idx],
                 weight=weights[val_idx],
-                reference=train_data,
+                reference=train_set,
                 free_raw_data=False,
             )
-            callbacks = [lgb.early_stopping(self._n_iter_no_change, verbose=False)]
             booster = lgb.train(
                 params,
-                train_data,
-                num_boost_round=self._max_iter,
-                valid_sets=[valid_data],
-                callbacks=callbacks,
+                train_set,
+                num_boost_round=self._n_estimators,
+                valid_sets=[valid_set],
+                callbacks=[lgb.early_stopping(self._early_stopping_rounds, verbose=False)],
             )
         else:
-            train_data = lgb.Dataset(
+            train_set = lgb.Dataset(
                 x_mat,
-                label=y_adj,
+                label=train_target,
                 weight=weights,
                 free_raw_data=False,
             )
-            booster = lgb.train(params, train_data, num_boost_round=self._max_iter)
+            booster = lgb.train(params, train_set, num_boost_round=self._n_estimators)
 
-        # Prédiction : LightGBM retourne mu_adj = exp(Xb), on remet l'offset
-        mu_adj_in = np.maximum(booster.predict(x_mat), 1e-8)
-        raw_preds = mu_adj_in * np.exp(np.clip(offset, -30.0, 30.0))
+        # Prédiction sur le train pour la calibration en euros
+        if self._distribution_family == "lognormal":
+            eta_train = booster.predict(x_mat) + np.clip(offset, -30.0, 30.0)
+            raw_preds = np.exp(np.clip(eta_train, -30.0, 30.0))
+        else:
+            raw_preds = booster.predict(x_mat) * np.exp(np.clip(offset, -30.0, 30.0))
         raw_preds = np.maximum(raw_preds, 1e-8)
 
-        # Calibration globale en euros
+        # Calibration globale en euros (même logique que GAM)
         balance_factor = 1.0
         veh_val = (
             np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64)
@@ -328,32 +386,59 @@ class GBMSeverityModel(SeverityModel):
                 np.sum(weights * obs_euro) / max(float(np.sum(weights * pred_euro)), 1e-12)
             )
 
+        # Diagnostics (déviance Gamma pondérée après calibration)
         cal_preds = np.maximum(balance_factor * raw_preds, 1e-8)
-        cal_eval = cal_preds * veh_val if veh_val is not None else cal_preds
+        eval_preds = cal_preds * veh_val if veh_val is not None else cal_preds
         w_sum = float(np.sum(weights))
-        dev_total = float(w_sum * weighted_gamma_deviance(obs_euro, cal_eval, weights))
+        dev_total = float(w_sum * weighted_gamma_deviance(obs_euro, eval_preds, weights))
+
         scale_null = np.exp(np.clip(offset, -30.0, 30.0))
         if veh_val is not None:
             scale_null = scale_null * veh_val
         mu0_scale = float(np.sum(weights * obs_euro) / max(float(np.sum(weights * scale_null)), 1e-12))
-        null_dev = float(
-            w_sum * weighted_gamma_deviance(obs_euro, np.maximum(mu0_scale * scale_null, 1e-12), weights)
-        )
+        null_preds = np.maximum(mu0_scale * scale_null, 1e-12)
+        null_dev = float(w_sum * weighted_gamma_deviance(obs_euro, null_preds, weights))
+
         df_resid = max(float(n_obs) - float(x_mat.shape[1]), 1.0)
-        phi = max(float(np.sum(weights * ((obs_euro - cal_eval) / cal_eval) ** 2) / df_resid), 1e-8)
+
+        if self._distribution_family == "lognormal":
+            eta_train_full = booster.predict(x_mat) + np.clip(offset, -30.0, 30.0)
+            if veh_val is not None:
+                log_loc_euro = eta_train_full + np.log(np.maximum(veh_val, 1e-12))
+            else:
+                log_loc_euro = eta_train_full
+            resid_log = np.log(np.maximum(obs_euro, 1e-12)) - log_loc_euro
+            phi = max(float(np.sum(weights * resid_log * resid_log) / df_resid), 1e-8)
+            ll = severity_log_likelihood(
+                obs_euro,
+                eval_preds,
+                weights,
+                phi,
+                distribution="lognormal",
+                log_location=log_loc_euro,
+            )
+        else:
+            phi = max(
+                float(np.sum(weights * ((obs_euro - eval_preds) / eval_preds) ** 2) / df_resid),
+                1e-8,
+            )
+            phi_mle = profile_gamma_dispersion(obs_euro, eval_preds, weights)
+            ll = severity_log_likelihood(obs_euro, eval_preds, weights, phi_mle, distribution="gamma")
 
         diagnostics = MappingProxyType(
             {
-                "distribution": "gamma",
+                "distribution": self._distribution_family,
                 "n_obs": int(n_obs),
                 "total_claims": w_sum,
                 "n_params": int(x_mat.shape[1]),
                 "deviance": dev_total,
                 "null_deviance": null_dev,
                 "dispersion": phi,
+                "log_likelihood": float(ll),
                 "balance_factor": balance_factor,
-                "best_iteration": int(getattr(booster, "best_iteration", 0) or 0),
                 "n_trees": int(booster.num_trees()),
+                "best_iteration": int(getattr(booster, "best_iteration", 0) or 0),
+                "converged": True,
             }
         )
 
@@ -362,8 +447,6 @@ class GBMSeverityModel(SeverityModel):
             _design=design,
             _booster=booster,
             _balance_factor=balance_factor,
-            _n_obs=int(n_obs),
-            _total_claims=w_sum,
             _diagnostics=diagnostics,
         )
 
@@ -379,8 +462,11 @@ class GBMSeverityModel(SeverityModel):
             posinf=0.0,
             neginf=0.0,
         )
-        mu_adj = np.maximum(self._booster.predict(x_mat), 1e-8)
-        preds = mu_adj * np.exp(np.clip(offset, -30.0, 30.0)) * self._balance_factor
+        if self._distribution_family == "lognormal":
+            preds = np.exp(np.clip(self._booster.predict(x_mat) + offset, -30.0, 30.0))
+        else:
+            preds = self._booster.predict(x_mat) * np.exp(np.clip(offset, -30.0, 30.0))
+        preds = np.maximum(preds, 1e-8) * self._balance_factor
         if self.model_value_ratio:
             preds = preds * np.asarray(dataset.column_array("veh_value"), dtype=np.float64)
         return np.maximum(preds, 1e-6)
@@ -410,8 +496,8 @@ class GBMSeverityModel(SeverityModel):
         """Renvoie un résumé statistique du modèle GBM ajusté.
 
         Returns:
-            Dictionnaire contenant la distribution, les effectifs, les déviances, la dispersion
-            et les informations sur le booster.
+            Dictionnaire contenant la distribution, les effectifs, les déviances,
+            la dispersion, la log-vraisemblance et les informations sur le booster.
 
         Raises:
             UnfittedModelError: Si le modèle n'est pas ajusté.
@@ -445,18 +531,21 @@ class GBMSeverityModel(SeverityModel):
         forms_ok = isinstance(self._continuous_forms, MappingProxyType) and all(
             isinstance(k, str) and v in _CONTINUOUS_FORMS for k, v in self._continuous_forms.items()
         )
+        es_ok = self._early_stopping_rounds is None or _is_int(self._early_stopping_rounds, 1)
         return (
             super()._rep_ok()
-            and _is_int(self._max_iter, 1)
+            and _is_int(self._n_estimators, 1)
             and _is_real(self._learning_rate, 0.0, 1.0, low_open=True)
             and (self._max_depth == -1 or _is_int(self._max_depth, 1))
-            and _is_int(self._max_leaf_nodes, 2)
-            and _is_int(self._min_samples_leaf, 1)
-            and _is_real(self._l2_regularization, 0.0)
-            and isinstance(self._early_stopping, bool)
+            and _is_int(self._num_leaves, 2)
+            and _is_int(self._min_child_samples, 1)
+            and _is_real(self._subsample, 0.0, 1.0, low_open=True)
+            and _is_real(self._colsample_bytree, 0.0, 1.0, low_open=True)
+            and _is_real(self._reg_alpha, 0.0)
+            and _is_real(self._reg_lambda, 0.0)
+            and es_ok
             and _is_real(self._validation_fraction, 0.0, 1.0, low_open=True)
-            and _is_int(self._n_iter_no_change, 1)
-            and _is_real(self._tol, 0.0, low_open=True)
+            and self._distribution_family in _DISTRIBUTIONS
             and self._geo_granularity in _GEO_GRANULARITIES
             and _is_real(self._min_level_claims, 0.0)
             and forms_ok
