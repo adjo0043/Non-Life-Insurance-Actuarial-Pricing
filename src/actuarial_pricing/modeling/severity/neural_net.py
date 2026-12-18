@@ -1,4 +1,4 @@
-"""Réseau de neurones (MLP) Gamma / Log-Normal à lien logarithmique pour la sévérité."""
+"""Réseau de neurones (MLP) Gamma / Log-Normal pour la sévérité (import torch paresseux)."""
 
 from __future__ import annotations
 
@@ -11,19 +11,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Self
 
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn as nn
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase, UnfittedModelError
 from actuarial_pricing.modeling.base import ActuarialModel, SeverityModel
 
-from ._design import (
-    SeverityDesign,
-    profile_gamma_dispersion,
-    severity_log_likelihood,
-    weighted_gamma_deviance,
-)
+from ._design import profile_gamma_dispersion, severity_log_likelihood, weighted_gamma_deviance
+from ._tree_features import TreeFeatureLearner
 
 if TYPE_CHECKING:
     from .glm import GammaGLMSeverityModel
@@ -36,53 +30,52 @@ _CONTINUOUS_FORMS: Final[frozenset[str]] = frozenset({"lin", "log", "quad"})
 
 
 def _is_int(x: object, minimum: int = 1) -> bool:
-    """Vérifie que `x` est un entier (hors booléen) supérieur ou égal à `minimum`."""
     return isinstance(x, int) and not isinstance(x, bool) and x >= minimum
 
 
 def _is_real(x: object, low: float = -math.inf, high: float = math.inf, *, low_open: bool = False) -> bool:
-    """Vérifie que `x` est un réel fini compris dans l'intervalle spécifié."""
     if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)):
         return False
     return (low < x if low_open else low <= x) and x <= high
 
 
-class _MLP(nn.Module):
-    """Perceptron multicouche à une sortie scalaire (échelle log)."""
+def _build_mlp(input_dim: int, hidden_sizes: Sequence[int], dropout: float) -> Any:
+    """Construit un MLP PyTorch (import local pour éviter torch au niveau module)."""
+    import torch.nn as nn
+    class MLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            layers: list[nn.Module] = []
+            prev = input_dim
+            for h in hidden_sizes:
+                layers.append(nn.Linear(prev, h))
+                layers.append(nn.SiLU())
+                if dropout > 0.0:
+                    layers.append(nn.Dropout(dropout))
+                prev = h
+            layers.append(nn.Linear(prev, 1))
+            self.net = nn.Sequential(*layers)
+        def forward(self, x: Any) -> Any:
+            return self.net(x).squeeze(-1)
+    return MLP()
 
-    def __init__(self, input_dim: int, hidden_sizes: Sequence[int], dropout: float) -> None:
-        super().__init__()
-        layers: list[nn.Module] = []
-        prev = input_dim
-        for h in hidden_sizes:
-            layers.append(nn.Linear(prev, h))
-            layers.append(nn.ReLU())
-            if dropout > 0.0:
-                layers.append(nn.Dropout(dropout))
-            prev = h
-        layers.append(nn.Linear(prev, 1))
-        self.net = nn.Sequential(*layers)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Retourne `eta` (prédicteur linéaire sur l'échelle log)."""
-        return self.net(x).squeeze(-1)
-
-
-def _weighted_gamma_nll(eta: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """Perte Gamma pondérée (NLL à une constante près) : Σ wᵢ (ηᵢ + yᵢ·exp(−ηᵢ))."""
+def _weighted_gamma_nll(eta: Any, y: Any, w: Any) -> Any:
+    import torch
     eta_c = torch.clamp(eta, -30.0, 30.0)
     mu = torch.exp(eta_c)
-    return (w * (eta_c + y / mu)).sum() / (w.sum() + 1e-12)
+    ratio = torch.clamp(y / mu, max=1e6)
+    return (w * (eta_c + ratio)).sum() / (w.sum() + 1e-12)
 
 
-def _weighted_lognormal_loss(eta: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """Perte Log-Normale pondérée : Σ wᵢ (log(yᵢ) − ηᵢ)²."""
+def _weighted_lognormal_loss(eta: Any, y: Any, w: Any) -> Any:
+    import torch
     log_y = torch.log(y.clamp(min=1e-12))
     return (w * (log_y - eta) ** 2).sum() / (w.sum() + 1e-12)
 
 
 class NeuralNetSeverityModel(SeverityModel):
-    """Réseau de neurones (MLP) Gamma / Log-Normal à lien logarithmique pour la sévérité."""
+    """MLP Gamma / Log-Normal à lien logarithmique pour la sévérité."""
 
     distribution: ClassVar[str] = "gamma"
     link_function: ClassVar[str] = "log"
@@ -92,13 +85,14 @@ class NeuralNetSeverityModel(SeverityModel):
         phase: ModelingPhase,
         features: Optional[Sequence[str]] = None,
         *,
-        hidden_sizes: Sequence[int] = (64, 32),
+        hidden_sizes: Sequence[int] = (8,),
         dropout: float = 0.1,
         learning_rate: float = 1e-3,
         epochs: int = 200,
         batch_size: int = 256,
         patience: int = 20,
         l2_penalty: float = 0.0,
+        n_starts: int = 3,
         distribution_family: Literal["gamma", "lognormal"] = "gamma",
         geo_granularity: Literal["region", "province", "postcode"] = "region",
         min_level_claims: float = 10.0,
@@ -112,34 +106,6 @@ class NeuralNetSeverityModel(SeverityModel):
         min_severity_floor: float = 0.0,
         random_state: int = 42,
     ) -> None:
-        """Initialise un modèle MLP de sévérité non ajusté.
-
-        Args:
-            phase: Phase de modélisation du tarif.
-            features: Variables explicatives retenues.
-            hidden_sizes: Tailles des couches cachées.
-            dropout: Taux de dropout entre couches (0 pour désactiver).
-            learning_rate: Taux d'apprentissage de l'optimiseur Adam.
-            epochs: Nombre maximal d'époques.
-            batch_size: Taille des mini-lots.
-            patience: Patience d'arrêt anticipé (0 pour désactiver).
-            l2_penalty: Régularisation L2 (weight decay) de l'optimiseur.
-            distribution_family: Famille de distribution (`'gamma'` ou `'lognormal'`).
-            geo_granularity: Granularité géographique.
-            min_level_claims: Nombre minimal de sinistres par modalité.
-            continuous_forms: Transformation par variable continue (`'lin'`, `'log'` ou `'quad'`).
-            winsorize_quantile: Quantile supérieur d'écrêtage de la cible, ou None.
-            recalibrate_balance: Recalibre les prédictions en euros si True.
-            include_risk_year: Inclut `admi_risk_year` comme contrôle temporel.
-            reference_prediction_year: Année de référence en prédiction.
-            base_model: Modèle d'une phase précédente utilisé en offset.
-            model_value_ratio: Modélise le ratio `severite / veh_value` si True.
-            min_severity_floor: Plancher minimal des prédictions de sévérité.
-            random_state: Graine aléatoire pour la reproductibilité.
-
-        Raises:
-            ValueError: Si un hyperparamètre est invalide.
-        """
         super().__init__(
             phase,
             features,
@@ -150,37 +116,28 @@ class NeuralNetSeverityModel(SeverityModel):
             min_severity_floor=min_severity_floor,
         )
         self._hidden_sizes = tuple(int(h) for h in hidden_sizes)
-        self._dropout = (
-            float(dropout) if isinstance(dropout, int) and not isinstance(dropout, bool) else dropout
-        )
-        self._learning_rate = (
-            float(learning_rate)
-            if isinstance(learning_rate, int) and not isinstance(learning_rate, bool)
-            else learning_rate
-        )
+        self._dropout = float(dropout) if isinstance(dropout, int) and not isinstance(dropout, bool) else dropout
+        self._learning_rate = float(learning_rate) if isinstance(learning_rate, int) and not isinstance(learning_rate, bool) else learning_rate
         self._epochs = epochs
         self._batch_size = batch_size
         self._patience = patience
-        self._l2_penalty = (
-            float(l2_penalty) if isinstance(l2_penalty, int) and not isinstance(l2_penalty, bool) else l2_penalty
-        )
+        self._l2_penalty = float(l2_penalty) if isinstance(l2_penalty, int) and not isinstance(l2_penalty, bool) else l2_penalty
+        self._n_starts = n_starts
         self._distribution_family = distribution_family
         self._geo_granularity = geo_granularity
-        self._min_level_claims = (
-            float(min_level_claims)
-            if isinstance(min_level_claims, int) and not isinstance(min_level_claims, bool)
-            else min_level_claims
-        )
+        self._min_level_claims = float(min_level_claims) if isinstance(min_level_claims, int) and not isinstance(min_level_claims, bool) else min_level_claims
         self._continuous_forms = MappingProxyType(dict(continuous_forms or {}))
         self._winsorize_quantile = winsorize_quantile
         self._recalibrate_balance = recalibrate_balance
         self._random_state = random_state
 
-        # Attributs renseignés uniquement via _fitted_copy pour préserver l'immuabilité
-        self._design: Optional[SeverityDesign] = None
-        self._net: Optional[_MLP] = None
+        self._learner: Optional[TreeFeatureLearner] = None
+        self._state_dicts: tuple[dict[str, Any], ...] = ()
+        self._input_dim: int = 0
         self._balance_factor: float = 1.0
+        self._smearing_factor: float = 1.0
         self._diagnostics: Optional[Mapping[str, Any]] = None
+        self._n_params: Optional[int] = None
 
         if not self._rep_ok():
             raise ValueError("Invalid hyperparameters for NeuralNetSeverityModel")
@@ -188,55 +145,24 @@ class NeuralNetSeverityModel(SeverityModel):
 
     @property
     def distribution_family(self) -> str:
-        """Famille de distribution modélisée (`'gamma'` ou `'lognormal'`)."""
         return self._distribution_family
 
     @property
     def geo_granularity(self) -> str:
-        """Granularité géographique appliquée à `geo_postcode_2digits`."""
         return self._geo_granularity
 
+    @property
+    def n_params(self) -> Optional[int]:
+        return self._n_params
+
     @classmethod
-    def from_glm(
-        cls,
-        glm: GammaGLMSeverityModel,
-        *,
-        hidden_sizes: Sequence[int] = (64, 32),
-        dropout: float = 0.1,
-        learning_rate: float = 1e-3,
-        epochs: int = 200,
-        batch_size: int = 256,
-        patience: int = 20,
-        random_state: int = 42,
-    ) -> NeuralNetSeverityModel:
-        """Construit un MLP dérivé de la spécification d'un `GammaGLMSeverityModel`.
-
-        Args:
-            glm: Modèle GLM de sévérité (ajusté ou non) servant de référence.
-            hidden_sizes: Tailles des couches cachées.
-            dropout: Taux de dropout.
-            learning_rate: Taux d'apprentissage.
-            epochs: Nombre maximal d'époques.
-            batch_size: Taille des mini-lots.
-            patience: Patience d'arrêt anticipé.
-            random_state: Graine aléatoire.
-
-        Returns:
-            Instance non ajustée de `NeuralNetSeverityModel`.
-        """
+    def from_glm(cls, glm: "GammaGLMSeverityModel", **kwargs: Any) -> "NeuralNetSeverityModel":
         hp = dict(glm.hyperparameters)
         return cls(
             glm.phase,
             glm.features,
-            hidden_sizes=hidden_sizes,
-            dropout=dropout,
-            learning_rate=learning_rate,
-            epochs=epochs,
-            batch_size=batch_size,
-            patience=patience,
-            random_state=random_state,
-            distribution_family=str(hp.get("distribution_family", "gamma")),  # type: ignore[arg-type]
-            geo_granularity=str(hp.get("geo_granularity", "region")),  # type: ignore[arg-type]
+            distribution_family=str(hp.get("distribution_family", "gamma")),
+            geo_granularity=str(hp.get("geo_granularity", "region")),
             min_level_claims=float(hp.get("min_level_claims", 10.0)),
             continuous_forms=dict(hp.get("continuous_forms", {})),
             winsorize_quantile=hp.get("winsorize_quantile"),
@@ -246,10 +172,10 @@ class NeuralNetSeverityModel(SeverityModel):
             base_model=glm.base_model,
             model_value_ratio=glm.model_value_ratio,
             min_severity_floor=glm.min_severity_floor,
+            **kwargs,
         )
 
     def _hyperparameters(self) -> Mapping[str, Any]:
-        """Renvoie le dictionnaire des hyperparamètres spécifiques au MLP."""
         return {
             "hidden_sizes": self._hidden_sizes,
             "dropout": self._dropout,
@@ -258,6 +184,7 @@ class NeuralNetSeverityModel(SeverityModel):
             "batch_size": self._batch_size,
             "patience": self._patience,
             "l2_penalty": self._l2_penalty,
+            "n_starts": self._n_starts,
             "distribution_family": self._distribution_family,
             "geo_granularity": self._geo_granularity,
             "min_level_claims": self._min_level_claims,
@@ -267,231 +194,216 @@ class NeuralNetSeverityModel(SeverityModel):
             "random_state": self._random_state,
         }
 
-    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
-        """Ajuste le MLP sur les polices sinistrées pondérées par `claim_number`."""
-        y_raw_target = np.asarray(self._observed_target(prepared_dataset), dtype=np.float64)
-        y_raw_target = np.nan_to_num(y_raw_target, nan=0.0, posinf=0.0, neginf=0.0)
-        weights = np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64)
-        weights = np.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
-        if float(np.sum(weights)) <= 0.0:
-            raise ValueError("no claim in the training sample: cannot fit NeuralNetSeverityModel")
-        offset = np.nan_to_num(
-            np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
+    def _train_one(self, X: np.ndarray, y: np.ndarray, w: np.ndarray, bias_init: float, seed: int, input_dim: int) -> tuple[Any, int]:
+        import torch
+        torch.manual_seed(seed)
+        model = _build_mlp(input_dim, self._hidden_sizes, self._dropout)
+        last = model.net[-1]
+        if hasattr(last, "bias") and last.bias is not None:
+            last.bias.data.fill_(bias_init)
+        bias_params = [p for name, p in model.named_parameters() if "bias" in name]
+        weight_params = [p for name, p in model.named_parameters() if "bias" not in name]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": weight_params, "weight_decay": self._l2_penalty},
+                {"params": bias_params, "weight_decay": 0.0},
+            ],
+            lr=self._learning_rate,
         )
-        eff_years = self._effective_risk_years(prepared_dataset, fitting=True)
-
-        # Écrêtage optionnel (même ordre que GAM : plancher puis plafond)
-        y_fit = np.maximum(y_raw_target, 1e-8)
-        if self._winsorize_quantile is not None:
-            cap = float(np.quantile(y_fit, self._winsorize_quantile))
-            y_fit = np.minimum(y_fit, cap)
-
-        design = SeverityDesign.learn(
-            prepared_dataset,
-            self.features,
-            effective_years=eff_years,
-            include_risk_year=self.include_risk_year,
-            reference_year=self.reference_prediction_year,
-            weights=weights,
-            continuous_forms=self._continuous_forms,
-            geo_granularity=self._geo_granularity,
-            min_level_claims=self._min_level_claims,
-        )
-        x_mat = design.build_parametric(prepared_dataset, effective_years=eff_years)
-
-        # Absorption de l'offset : on ajuste sur y_adj = y / exp(offset)
-        y_adj = y_fit * np.exp(-np.clip(offset, -30.0, 30.0))
-
-        # Tenseurs PyTorch (float32)
-        torch.manual_seed(self._random_state)
-        x_t = torch.from_numpy(x_mat.astype(np.float32))
-        y_t = torch.from_numpy(y_adj.astype(np.float32))
-        w_t = torch.from_numpy(weights.astype(np.float32))
-
-        n_obs = x_mat.shape[0]
-        use_early = self._patience > 0 and n_obs >= 50
-        if use_early:
-            rng = np.random.default_rng(self._random_state)
-            order = rng.permutation(n_obs)
-            n_val = max(int(n_obs * 0.1), 1)
-            val_idx = order[:n_val]
-            tr_idx = order[n_val:]
-            x_tr, y_tr, w_tr = x_t[tr_idx], y_t[tr_idx], w_t[tr_idx]
-            x_va, y_va, w_va = x_t[val_idx], y_t[val_idx], w_t[val_idx]
-        else:
-            x_tr, y_tr, w_tr = x_t, y_t, w_t
-            x_va = y_va = w_va = None
-
-        mlp = _MLP(x_mat.shape[1], self._hidden_sizes, self._dropout)
-        optimizer = torch.optim.Adam(mlp.parameters(), lr=self._learning_rate, weight_decay=self._l2_penalty)
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=5, min_lr=1e-6)
         loss_fn = _weighted_gamma_nll if self._distribution_family == "gamma" else _weighted_lognormal_loss
-
-        best_val = math.inf
-        best_state: Optional[dict[str, torch.Tensor]] = None
+        x_t = torch.from_numpy(X.astype(np.float32))
+        y_t = torch.from_numpy(y.astype(np.float32))
+        w_t = torch.from_numpy(w.astype(np.float32))
+        n = x_t.shape[0]
+        best_state = None
+        best_loss = math.inf
         patience_counter = 0
-        epoch = 0
-
+        best_epoch = 0
         for epoch in range(1, self._epochs + 1):
-            mlp.train()
-            n_tr = x_tr.shape[0]
-            perm = torch.randperm(n_tr)
-            for i in range(0, n_tr, self._batch_size):
+            model.train()
+            perm = torch.randperm(n)
+            for i in range(0, n, self._batch_size):
                 idx = perm[i : i + self._batch_size]
-                xb, yb, wb = x_tr[idx], y_tr[idx], w_tr[idx]
-                eta = mlp(xb)
-                loss = loss_fn(eta, yb, wb)
+                eta = model(x_t[idx])
+                loss = loss_fn(eta, y_t[idx], w_t[idx])
+                if not torch.isfinite(loss):
+                    break
                 optimizer.zero_grad()
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
                 optimizer.step()
-
-            if use_early:
-                mlp.eval()
-                with torch.no_grad():
-                    eta_va = mlp(x_va)
-                    val_loss = float(loss_fn(eta_va, y_va, w_va).item())
-                if val_loss < best_val - 1e-8:
-                    best_val = val_loss
-                    best_state = {k: v.detach().cpu().clone() for k, v in mlp.state_dict().items()}
+            model.eval()
+            with torch.no_grad():
+                eta_all = model(x_t)
+                val_loss = float(loss_fn(eta_all, y_t, w_t).item())
+            if math.isfinite(val_loss):
+                scheduler.step(val_loss)
+                if val_loss < best_loss - 1e-8:
+                    best_loss = val_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    best_epoch = epoch
                     patience_counter = 0
                 else:
                     patience_counter += 1
-                    if patience_counter >= self._patience:
+                    if self._patience > 0 and patience_counter >= self._patience:
                         break
-
         if best_state is not None:
-            mlp.load_state_dict(best_state)
-        mlp.eval()
-        for p in mlp.parameters():
+            model.load_state_dict(best_state)
+        for p in model.parameters():
             p.requires_grad_(False)
+        return model, best_epoch
 
-        # Prédiction brute sur le train : mu = exp(eta + offset)
+    def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
+        y_raw = np.nan_to_num(np.asarray(self._observed_target(prepared_dataset), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        weights = np.nan_to_num(np.asarray(self._severity_weights(prepared_dataset), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if float(np.sum(weights)) <= 0.0:
+            raise ValueError("no claim in the training sample: cannot fit NeuralNetSeverityModel")
+        offset = np.nan_to_num(np.asarray(self._total_log_offset(prepared_dataset), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+
+        y_fit = np.maximum(y_raw, 1e-8)
+        if self._winsorize_quantile is not None:
+            y_fit = np.minimum(y_fit, float(np.quantile(y_fit, self._winsorize_quantile)))
+
+        learner = TreeFeatureLearner(
+            features=self.features,
+            include_risk_year=self.include_risk_year,
+            reference_year=self.reference_prediction_year,
+            geo_granularity=self._geo_granularity,
+            min_level_claims=self._min_level_claims,
+            continuous_forms=dict(self._continuous_forms),
+            backend="sklearn",
+            allow_nan=False,
+        ).fit(prepared_dataset, weights)
+        X_df = learner.transform(prepared_dataset)
+        X = X_df.values.astype(np.float64)
+        input_dim = X.shape[1]
+
+        y_adj = y_fit * np.exp(-np.clip(offset, -30.0, 30.0))
+        if self._distribution_family == "gamma":
+            bias_init = float(math.log(max(float(np.average(y_adj, weights=weights)), 1e-12)))
+            target = y_adj
+        else:
+            bias_init = float(np.average(np.log(np.maximum(y_adj, 1e-12)), weights=weights))
+            target = np.log(np.maximum(y_adj, 1e-12))
+
+        models: list[Any] = []
+        best_epochs: list[int] = []
+        for start in range(max(self._n_starts, 1)):
+            model, best_epoch = self._train_one(X, target, weights, bias_init, self._random_state + start, input_dim)
+            models.append(model)
+            best_epochs.append(best_epoch)
+        state_dicts = tuple({k: v.detach().cpu().clone() for k, v in m.state_dict().items()} for m in models)
+
+        import torch
+        x_t = torch.from_numpy(X.astype(np.float32))
+        etas = []
         with torch.no_grad():
-            eta_train = mlp(x_t).cpu().numpy().astype(np.float64)
-        raw_preds = np.exp(np.clip(eta_train + offset, -30.0, 30.0))
+            for m in models:
+                etas.append(m(x_t).cpu().numpy().astype(np.float64))
+        eta_train = np.mean(np.vstack(etas), axis=0)
+        if self._distribution_family == "lognormal":
+            raw_preds = np.exp(np.clip(eta_train + offset, -30.0, 30.0))
+        else:
+            raw_preds = np.maximum(np.exp(eta_train), 1e-8) * np.exp(np.clip(offset, -30.0, 30.0))
         raw_preds = np.maximum(raw_preds, 1e-8)
 
-        # Calibration globale en euros (identique GAM/GBM)
-        balance_factor = 1.0
-        veh_val = (
-            np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64)
-            if self.model_value_ratio
-            else None
-        )
-        obs_euro = y_raw_target * veh_val if veh_val is not None else y_raw_target
+        veh_val = np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64) if self.model_value_ratio else None
+        obs_euro = y_raw * veh_val if veh_val is not None else y_raw
         pred_euro = raw_preds * veh_val if veh_val is not None else raw_preds
-        if self._recalibrate_balance:
-            balance_factor = float(
-                np.sum(weights * obs_euro) / max(float(np.sum(weights * pred_euro)), 1e-12)
-            )
 
-        # Diagnostics (mêmes clés que GAM/GBM)
-        cal_preds = np.maximum(balance_factor * raw_preds, 1e-8)
+        balance_factor = float(np.sum(weights * obs_euro) / max(float(np.sum(weights * pred_euro)), 1e-12)) if self._recalibrate_balance else 1.0
+        smearing = 1.0
+        if self._distribution_family == "lognormal" and not self._recalibrate_balance:
+            resid = np.log(np.maximum(y_adj, 1e-12)) - eta_train
+            smearing = float(np.mean(np.exp(resid)))
+
+        cal_preds = np.maximum(balance_factor * smearing * raw_preds, 1e-8)
         eval_preds = cal_preds * veh_val if veh_val is not None else cal_preds
         w_sum = float(np.sum(weights))
         dev_total = float(w_sum * weighted_gamma_deviance(obs_euro, eval_preds, weights))
 
-        scale_null = np.exp(np.clip(offset, -30.0, 30.0))
-        if veh_val is not None:
-            scale_null = scale_null * veh_val
+        scale_null = np.exp(np.clip(offset, -30.0, 30.0)) * (veh_val if veh_val is not None else 1.0)
         mu0_scale = float(np.sum(weights * obs_euro) / max(float(np.sum(weights * scale_null)), 1e-12))
-        null_preds = np.maximum(mu0_scale * scale_null, 1e-12)
-        null_dev = float(w_sum * weighted_gamma_deviance(obs_euro, null_preds, weights))
-
-        df_resid = max(float(n_obs) - float(x_mat.shape[1]), 1.0)
+        null_dev = float(w_sum * weighted_gamma_deviance(obs_euro, np.maximum(mu0_scale * scale_null, 1e-12), weights))
+        df_resid = max(float(X.shape[0]) - float(X.shape[1]), 1.0)
 
         if self._distribution_family == "lognormal":
-            eta_train_full = eta_train + offset
+            log_loc = eta_train + np.clip(offset, -30.0, 30.0)
             if veh_val is not None:
-                log_loc_euro = eta_train_full + np.log(np.maximum(veh_val, 1e-12))
-            else:
-                log_loc_euro = eta_train_full
-            resid_log = np.log(np.maximum(obs_euro, 1e-12)) - log_loc_euro
+                log_loc = log_loc + np.log(np.maximum(veh_val, 1e-12))
+            resid_log = np.log(np.maximum(obs_euro, 1e-12)) - log_loc
             phi = max(float(np.sum(weights * resid_log * resid_log) / df_resid), 1e-8)
-            ll = severity_log_likelihood(
-                obs_euro,
-                eval_preds,
-                weights,
-                phi,
-                distribution="lognormal",
-                log_location=log_loc_euro,
-            )
+            ll = severity_log_likelihood(obs_euro, eval_preds, weights, phi, distribution="lognormal", log_location=log_loc)
         else:
-            phi = max(
-                float(np.sum(weights * ((obs_euro - eval_preds) / eval_preds) ** 2) / df_resid),
-                1e-8,
-            )
+            phi = max(float(np.sum(weights * ((obs_euro - eval_preds) / eval_preds) ** 2) / df_resid), 1e-8)
             phi_mle = profile_gamma_dispersion(obs_euro, eval_preds, weights)
             ll = severity_log_likelihood(obs_euro, eval_preds, weights, phi_mle, distribution="gamma")
 
-        diagnostics = MappingProxyType(
-            {
-                "distribution": self._distribution_family,
-                "n_obs": int(n_obs),
-                "total_claims": w_sum,
-                "n_params": int(x_mat.shape[1]),
-                "deviance": dev_total,
-                "null_deviance": null_dev,
-                "dispersion": phi,
-                "log_likelihood": float(ll),
-                "balance_factor": balance_factor,
-                "epochs_trained": int(epoch),
-                "best_val_loss": float(best_val) if use_early else float("nan"),
-                "converged": True,
-            }
-        )
+        n_weights = int(sum(p.numel() for p in models[0].parameters())) if models else 0
+        n_params = n_weights * max(self._n_starts, 1)
+        k_ll = n_params
+        aic = -2.0 * float(ll) + 2.0 * k_ll
+        bic = -2.0 * float(ll) + math.log(max(X.shape[0], 1)) * k_ll
+
+        diagnostics = MappingProxyType({
+            "distribution": self._distribution_family,
+            "n_obs": int(X.shape[0]),
+            "total_claims": w_sum,
+            "n_params": int(n_params),
+            "n_weights": n_weights,
+            "n_starts": int(max(self._n_starts, 1)),
+            "deviance": dev_total,
+            "null_deviance": null_dev,
+            "dispersion": phi,
+            "log_likelihood": float(ll),
+            "aic": aic,
+            "bic": bic,
+            "balance_factor": balance_factor,
+            "smearing_factor": smearing,
+            "best_epochs": tuple(best_epochs),
+            "converged": True,
+        })
 
         return self._fitted_copy(
             prepared_dataset,
-            _design=design,
-            _net=mlp,
+            _learner=learner,
+            _state_dicts=state_dicts,
+            _input_dim=input_dim,
             _balance_factor=balance_factor,
+            _smearing_factor=smearing,
             _diagnostics=diagnostics,
+            _n_params=int(n_params),
         )
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
-        """Prédit le coût moyen par sinistre pour chaque police."""
-        if self._design is None or self._net is None:
+        if self._learner is None or not self._state_dicts:
             raise UnfittedModelError("NeuralNetSeverityModel must be fitted before predict()")
-        eff_years = self._effective_risk_years(dataset, fitting=False)
-        x_mat = self._design.build_parametric(dataset, effective_years=eff_years)
-        offset = np.nan_to_num(
-            np.asarray(self._total_log_offset(dataset), dtype=np.float64),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-        x_t = torch.from_numpy(x_mat.astype(np.float32))
+        import torch
+        X_df = self._learner.transform(dataset)
+        X = X_df.values.astype(np.float64)
+        x_t = torch.from_numpy(X.astype(np.float32))
+        etas = []
         with torch.no_grad():
-            eta = self._net(x_t).cpu().numpy().astype(np.float64)
-        preds = np.exp(np.clip(eta + offset, -30.0, 30.0)) * self._balance_factor
+            for sd in self._state_dicts:
+                model = _build_mlp(self._input_dim, self._hidden_sizes, self._dropout)
+                model.load_state_dict(sd)
+                model.eval()
+                etas.append(model(x_t).cpu().numpy().astype(np.float64))
+        eta = np.mean(np.vstack(etas), axis=0)
+        offset = np.nan_to_num(np.asarray(self._total_log_offset(dataset), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        preds = np.exp(np.clip(eta + offset, -30.0, 30.0))
+        preds = np.maximum(preds, 1e-8) * self._balance_factor * self._smearing_factor
         if self.model_value_ratio:
             preds = preds * np.asarray(dataset.column_array("veh_value"), dtype=np.float64)
         return np.maximum(preds, 1e-6)
 
     def diagnostics_summary(self) -> dict[str, Any]:
-        """Renvoie un résumé statistique du modèle MLP ajusté.
-
-        Returns:
-            Dictionnaire contenant la distribution, les effectifs, les déviances,
-            la dispersion, la log-vraisemblance et les informations d'entraînement.
-
-        Raises:
-            UnfittedModelError: Si le modèle n'est pas ajusté.
-        """
         if not self._is_fitted or self._diagnostics is None:
             raise UnfittedModelError("NeuralNetSeverityModel must be fitted before diagnostics_summary()")
         return dict(self._diagnostics)
 
     def to_json(self, path: str | Path, **extra: Any) -> None:
-        """Sauvegarde la configuration du modèle MLP de sévérité au format JSON.
-
-        Args:
-            path: Chemin du fichier JSON de destination.
-            **extra: Champs supplémentaires ajoutés au document sérialisé.
-        """
         payload = {
             "phase": self.phase.name,
             "features": list(self.features),
@@ -505,22 +417,21 @@ class NeuralNetSeverityModel(SeverityModel):
         Path(path).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def _rep_ok(self) -> bool:
-        """Vérifie l'invariant de représentation et la validité des hyperparamètres du MLP."""
         wins_ok = self._winsorize_quantile is None or _is_real(self._winsorize_quantile, 0.5, 1.0, low_open=True)
-        forms_ok = isinstance(self._continuous_forms, MappingProxyType) and all(
-            isinstance(k, str) and v in _CONTINUOUS_FORMS for k, v in self._continuous_forms.items()
-        )
+        forms_ok = isinstance(self._continuous_forms, MappingProxyType) and all(isinstance(k, str) and v in _CONTINUOUS_FORMS for k, v in self._continuous_forms.items())
         return (
             super()._rep_ok()
             and isinstance(self._hidden_sizes, tuple)
             and len(self._hidden_sizes) >= 1
             and all(_is_int(h, 1) for h in self._hidden_sizes)
-            and _is_real(self._dropout, 0.0, 1.0)
+            and _is_real(self._dropout, 0.0, 1.0, low_open=True)
+            and self._dropout < 1.0
             and _is_real(self._learning_rate, 0.0, low_open=True)
             and _is_int(self._epochs, 1)
             and _is_int(self._batch_size, 1)
             and _is_int(self._patience, 0)
             and _is_real(self._l2_penalty, 0.0)
+            and _is_int(self._n_starts, 1)
             and self._distribution_family in _DISTRIBUTIONS
             and self._geo_granularity in _GEO_GRANULARITIES
             and _is_real(self._min_level_claims, 0.0)
@@ -532,14 +443,6 @@ class NeuralNetSeverityModel(SeverityModel):
 
 
 def load_severity_nn(path: str | Path) -> NeuralNetSeverityModel:
-    """Reconstruit un `NeuralNetSeverityModel` non ajusté depuis un fichier JSON.
-
-    Args:
-        path: Chemin du fichier JSON généré par `to_json`.
-
-    Returns:
-        Instance non ajustée de `NeuralNetSeverityModel`.
-    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     hp = dict(data.get("hyperparameters", {}))
     return NeuralNetSeverityModel(
