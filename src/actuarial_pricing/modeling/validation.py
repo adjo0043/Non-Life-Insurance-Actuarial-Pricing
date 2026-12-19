@@ -22,6 +22,7 @@ __all__ = [
     "build_cv_report",
     "cross_validate_frequency_with_oof",
     "cross_validate_model",
+    "fixed_1se_tolerance",
     "fold_deviance_totals",
     "oof_deviance_by_year",
     "oof_exposure_table",
@@ -110,7 +111,7 @@ def _build_stratified_folds(
     dataset: PolicyDataset,
     n_splits: int,
     random_state: Optional[int],
-) -> list[tuple[list[int], list[int]]]:
+) -> list[tuple[np.ndarray, np.ndarray]]:
     """Découpe les indices du jeu de données en `n_splits` plis stratifiés par sinistre et par année."""
     n = dataset.size()
     counts = dataset.column_array("claim_number")
@@ -132,12 +133,13 @@ def _build_stratified_folds(
     for pos_i, rec_idx in enumerate(ordered_indices):
         fold_bins[pos_i % n_splits].append(int(rec_idx))
 
-    folds: list[tuple[list[int], list[int]]] = []
+    folds: list[tuple[np.ndarray, np.ndarray]] = []
     for k in range(n_splits):
-        val_idx = sorted(fold_bins[k])
-        val_set = set(val_idx)
-        train_idx = [i for i in range(n) if i not in val_set]
-        folds.append((train_idx, val_idx))
+        val_arr = np.sort(np.asarray(fold_bins[k], dtype=np.int64))
+        mask = np.ones(n, dtype=bool)
+        mask[val_arr] = False
+        train_arr = np.flatnonzero(mask).astype(np.int64, copy=False)
+        folds.append((train_arr, val_arr))
     return folds
 
 def _build_forward_temporal_folds(
@@ -246,19 +248,21 @@ def prepare_cv_folds(
 
     prepared: list[tuple[PolicyDataset, PolicyDataset, list[int]]] = []
     for train_idx, val_idx in folds:
-        if all_counts is not None and all_pos_idx and not any(all_counts[i] > 0.0 for i in train_idx):
-            val_set = set(val_idx)
+        if all_counts is not None and all_pos_idx and not bool(np.any(all_counts[train_idx] > 0.0)):
+            val_list = val_idx.tolist() if isinstance(val_idx, np.ndarray) else list(val_idx)
+            train_list = train_idx.tolist() if isinstance(train_idx, np.ndarray) else list(train_idx)
+            val_set = set(val_list)
             candidate_pos = next((i for i in all_pos_idx if i not in val_set), None)
             if candidate_pos is not None:
-                train_idx = sorted({*train_idx, int(candidate_pos)})
-            elif len(val_idx) > 1:
-                donor = next((i for i in val_idx if all_counts[i] > 0.0), int(all_pos_idx[0]))
-                train_idx = sorted({*train_idx, donor})
-                val_idx = [i for i in val_idx if i != donor]
+                train_idx = sorted({*train_list, int(candidate_pos)})
+            elif len(val_list) > 1:
+                donor = next((i for i in val_list if all_counts[i] > 0.0), int(all_pos_idx[0]))
+                train_idx = sorted({*train_list, donor})
+                val_idx = [i for i in val_list if i != donor]
             else:
                 donor = int(all_pos_idx[0])
-                swap_out = int(train_idx[-1])
-                train_idx = sorted([*(i for i in train_idx if i != swap_out), donor])
+                swap_out = int(train_list[-1])
+                train_idx = sorted([*(i for i in train_list if i != swap_out), donor])
                 val_idx = [swap_out]
         train_fold = dataset.subset_by_indices(train_idx)
         val_fold = dataset.subset_by_indices(val_idx)
@@ -266,7 +270,7 @@ def prepare_cv_folds(
             fitted_transformer = transformer.fit(train_fold)
             train_fold = fitted_transformer.transform_dataset(train_fold)
             val_fold = fitted_transformer.transform_dataset(val_fold)
-        prepared.append((train_fold, val_fold, list(val_idx)))
+        prepared.append((train_fold, val_fold, val_idx.tolist() if isinstance(val_idx, np.ndarray) else list(val_idx)))
     return tuple(prepared)
 
 def _validate_prepared_folds(
@@ -455,9 +459,14 @@ def out_of_fold_predictions(
     preds = np.full(dataset.size(), np.nan)
     fold_id = np.full(dataset.size(), -1, dtype=np.int64)
     for k, (train_fold, val_fold, val_idx) in enumerate(fold_pairs):
+        assert np.all(fold_id[val_idx] == -1), "a policy was predicted in multiple folds"
         preds[val_idx] = model.fit(train_fold).predict(val_fold)
         fold_id[val_idx] = k
-    assert np.all(np.isfinite(preds)) and np.all(fold_id >= 0), "every policy must be predicted exactly once"
+    covered = fold_id >= 0
+    if prepared_folds is None:
+        assert np.all(np.isfinite(preds)) and np.all(covered), "every policy must be predicted exactly once"
+    else:
+        assert bool(covered.any()) and bool(np.all(np.isfinite(preds[covered]))), "predicted policies must have finite OOF predictions"
     preds.setflags(write=False)
     fold_id.setflags(write=False)
     return preds, fold_id
@@ -516,6 +525,7 @@ def cross_validate_frequency_with_oof(
     fold_scores: list[float] = []
     fold_weights: list[float] = []
     for k, (train_fold, val_fold, val_idx) in enumerate(fold_pairs):
+        assert np.all(fold_id[val_idx] == -1), "a policy was predicted in multiple folds"
         fitted_model = model.fit(train_fold)
         fold_preds = fitted_model.predict(val_fold)
         preds[val_idx] = fold_preds
@@ -524,7 +534,11 @@ def cross_validate_frequency_with_oof(
         fold_scores.append(float(_poisson_deviance(y_obs, fold_preds)))
         fold_weights.append(float(val_fold.size()))
 
-    assert np.all(np.isfinite(preds)) and np.all(fold_id >= 0), "every policy must be predicted exactly once"
+    covered = fold_id >= 0
+    if strategy == "forward_temporal" or prepared_folds is not None:
+        assert bool(covered.any()) and bool(np.all(np.isfinite(preds[covered]))), "predicted policies must have finite OOF predictions"
+    else:
+        assert np.all(np.isfinite(preds)) and np.all(covered), "every policy must be predicted exactly once"
     preds.setflags(write=False)
     fold_id.setflags(write=False)
     return build_cv_report(fold_scores, strategy=strategy, fold_weights=fold_weights), preds, fold_id
@@ -665,6 +679,53 @@ def paired_fold_comparison(
     else:
         verdict = "équivalent"
     return PairedFoldComparison(delta=delta, std_error=se, tolerance=tol, folds_won=won, verdict=verdict)
+
+
+def fixed_1se_tolerance(
+    deltas: Sequence[float] | np.ndarray,
+    paired_ses: Sequence[float] | np.ndarray,
+    *,
+    n_std_errors: float = 1.0,
+) -> float:
+    """Calcule une tolérance 1-SE unique et fixe pour comparer une grille au minimum CV.
+
+    Contrairement à une tolérance variable `n_std_errors * se_i` par candidat (qui peut
+    favoriser un candidat plus bruyant et plus mauvais), cette fonction retient la médiane
+    des erreurs-types appariées de la meilleure moitié des candidats non minimaux (triés par
+    écart `delta` croissant), garantissant la monotonie de l'éligibilité 1-SE en `delta`.
+
+    Args:
+        deltas: Écarts de déviance totale `D_i - D_min` pour chaque candidat de la grille.
+        paired_ses: Erreurs-types appariées correspondantes face au minimum.
+        n_std_errors: Multiplicateur d'erreur-type (>= 0, 1,0 par défaut).
+
+    Returns:
+        Tolérance fixe `>= 0.0` applicable à tous les candidats de la grille.
+
+    Raises:
+        ValueError: Si les tableaux n'ont pas la même taille 1D ou si `n_std_errors` est invalide.
+    """
+    d = np.asarray(deltas, dtype=np.float64)
+    s = np.asarray(paired_ses, dtype=np.float64)
+    if d.ndim != 1 or s.ndim != 1 or d.shape != s.shape:
+        raise ValueError("deltas and paired_ses must be 1D arrays of identical length.")
+    if not (_is_finite_real(n_std_errors) and float(n_std_errors) >= 0.0):
+        raise ValueError(f"n_std_errors must be a finite real >= 0, got {n_std_errors!r}.")
+    if d.size <= 1:
+        return 0.0
+
+    mask = np.isfinite(d) & np.isfinite(s) & (s > 0.0) & (d > 0.0)
+    if not bool(np.any(mask)):
+        min_pos = int(np.argmin(np.where(np.isfinite(d), d, np.inf)))
+        mask = np.isfinite(d) & np.isfinite(s) & (s > 0.0)
+        mask[min_pos] = False
+    if not bool(np.any(mask)):
+        return 0.0
+
+    order = np.argsort(d[mask])
+    sorted_ses = s[mask][order]
+    k = max(1, (sorted_ses.size + 1) // 2)
+    return float(float(n_std_errors) * float(np.median(sorted_ses[:k])))
 
 _EXPOSURE_TABLE_BANDS: tuple[tuple[float, float, str], ...] = (
     (0.0, 0.25, "< 0,25"),

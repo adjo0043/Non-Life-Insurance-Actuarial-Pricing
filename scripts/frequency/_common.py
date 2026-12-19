@@ -176,6 +176,14 @@ class PerilData:
         """Vecteur des expositions au risque de l'échantillon d'apprentissage."""
         return np.asarray(self.train.column_array("admi_risk_exposure"), dtype=np.float64)
 
+_PRELOAD_COLS: tuple[str, ...] = (
+    "id", "admi_risk_year", "admi_risk_exposure", "cont_seniority",
+    "veh_age", "veh_power", "veh_value", "veh_weight", "veh_seats",
+    "veh_fuel", "veh_make", "veh_type", "veh_use", "veh_years_claim_free",
+    "driv_m_age", "driv_y_age", "driv_y_add_flg", "geo_postcode_2digits",
+)
+
+
 def load_perils(path: str, perils: Sequence[str]) -> dict[str, PerilData]:
     """Charge le portefeuille et prépare les plis et échantillons transformés par péril.
 
@@ -192,12 +200,14 @@ def load_perils(path: str, perils: Sequence[str]) -> dict[str, PerilData]:
         if candidate.exists():
             csv_path = candidate
     train, game = PolicyDataset.from_csv_file(csv_path).split_by_purpose()
+    for col in _PRELOAD_COLS:
+        train.column_array(col)
+    prepared_base, game_prepared_base = apply_transformers(_transformers(), train, game)
     out = {}
     for peril in perils:
         ds = train.for_peril(peril)
         folds = prepare_cv_folds(ds, n_splits=N_SPLITS, transformers=_transformers(), random_state=CV_SEED)
-        prepared, game_prepared = apply_transformers(_transformers(), ds, game.for_peril(peril))
-        out[peril] = PerilData(peril, ds, folds, prepared, game_prepared)
+        out[peril] = PerilData(peril, ds, folds, prepared_base.for_peril(peril), game_prepared_base.for_peril(peril))
     return out
 
 def cross_validate(model: FrequencyModel, data: PerilData, cache_dir: Path, key: str, **cache_kwargs: Any) -> tuple[CrossValidationReport, np.ndarray, np.ndarray]:

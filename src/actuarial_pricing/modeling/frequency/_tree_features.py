@@ -129,28 +129,6 @@ def mean_poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
         term[pos] = yp * np.log(yp / mu_safe[pos])
     return float(2.0 * np.mean(term - (y - mu_safe)))
 
-def category_labels(dataset: PolicyDataset, col: str) -> np.ndarray:
-    """Convertit une colonne catégorielle en modalités textuelles.
-
-    Args:
-        dataset: Jeu de données de polices.
-        col: Nom de la colonne à convertir.
-
-    Returns:
-        Tableau NumPy de libellés de modalités (`"Missing"` pour les valeurs manquantes).
-    """
-    arr = dataset.column_array(col)
-    if col == "driv_y_add_flg":
-        return np.where(np.isnan(arr), _MISSING_LEVEL, np.where(arr == 1.0, "1", "0")).astype(object)
-    if arr.dtype.kind == "U":
-        return arr.astype(object)
-    uniq, inv = np.unique(arr, return_inverse=True)
-    labels_uniq = np.array(
-        [_MISSING_LEVEL if math.isnan(float(v)) else str(int(v)) for v in uniq.tolist()],
-        dtype=object,
-    )
-    return labels_uniq[inv]
-
 def level_label(value: Any) -> str:
     """Convertit une modalité en libellé textuel (`1.0` en `"1"`, `NaN` en `"Missing"`).
 
@@ -199,49 +177,71 @@ class TreeFeatureMixin:
         value: Any,
         *,
         cached_base_log: Optional[np.ndarray],
-        geo_rep: Optional[dict[str, int]],
+        geo_rep: Optional[dict[str, tuple[tuple[int, ...], tuple[float, ...]]]],
     ) -> np.ndarray:
         """Évalue l'offset logarithmique du modèle de base pour une valeur de grille de `feature`."""
         if cached_base_log is not None:
             return cached_base_log
         if feature == YEAR_COLUMN:
             ds_v = sample_ds.with_risk_year(int(value))
-        elif feature in ("geo_region", "geo_province") and geo_rep is not None:
-            rep_pc = geo_rep.get(level_label(value))
-            if rep_pc is None:
+            return np.asarray(self._base_log_offset(ds_v), dtype=np.float64)
+        if feature in ("geo_region", "geo_province") and geo_rep is not None:
+            entry = geo_rep.get(level_label(value))
+            if entry is None:
                 return np.asarray(self._base_log_offset(sample_ds), dtype=np.float64)
-            ds_v = sample_ds._with_col_overrides({"geo_postcode_2digits": np.full(sample_ds.size(), rep_pc, dtype=np.int64)})
+            pcs_g, w_g = entry
+            n = sample_ds.size()
+            if len(pcs_g) == 1:
+                ds_v = sample_ds._with_col_overrides({"geo_postcode_2digits": np.full(n, pcs_g[0], dtype=np.int64)})
+                return np.asarray(self._base_log_offset(ds_v), dtype=np.float64)
+            acc = np.zeros(n, dtype=np.float64)
+            for pc, w in zip(pcs_g, w_g):
+                ds_v = sample_ds._with_col_overrides({"geo_postcode_2digits": np.full(n, pc, dtype=np.int64)})
+                acc += w * np.exp(np.asarray(self._base_log_offset(ds_v), dtype=np.float64))
+            return np.log(np.maximum(acc, 1e-300))
+        raw_arr = sample_ds.column_array(feature)
+        if raw_arr.dtype.kind in ("U", "S", "O"):
+            fill_arr = np.full(sample_ds.size(), level_label(value), dtype=object)
+        elif feature == "driv_y_add_flg":
+            lbl = level_label(value)
+            v_num = np.nan if lbl == _MISSING_LEVEL else float(lbl)
+            fill_arr = np.full(sample_ds.size(), v_num, dtype=np.float64)
         else:
-            raw_arr = sample_ds.column_array(feature)
-            if raw_arr.dtype.kind == "U":
-                fill_arr = np.full(sample_ds.size(), level_label(value), dtype=raw_arr.dtype)
-            elif feature == "driv_y_add_flg":
-                lbl = level_label(value)
-                v_num = np.nan if lbl == _MISSING_LEVEL else float(lbl)
-                fill_arr = np.full(sample_ds.size(), v_num, dtype=np.float64)
-            else:
-                fill_arr = np.full(sample_ds.size(), float(value), dtype=np.float64)
-            ds_v = sample_ds._with_col_overrides({feature: fill_arr})
+            try:
+                v_float = float(value)
+            except (TypeError, ValueError):
+                return np.asarray(self._base_log_offset(sample_ds), dtype=np.float64)
+            fill_arr = np.full(sample_ds.size(), v_float, dtype=np.float64)
+        ds_v = sample_ds._with_col_overrides({feature: fill_arr})
         return np.asarray(self._base_log_offset(ds_v), dtype=np.float64)
 
     def _prepare_pdp_base(
         self,
         sample_ds: PolicyDataset,
         feature: str,
-    ) -> tuple[bool, Optional[np.ndarray], Optional[dict[str, int]]]:
+    ) -> tuple[bool, Optional[np.ndarray], Optional[dict[str, tuple[tuple[int, ...], tuple[float, ...]]]]]:
         """Prépare le calcul de l'offset du modèle de base pour la dépendance partielle."""
         if self._base_model is None:
             return False, None, None
         base_feats = set(self._base_model.features)
-        geo_rep: Optional[dict[str, int]] = None
         if feature in ("geo_region", "geo_province") and "geo_postcode_2digits" in base_feats:
             from actuarial_pricing.modeling.frequency.glm import _province, _region
 
             fn = _region if feature == "geo_region" else _province
-            pcs = np.unique(sample_ds.column_array("geo_postcode_2digits")).astype(np.int64)
-            geo_rep = {}
-            for pc, lbl in zip(pcs.tolist(), fn(pcs).tolist()):
-                geo_rep.setdefault(str(lbl), int(pc))
+            pcs_all = np.asarray(sample_ds.column_array("geo_postcode_2digits"), dtype=np.int64)
+            expo_all = np.asarray(sample_ds.column_array("admi_risk_exposure"), dtype=np.float64)
+            uniq_pcs, inv = np.unique(pcs_all, return_inverse=True)
+            expo_by_pc = np.bincount(inv, weights=expo_all, minlength=uniq_pcs.size)
+            grouped: dict[str, list[tuple[int, float]]] = {}
+            for pc, lbl, w in zip(uniq_pcs.tolist(), fn(uniq_pcs).tolist(), expo_by_pc.tolist()):
+                grouped.setdefault(str(lbl), []).append((int(pc), float(w)))
+            geo_rep: dict[str, tuple[tuple[int, ...], tuple[float, ...]]] = {}
+            for lbl, items in grouped.items():
+                total_w = sum(w for _, w in items)
+                if total_w > 0.0:
+                    geo_rep[lbl] = (tuple(pc for pc, _ in items), tuple(w / total_w for _, w in items))
+                else:
+                    geo_rep[lbl] = (tuple(pc for pc, _ in items), tuple(1.0 / len(items) for _ in items))
             return True, None, geo_rep
         affects_base = (feature in base_feats) or (feature == YEAR_COLUMN and self._base_model.include_risk_year)
         if affects_base:

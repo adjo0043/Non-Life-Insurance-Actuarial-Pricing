@@ -52,7 +52,7 @@ def test_nn_scalings_and_binary_indicators(prepared_md):
 
         diag = nn.diagnostics_summary()
         assert diag["n_weights"] == _count_weights(len(names), (4,))
-        assert diag["n_total_params"] == 2 * diag["n_weights"] + 1
+        assert diag["n_total_params"] == 2 * diag["n_weights"]
         assert diag["aic"] < diag["bic"]
         # L'âge du conducteur secondaire absent est codé à 0.0 après normalisation.
         ya_idx = names.index("driv_y_age")
@@ -164,3 +164,60 @@ def test_nn_geo_granularity_and_pdp(prepared_md):
 
     with pytest.raises(ValueError):
         PoissonNeuralNetworkFrequencyModel(ModelingPhase.PHASE_3_GEOGRAPHIC, ML_FEATURES, geo_granularity="commune")  # type: ignore[arg-type]
+
+
+def test_nn_predict_checkpoints_matches_individual_predict(prepared_md):
+    """Vérifie que `predict_checkpoints` reproduit exactement les prédictions individuelles par époque."""
+    ds_md = prepared_md[0].for_peril("md")
+    idx = np.sort(np.random.default_rng(0).choice(ds_md.size(), size=5000, replace=False))
+    train = ds_md.subset_by_indices(idx[:3500])
+    valid = ds_md.subset_by_indices(idx[3500:])
+    model = PoissonNeuralNetworkFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        ML_FEATURES,
+        hidden_layers=(4,),
+        max_epochs=6,
+        validation_fraction=None,
+        min_category_exposure=25.0,
+        random_state=19,
+    )
+    ckpts = model.fit_epoch_checkpoints(train, [2, 4, 6])
+    batched = PoissonNeuralNetworkFrequencyModel.predict_checkpoints(ckpts, valid)
+    assert set(batched.keys()) == {2, 4, 6}
+    for ep, m in ckpts.items():
+        ref = m.predict(valid)
+        assert np.allclose(batched[ep], ref, rtol=1e-12, atol=1e-14)
+
+
+def test_nn_p0_p1_regressions(prepared_md):
+    """Tests de non-régression P0/P1 pour le réseau de neurones (PDP float, refit 100%, garde vide)."""
+    from actuarial_pricing.domain.exceptions import EmptyDatasetError
+
+    ds_md = prepared_md[0].for_peril("md")
+    idx = np.sort(np.random.default_rng(5).choice(ds_md.size(), size=3000, replace=False))
+    sub = ds_md.subset_by_indices(idx)
+    y = np.asarray(sub.column_array("claim_number"), dtype=np.float64)
+
+    # validation_fraction=0.2 réajuste sur 100% avec équilibre global exact
+    nn = PoissonNeuralNetworkFrequencyModel(
+        ModelingPhase.PHASE_3_GEOGRAPHIC,
+        ML_FEATURES,
+        hidden_layers=(4,),
+        max_epochs=6,
+        validation_fraction=0.2,
+        patience=3,
+        n_networks=2,
+        min_category_exposure=200.0,
+        random_state=13,
+    ).fit(sub)
+    assert nn.predict(sub).sum() == pytest.approx(float(y.sum()), rel=1e-6)
+
+    # PDP avec grille flottante [0.0, 1.0] coïncide avec ["0", "1"]
+    pdp_f = nn.partial_dependence(sub, "driv_y_add_flg", grid=[0.0, 1.0], max_rows=500)["annual_frequency"].to_numpy()
+    pdp_s = nn.partial_dependence(sub, "driv_y_add_flg", grid=["0", "1"], max_rows=500)["annual_frequency"].to_numpy()
+    np.testing.assert_allclose(pdp_f, pdp_s, rtol=1e-12, atol=1e-12)
+
+    # predict_checkpoints sur dataset vide lève EmptyDatasetError
+    empty = sub.subset_by_indices([])
+    with pytest.raises(EmptyDatasetError):
+        PoissonNeuralNetworkFrequencyModel.predict_checkpoints({6: nn}, empty)

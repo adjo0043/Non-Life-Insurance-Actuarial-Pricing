@@ -178,6 +178,12 @@ def _slice_cached_columns(
             sliced = np.array(sliced, copy=True)
         sliced.flags.writeable = False
         target._col_cache[col] = sliced
+    for col, (codes, uniques) in source._factor_cache.items():
+        sliced_codes = codes[idx_arr]
+        if sliced_codes.base is not None or sliced_codes is codes:
+            sliced_codes = np.array(sliced_codes, copy=True)
+        sliced_codes.flags.writeable = False
+        target._factor_cache[col] = (sliced_codes, uniques)
 
 def _readonly_view(a: np.ndarray) -> np.ndarray:
     """Retourne une vue en lecture seule d'un tableau NumPy."""
@@ -189,10 +195,12 @@ class PolicyDataset:
     """Collection ordonnée de polices d'assurance (`PolicyRecord`) à identifiants uniques."""
 
     __slots__ = (
+        "__weakref__",
         "_records",
         "_id_set",
         "_positive_claim_indices",
         "_col_cache",
+        "_factor_cache",
         "_overridden_cols",
         "_degenerate_cols",
         "_mod_count",
@@ -202,6 +210,7 @@ class PolicyDataset:
     _id_set: set[int]
     _positive_claim_indices: Optional[np.ndarray]
     _col_cache: dict[str, np.ndarray]
+    _factor_cache: dict[str, tuple[np.ndarray, tuple[str, ...]]]
     _overridden_cols: frozenset[str]
     _degenerate_cols: Optional[frozenset[str]]
     _mod_count: int
@@ -251,6 +260,9 @@ class PolicyDataset:
         for col, cached in source._col_cache.items():
             if col not in modified:
                 self._col_cache[col] = cached
+        for col, factor in source._factor_cache.items():
+            if col not in modified:
+                self._factor_cache[col] = factor
         if "claim_number" not in modified and source._positive_claim_indices is not None:
             self._positive_claim_indices = source._positive_claim_indices
         if not (modified & _EXPLANATORY_FEATURE_SET) and source._degenerate_cols is not None:
@@ -578,6 +590,7 @@ class PolicyDataset:
         ds = PolicyDataset._from_trusted(list(self._records), id_set=self._id_set, check_rep=False)
         ds._positive_claim_indices = self._positive_claim_indices
         ds._col_cache = dict(self._col_cache)
+        ds._factor_cache = dict(self._factor_cache)
         ds._overridden_cols = self._overridden_cols
         ds._degenerate_cols = self._degenerate_cols
         return ds
@@ -725,11 +738,18 @@ class PolicyDataset:
                     raise TypeError("boolean indices are not supported")
                 idx_list.append(operator.index(i))
             idx_arr = np.asarray(idx_list, dtype=np.int64)
-        if idx_arr.size > 0 and (int(idx_arr.min()) < 0 or int(idx_arr.max()) >= n):
-            bad = idx_arr[(idx_arr < 0) | (idx_arr >= n)][:5].tolist()
-            raise IndexError(f"indices out of range [0, {n}): {bad}")
-        if idx_arr.size > 1 and np.unique(idx_arr).size != idx_arr.size:
-            raise ValueError("indices must be unique")
+        if idx_arr.size > 0:
+            is_strictly_sorted = idx_arr.size == 1 or bool(np.all(idx_arr[1:] > idx_arr[:-1]))
+            if is_strictly_sorted:
+                if int(idx_arr[0]) < 0 or int(idx_arr[-1]) >= n:
+                    bad = idx_arr[(idx_arr < 0) | (idx_arr >= n)][:5].tolist()
+                    raise IndexError(f"indices out of range [0, {n}): {bad}")
+            else:
+                if int(idx_arr.min()) < 0 or int(idx_arr.max()) >= n:
+                    bad = idx_arr[(idx_arr < 0) | (idx_arr >= n)][:5].tolist()
+                    raise IndexError(f"indices out of range [0, {n}): {bad}")
+                if np.unique(idx_arr).size != idx_arr.size:
+                    raise ValueError("indices must be unique")
         idx_list = idx_arr.tolist()
         ds = PolicyDataset._from_trusted([self._records[i] for i in idx_list], check_rep=False)
         _slice_cached_columns(self, ds, idx_arr)
@@ -800,6 +820,21 @@ class PolicyDataset:
             self._col_cache[name] = cached
         return _readonly_view(cached)
 
+    def factorized_column(self, col_name: str) -> tuple[np.ndarray, tuple[str, ...]]:
+        """Factorise une colonne catégorielle en `(codes_int32, uniques)` avec mise en cache."""
+        name = _COLUMN_ALIASES.get(col_name, col_name)
+        cached = self._factor_cache.get(name)
+        if cached is not None:
+            return _readonly_view(cached[0]), cached[1]
+        import pandas as pd
+
+        arr = self.column_array(name)
+        codes, uniques = pd.factorize(arr, sort=False)
+        codes_arr = _freeze(np.asarray(codes, dtype=np.int32))
+        uniques_tup = tuple(str(u) for u in uniques.tolist())
+        self._factor_cache[name] = (codes_arr, uniques_tup)
+        return _readonly_view(codes_arr), uniques_tup
+
     def positive_claim_indices(self) -> np.ndarray:
         """Retourne les indices des polices ayant au moins un sinistre pour le péril actif.
 
@@ -864,6 +899,7 @@ class PolicyDataset:
         """Réinitialise l'ensemble des caches dérivés du jeu de données."""
         self._positive_claim_indices = None
         self._col_cache = {}
+        self._factor_cache = {}
         self._overridden_cols = frozenset()
         self._degenerate_cols = None
 
@@ -880,6 +916,7 @@ class PolicyDataset:
         self._id_set = {r.policy_id for r in records}
         self._positive_claim_indices = None
         self._col_cache = {col: _freeze(np.array(arr, copy=False)) for col, arr in kept_cache.items()}
+        self._factor_cache = {}
         self._overridden_cols = overridden_cols
         self._degenerate_cols = None
         self._mod_count = mod_count

@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Final, Optional, Self
 
 import numpy as np
+import pandas as pd
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import EmptyDatasetError, UnfittedModelError
@@ -514,31 +515,41 @@ class DriverAgeCapper(FeatureTransformer):
         return lo <= self.min_age <= self.max_age <= hi
 
 def _select_frequent_categories(
-    values: list[str],
+    values: object,
     exposures: np.ndarray,
     *,
     min_exposure: float,
     min_frequency: float,
     min_count: int,
+    precomputed: Optional[tuple[np.ndarray, tuple[str, ...]]] = None,
 ) -> frozenset[str]:
     """Sélectionne les modalités respectant les seuils d'effectif, d'exposition et de fréquence."""
-    n = max(len(values), 1)
-    counts: dict[str, int] = {}
-    exp_sums: dict[str, float] = {}
-    for val, exp in zip(values, exposures):
-        counts[val] = counts.get(val, 0) + 1
-        exp_sums[val] = exp_sums.get(val, 0.0) + float(exp)
-
+    if precomputed is not None:
+        codes, uniques_tup = precomputed
+        uniques_list = list(uniques_tup)
+        n_u = len(uniques_list)
+    else:
+        codes, uniques = pd.factorize(values, sort=False)
+        n_u = len(uniques)
+        uniques_list = [str(u) for u in uniques.tolist()]
+    if n_u == 0:
+        return frozenset()
+    n = max(len(codes), 1)
+    cnts = np.bincount(codes, minlength=n_u)
+    exp_sums = np.bincount(codes, weights=exposures, minlength=n_u)
     kept = frozenset(
         cat
-        for cat, cnt in counts.items()
-        if cnt >= min_count and exp_sums[cat] >= min_exposure and (cnt / float(n)) >= min_frequency
+        for cat, cnt, exp_s in zip(uniques_list, cnts.tolist(), exp_sums.tolist())
+        if cnt > 0 and cnt >= min_count and exp_s >= min_exposure and (cnt / float(n)) >= min_frequency
     )
     if kept:
         return kept
-    # Repli sur la modalité principale si les seuils excluent toutes les catégories sur un petit échantillon.
-    top_cat = max(counts.keys(), key=lambda c: (exp_sums[c], counts[c]))
-    return frozenset({top_cat})
+    # Repli sur la modalité principale présente dans l'échantillon si les seuils excluent tout.
+    present = [i for i in range(n_u) if int(cnts[i]) > 0]
+    if not present:
+        return frozenset()
+    top_idx = max(present, key=lambda i: (float(exp_sums[i]), int(cnts[i])))
+    return frozenset({uniques_list[top_idx]})
 
 @dataclass(frozen=True)
 class CategoryHarmonizer(FeatureTransformer):
@@ -581,32 +592,36 @@ class CategoryHarmonizer(FeatureTransformer):
         """Relève les modalités suffisamment fréquentes pour la marque, le carburant, le type et l'usage."""
         exposures = dataset.column_array("admi_risk_exposure")
         makes = _select_frequent_categories(
-            dataset.column_array("veh_make").tolist(),
+            None,
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
+            precomputed=dataset.factorized_column("veh_make"),
         )
         fuels = _select_frequent_categories(
-            dataset.column_array("veh_fuel").tolist(),
+            None,
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
+            precomputed=dataset.factorized_column("veh_fuel"),
         )
         types = _select_frequent_categories(
-            dataset.column_array("veh_type").tolist(),
+            None,
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
+            precomputed=dataset.factorized_column("veh_type"),
         )
         uses = _select_frequent_categories(
-            dataset.column_array("veh_use").tolist(),
+            None,
             exposures,
             min_exposure=self.min_exposure,
             min_frequency=self.min_frequency,
             min_count=self.min_count,
+            precomputed=dataset.factorized_column("veh_use"),
         )
         return dataclasses.replace(
             self,
@@ -643,17 +658,17 @@ class CategoryHarmonizer(FeatureTransformer):
         changed_mask = np.zeros(n, dtype=bool)
         modified_cols: dict[str, np.ndarray] = {}
         for col, known in cat_specs:
-            arr = dataset.column_array(col)
-            uniq, inv = np.unique(arr, return_inverse=True)
-            uniq_list = uniq.tolist()
+            inv, uniq_list = dataset.factorized_column(col)
             unknown_flags = np.array([c not in known for c in uniq_list], dtype=bool)
             if bool(np.any(unknown_flags)):
-                changed_mask |= unknown_flags[inv]
-                mapped = np.array(
-                    [c if c in known else UNSEEN_CATEGORY_TOKEN for c in uniq_list],
-                    dtype=np.str_,
-                )
-                modified_cols[col] = mapped[inv]
+                col_changed = unknown_flags[inv]
+                if bool(np.any(col_changed)):
+                    changed_mask |= col_changed
+                    mapped = np.array(
+                        [c if c in known else UNSEEN_CATEGORY_TOKEN for c in uniq_list],
+                        dtype=np.str_,
+                    )
+                    modified_cols[col] = mapped[inv]
         records = list(src_records)
         if bool(np.any(changed_mask)):
             tr_rec = self.transform_record

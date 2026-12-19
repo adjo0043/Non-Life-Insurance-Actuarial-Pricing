@@ -29,7 +29,7 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 
 from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomForestFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir  # noqa: E402
-from actuarial_pricing.modeling.validation import paired_fold_comparison  # noqa: E402
+from actuarial_pricing.modeling.validation import fixed_1se_tolerance, paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     BLUE,
     GREY,
@@ -50,11 +50,11 @@ from _common import (  # noqa: E402
 
 # BI étant beaucoup moins sinistré que MD, sa grille impose des feuilles plus grandes, plus d'exposition par feuille et un lissage plus fort.
 GRIDS: dict[str, dict[str, tuple[int, ...]]] = {
-    "md": {"mtry": (1, 2, 3, 4, 6, 9, 13, 18), "nodesize": (100, 250, 500, 1000, 2500, 5000)},
-    "bi": {"mtry": (1, 2, 3, 4, 6, 9, 13, 18), "nodesize": (500, 1000, 2500, 5000, 10000)},
+    "md": {"mtry": (1, 2, 3, 4, 6, 9, 13, 18, 20), "nodesize": (50, 100, 250, 500, 1000, 2500, 5000)},
+    "bi": {"mtry": (1, 2, 3, 4, 6, 9, 13, 18, 20), "nodesize": (500, 1000, 2500, 5000, 10000, 20000)},
 }
 SETTINGS: dict[str, dict[str, float]] = {
-    "md": {"min_leaf_exposure": 50.0, "leaf_prior_gamma": 1.0, "min_category_exposure": 1000.0, "cat_smooth": 50.0},
+    "md": {"min_leaf_exposure": 20.0, "leaf_prior_gamma": 1.0, "min_category_exposure": 1000.0, "cat_smooth": 50.0},
     "bi": {"min_leaf_exposure": 250.0, "leaf_prior_gamma": 2.0, "min_category_exposure": 2500.0, "cat_smooth": 100.0},
 }
 GEO_GRANULARITY = "province_region"
@@ -85,13 +85,17 @@ def oob_grid(data: PerilData, n_trees: int, seed: int) -> pd.DataFrame:
     Returns:
         DataFrame recensant la déviance hors sac et le temps de calcul par réglage.
     """
+    pairs = [
+        (mtry, nodesize)
+        for nodesize in GRIDS[data.peril]["nodesize"]
+        for mtry in GRIDS[data.peril]["mtry"]
+    ]
+    template = _rf(data.peril, pairs[0][0], pairs[0][1], n_trees, seed, oob=True)
+    results = template.evaluate_oob_grid(data.prepared, pairs)
     rows = []
-    for nodesize in GRIDS[data.peril]["nodesize"]:
-        for mtry in GRIDS[data.peril]["mtry"]:
-            start = time.time()
-            be = _rf(data.peril, mtry, nodesize, n_trees, seed, oob=True).fit(data.prepared)._backend
-            rows.append({"mtry": mtry, "nodesize": nodesize, "dev_oob": be["oob_mean_deviance"], "temps_s": time.time() - start})
-            print(f"[{data.tag}] mtry={mtry:2d}  nodesize={nodesize:5d}  déviance hors sac={rows[-1]['dev_oob']:.6f}  ({rows[-1]['temps_s']:.0f} s)", flush=True)
+    for (mtry, nodesize), (dev_oob, temps_s) in zip(pairs, results):
+        rows.append({"mtry": mtry, "nodesize": nodesize, "dev_oob": dev_oob, "temps_s": temps_s})
+        print(f"[{data.tag}] mtry={mtry:2d}  nodesize={nodesize:5d}  déviance hors sac={dev_oob:.6f}  ({temps_s:.0f} s)", flush=True)
     return pd.DataFrame(rows)
 
 def select_cv_candidates(grid: pd.DataFrame, top_k: int = N_CONFIRMED) -> pd.DataFrame:
@@ -132,10 +136,14 @@ def select_1se(cv_grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd
     totals = cv_grid[fold_cols].to_numpy(dtype=np.float64) * fold_sizes[None, :]
     min_pos = int(np.argmin(cv_grid["dev_cv"].to_numpy(dtype=np.float64)))
     comps = [paired_fold_comparison(totals[pos], totals[min_pos], min_tolerance=0.0, n_std_errors=1.0) for pos in range(len(cv_grid))]
+    deltas = np.array([c.delta for c in comps], dtype=np.float64)
+    ses = np.array([c.std_error for c in comps], dtype=np.float64)
+    tol = fixed_1se_tolerance(deltas, ses, n_std_errors=1.0)
     out = cv_grid.copy()
-    out["delta_vs_min"] = [c.delta for c in comps]
-    out["se_vs_min"] = [c.std_error for c in comps]
-    out["within_1se"] = [bool(c.delta <= c.tolerance) for c in comps]
+    out["delta_vs_min"] = deltas
+    out["se_vs_min"] = ses
+    out["se_1se_ref"] = tol
+    out["within_1se"] = [bool(d <= tol) for d in deltas]
     eligible = out.index[out["within_1se"]]
     best_idx = min(eligible, key=lambda i: (-int(out.at[i, "nodesize"]), int(out.at[i, "mtry"]), float(out.at[i, "dev_cv"])))
     min_idx = out.index[min_pos]
@@ -263,7 +271,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
           f"(règle 1-ET : mtry={int(best_1se['mtry'])}, nodesize={int(best_1se['nodesize'])}) ; terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-def main() -> None:
+def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | None = None) -> None:
     """Lance l'ajustement de la forêt aléatoire pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -274,10 +282,10 @@ def main() -> None:
     parser.add_argument("--trees", type=int, default=500, help="arbres de la forêt retenue et des validations croisées")
     parser.add_argument("--grid-trees", type=int, default=200, help="arbres du criblage hors sac")
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = load_perils(args.input, args.perils)
+    data = {p: peril_data[p] for p in args.perils} if peril_data is not None else load_perils(args.input, args.perils)
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_rf", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")

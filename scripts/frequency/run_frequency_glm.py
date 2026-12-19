@@ -181,7 +181,7 @@ def _ablation_claim_free(
     assert ev_sans is not None
     rows: list[dict] = []
     for label, cand_spec in variants:
-        ev = evaluator.evaluate(cand_spec)
+        ev = ev_sans if cand_spec == spec_sans else evaluator.evaluate(cand_spec, warm=ev_sans)
         if ev is None:
             continue
         pair = paired_fold_comparison(ev.fold_deviance, ev_sans.fold_deviance, min_tolerance=0.0, n_std_errors=config.n_std_errors)
@@ -281,7 +281,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     return summary
 
 
-def main() -> None:
+def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | None = None) -> None:
     """Exécute la sélection et les diagnostics GLM pour les périls demandés."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -292,10 +292,10 @@ def main() -> None:
     parser.add_argument("--reuse-selection", action="store_true", help="relit glm_<péril>_spec.json au lieu de relancer la sélection")
     parser.add_argument("--skip-oot", action="store_true", help="saute la validation dans le temps")
     parser.add_argument("--no-plots", action="store_true", help="ne trace pas les figures")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = load_perils(args.input, args.perils)
+    data = {p: peril_data[p] for p in args.perils} if peril_data is not None else load_perils(args.input, args.perils)
     summaries = [run_peril(data[peril], args, outdir) for peril in args.perils]
     summary_df = pd.DataFrame(summaries)
     save_table(outdir, "summary_glm", summary_df)

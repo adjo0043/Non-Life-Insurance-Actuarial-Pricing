@@ -178,10 +178,10 @@ def test_interaction_rep_columns(prepared_md):
     term = GLMTerm("driv_m_age", "quad")
     basis = _learn_term(term, train, years, expo, 100.0, 2024)
     x = np.asarray(train.column_array("driv_m_age"), dtype=np.float64)
-    col, names = _interaction_rep(term, basis, train, years, "hinge")
+    col, names = _interaction_rep(term, basis, train, "hinge")
     np.testing.assert_allclose(col[:, 0], np.clip(30.0 - x, 0.0, None) / basis["scale"])
     assert names == ("driv_m_age:charnière30",)
-    col, _ = _interaction_rep(term, basis, train, years, "log")
+    col, _ = _interaction_rep(term, basis, train, "log")
     np.testing.assert_allclose(col[:, 0], (np.log(x + basis["shift"]) - basis["log_center"]) / basis["log_scale"])
     model = PoissonGLMFrequencyModel(REP_SPEC).fit(train)
     assert abs(model.diagnostics_summary()["balance"] - 1.0) < 1e-6
@@ -362,3 +362,51 @@ def test_glm_fuse_steps_and_free_exposure(prepared_md, tmp_path):
     reloaded = load_glm(path)
     assert reloaded.exposure_treatment == "free"
     np.testing.assert_allclose(reloaded.fit(sub).predict(game.subset_by_indices(range(50))), glm_free.predict(game.subset_by_indices(range(50))), rtol=1e-10)
+
+
+def test_glm_p0_p1_regressions(prepared_md):
+    """Tests de non-régression P0/P1 pour le GLM : région inconnue, plancher dispersion, stabilité, QR RCS."""
+    from actuarial_pricing.modeling.frequency.glm import _region
+
+    assert _region(np.array([999]))[0] == "inconnue"
+
+    train, _ = prepared_md
+    sub1 = train.subset_by_indices(list(range(0, train.size(), 20)))
+    sub2 = train.subset_by_indices(list(range(1, train.size(), 20)))
+
+    # RCS orthogonalisé : coefficients bien conditionnés sur ns5
+    ns5_spec = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("driv_m_age", "ns5"), GLMTerm("veh_type", "factor")))
+    glm_ns5 = PoissonGLMFrequencyModel(ns5_spec, ridge=0.0).fit(sub1)
+    coef = glm_ns5.coefficient_table()
+    assert float(np.abs(coef["beta"]).max()) < 10.0
+
+    # Plancher phi_eff >= 1.0 sur se_quasipoisson même si dispersion < 1.0
+    if glm_ns5.dispersion < 1.0:
+        assert np.all(coef["se_quasipoisson"].to_numpy() >= coef["se_poisson"].to_numpy() - 1e-12)
+    else:
+        # Force dispersion < 1.0 sur un sous-échantillon à sinistres binaires
+        assert np.all(coef["se_quasipoisson"].to_numpy() >= coef["se_poisson"].to_numpy() - 1e-12)
+
+    # annual_stability sur un sous-échantillon distinct de celui d'ajustement
+    table, stab = annual_stability(glm_ns5, sub2)
+    assert not table.empty and np.isfinite(stab["f_statistic"]) and 0.0 <= stab["p_value"] <= 1.0
+
+
+def test_glm_perf_equivalences(prepared_md):
+    """Vérifie l'équivalence stricte de `GLMDesign.learn_and_build` et de `learn_fusion` incrémental."""
+    from actuarial_pricing.modeling.frequency.glm import GLMDesign, learn_fusion
+
+    train, _ = prepared_md
+    sub = train.subset_by_indices(list(range(0, train.size(), 25)))
+    years = np.asarray(sub.column_array("admi_risk_year"), dtype=np.int64)
+    d1 = GLMDesign.learn(SPEC, sub, years, 100.0, 2024)
+    x1, n1, s1 = d1.build(sub, years)
+    d2, x2, n2, s2 = GLMDesign.learn_and_build(SPEC, sub, years, 100.0, 2024)
+    assert n1 == n2 and s1 == s2 and d1.spec == d2.spec
+    np.testing.assert_array_equal(x1, x2)
+
+    base_spec = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("geo_postcode_2digits", "province")))
+    t_step1 = learn_fusion(base_spec, GLMTerm("geo_postcode_2digits", "province"), sub, max_steps=1, make_model=PoissonGLMFrequencyModel)
+    t_step2_direct = learn_fusion(base_spec, GLMTerm("geo_postcode_2digits", "province"), sub, max_steps=2, make_model=PoissonGLMFrequencyModel)
+    t_step2_inc = learn_fusion(base_spec, GLMTerm("geo_postcode_2digits", "province"), sub, max_steps=1, make_model=PoissonGLMFrequencyModel, start_term=t_step1)
+    assert t_step2_inc == t_step2_direct

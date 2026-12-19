@@ -29,7 +29,7 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached_oof_cv, resolve_oof_cache_dir, save_cached_oof_cv  # noqa: E402
-from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report, paired_fold_comparison  # noqa: E402
+from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report, fixed_1se_tolerance, paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     CV_SEED,
     ML_FEATURES,
@@ -51,9 +51,9 @@ from _common import (  # noqa: E402
 # BI étant beaucoup moins sinistré que MD, sa grille impose des feuilles plus grandes, une pénalité plus forte et moins d'arbres.
 GRIDS: dict[str, dict[str, Any]] = {
     "md": {"depth": (1, 2, 3), "min_leaf": 1000, "min_hessian": 5.0, "reg_lambda": 10.0, "min_category_exposure": 1000.0,
-           "colsample": 0.75, "trees": (0, *range(50, 1501, 50))},
+           "colsample": 0.75, "trees": (0, *range(50, 2001, 50))},
     "bi": {"depth": (1, 2, 3), "min_leaf": 1500, "min_hessian": 1.5, "reg_lambda": 20.0, "min_category_exposure": 2500.0,
-           "colsample": 1.0, "trees": (0, *range(50, 1001, 50))},
+           "colsample": 1.0, "trees": (0, *range(50, 1501, 50))},
 }
 LEARNING_RATE = 0.01
 BAG_FRACTION = 0.5
@@ -97,7 +97,17 @@ def boosted_glm(glm: PoissonGLMFrequencyModel, peril: str, depth: int, n_trees: 
         random_state=seed, n_jobs=threads, include_risk_year=True, backend=backend,
     )
 
-def _evaluate_trajectory(depth: int, glm: PoissonGLMFrequencyModel, data: PerilData, cache_dir: Path, opt: RunOptions) -> list[dict]:
+def _evaluate_trajectory(
+    depth: int,
+    glm: PoissonGLMFrequencyModel,
+    data: PerilData,
+    cache_dir: Path,
+    opt: RunOptions,
+    *,
+    glm_folds: list[PoissonGLMFrequencyModel] | None = None,
+    glm_va_preds: list[np.ndarray] | None = None,
+    lgb_contexts: list[dict[str, Any]] | None = None,
+) -> list[dict]:
     """Évalue en validation croisée 5 plis toute la trajectoire d'arbres pour une profondeur donnée."""
     start = time.time()
     trees = tuple(GRIDS[opt.peril]["trees"])
@@ -115,14 +125,28 @@ def _evaluate_trajectory(depth: int, glm: PoissonGLMFrequencyModel, data: PerilD
         fids = np.full(data.train.size(), -1, dtype=np.int64)
         scores: dict[int, list[float]] = {t: [] for t in trees}
         for k, (tr_f, va_f, va_idx) in enumerate(data.folds):
-            # Réestimation du GLM sur les seules polices d'apprentissage du pli pour éviter toute fuite.
-            ckpts = make(max(trees)).fit_tree_checkpoints(tr_f, trees)
-            preds = BoostedGLMFrequencyModel.predict_checkpoints(ckpts, va_f)
+            # Réestimation du GLM sur les seules polices d'apprentissage du pli (partagée entre profondeurs).
+            if glm_folds is not None:
+                ctx = None if lgb_contexts is None else lgb_contexts[k]
+                ckpts = make(max(trees))._fit_tree_checkpoints_with_glm(tr_f, trees, glm_folds[k], lgb_ctx=ctx)
+                if ctx is not None:
+                    from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel
+
+                    boosted_only = {t: m._booster for t, m in ckpts.items() if m._booster is not None}
+                    preds = GBMFrequencyModel._predict_checkpoints_encoded(boosted_only, ctx["x_va"], ctx["offset_va"]) if boosted_only else {}
+                    if 0 in ckpts:
+                        preds[0] = glm_va_preds[k] if glm_va_preds is not None else glm_folds[k].predict(va_f)
+                else:
+                    preds = BoostedGLMFrequencyModel.predict_checkpoints(ckpts, va_f)
+            else:
+                ckpts = make(max(trees)).fit_tree_checkpoints(tr_f, trees)
+                preds = BoostedGLMFrequencyModel.predict_checkpoints(ckpts, va_f)
             y_va = np.asarray(va_f.column_array("claim_number"), dtype=np.float64)
             fids[np.asarray(va_idx)] = k
             for t in trees:
                 oofs[t][np.asarray(va_idx)] = preds[t]
                 scores[t].append(float(_poisson_deviance(y_va, preds[t])))
+            print(f"[{data.tag}] ID={depth}  pli {k + 1}/{len(data.folds)} terminé ({time.time() - start:.0f} s)", flush=True)
         fold_weights = [len(va_idx) for _, _, va_idx in data.folds]
         for t in trees:
             report = build_cv_report(scores[t], fold_weights=fold_weights)
@@ -158,10 +182,14 @@ def select_1se(grid: pd.DataFrame, data: PerilData) -> tuple[pd.DataFrame, pd.Se
     totals = grid[fold_cols].to_numpy(dtype=np.float64) * fold_sizes[None, :]
     min_pos = int(np.argmin(grid["dev_cv"].to_numpy(dtype=np.float64)))
     comps = [paired_fold_comparison(totals[pos], totals[min_pos], min_tolerance=0.0, n_std_errors=1.0) for pos in range(len(grid))]
+    deltas = np.array([c.delta for c in comps], dtype=np.float64)
+    ses = np.array([c.std_error for c in comps], dtype=np.float64)
+    tol = fixed_1se_tolerance(deltas, ses, n_std_errors=1.0)
     out = grid.copy()
-    out["delta_vs_min"] = [c.delta for c in comps]
-    out["se_vs_min"] = [c.std_error for c in comps]
-    out["within_1se"] = [bool(c.delta <= c.tolerance) for c in comps]
+    out["delta_vs_min"] = deltas
+    out["se_vs_min"] = ses
+    out["se_1se_ref"] = tol
+    out["within_1se"] = [bool(d <= tol) for d in deltas]
     eligible = out.index[out["within_1se"]]
     best_idx = min(eligible, key=lambda i: (int(out.at[i, "n_trees"]) > 0, int(out.at[i, "interaction_depth"]),
                                             int(out.at[i, "n_trees"]), float(out.at[i, "dev_cv"])))
@@ -185,7 +213,50 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     cache_dir = resolve_oof_cache_dir(outdir)
     glm = selected_glm(peril, outputs_root(outdir))
     opt = RunOptions(peril, args.seed, args.backend, args.threads)
-    results = Parallel(n_jobs=args.jobs)(delayed(_evaluate_trajectory)(d, glm, data, cache_dir, opt) for d in GRIDS[peril]["depth"])
+    depths = tuple(GRIDS[peril]["depth"])
+    trees = tuple(GRIDS[peril]["trees"])
+    key = cache_key(MODEL_KEY, peril)
+    needs_fit = any(
+        load_cached_oof_cv(
+            cache_dir,
+            key,
+            build_cv_signature(data.train, boosted_glm(glm, peril, d, t, seed=opt.seed, backend=opt.backend, threads=opt.threads),
+                               _transformers(), n_splits=N_SPLITS, random_state=CV_SEED, ignore_hyperparams=IGNORED_HYPERPARAMS),
+            expected_size=data.train.size(),
+            require_oof=True,
+        )
+        is None
+        for d in depths
+        for t in trees
+    )
+    n_workers = max(1, min(args.jobs, len(depths)))
+    glm_folds: list[PoissonGLMFrequencyModel] | None = None
+    glm_va_preds: list[np.ndarray] | None = None
+    lgb_contexts: list[dict[str, Any]] | None = None
+    if needs_fit:
+        print(
+            f"[{data.tag}] GLM boosté (backend={args.backend}, profondeurs={depths}, T_max={max(trees)}, "
+            f"workers={n_workers}, threads/worker={opt.threads}) : préparation des {len(data.folds)} plis...",
+            flush=True,
+        )
+        glm_folds = [glm.fit(tr_f) for tr_f, _, _ in data.folds]
+        glm_va_preds = [g_f.predict(va_f) for g_f, (_, va_f, _) in zip(glm_folds, data.folds)]
+        if args.backend == "lightgbm":
+            template_bm = boosted_glm(glm, peril, depths[0], max(trees), seed=opt.seed, backend=opt.backend, threads=opt.threads)
+            lgb_contexts = [
+                template_bm._booster_model(g_f, max(trees))._prepare_lgb_fold_context(tr_f, va_f)
+                for g_f, (tr_f, va_f, _) in zip(glm_folds, data.folds)
+            ]
+    if args.backend == "lightgbm":
+        results = Parallel(n_jobs=n_workers, prefer="threads")(
+            delayed(_evaluate_trajectory)(d, glm, data, cache_dir, opt, glm_folds=glm_folds, glm_va_preds=glm_va_preds, lgb_contexts=lgb_contexts)
+            for d in depths
+        )
+    else:
+        results = Parallel(n_jobs=n_workers)(
+            delayed(_evaluate_trajectory)(d, glm, data, cache_dir, opt, glm_folds=glm_folds, glm_va_preds=glm_va_preds)
+            for d in depths
+        )
     grid = pd.DataFrame([r for rows in results for r in rows])
     # Avec 0 arbre, toutes les profondeurs donnent le même GLM : une seule ligne est gardée.
     min_depth = min(GRIDS[peril]["depth"])
@@ -238,7 +309,7 @@ def _default_backend() -> str:
     """Retourne `lightgbm` s'il est disponible, sinon `sklearn`."""
     return "lightgbm" if importlib.util.find_spec("lightgbm") is not None else "sklearn"
 
-def main() -> None:
+def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | None = None) -> None:
     """Lance l'ajustement du GLM boosté pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -250,12 +321,14 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=3, help="profondeurs évaluées en parallèle")
     parser.add_argument("--threads", type=int, default=None, help="fils d'exécution par modèle lightgbm (défaut : cœurs / jobs)")
     parser.add_argument("--backend", choices=("sklearn", "lightgbm"), default=_default_backend(), help="moteur d'entraînement")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.threads is None:
-        args.threads = max(1, (os.cpu_count() or 1) // max(1, args.jobs))
+        max_depths = max(len(GRIDS[p]["depth"]) for p in args.perils)
+        eff_jobs = max(1, min(args.jobs, max_depths))
+        args.threads = max(1, (os.cpu_count() or 1) // eff_jobs)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = load_perils(args.input, args.perils)
+    data = {p: peril_data[p] for p in args.perils} if peril_data is not None else load_perils(args.input, args.perils)
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_boosted_glm", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")

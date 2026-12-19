@@ -181,3 +181,49 @@ def test_gam_free_exposure_mode(prepared_md):
     assert LOG_EXPOSURE_TERM in set(coef["column"])
     pred = gam.predict(game.subset_by_indices(range(100)))
     assert np.all(np.isfinite(pred)) and np.all(pred > 0.0)
+
+
+def test_gam_p1_regressions(prepared_md):
+    """Tests de non-régression P1-1 pour le GAM : nœuds uniformes, continuité C1, HC0, ubre_scaled."""
+    train, _ = prepared_md
+    sub = _random_subset(train, size=15_000)
+
+    default = PoissonGAMFrequencyModel(SPEC)
+    assert default.hyperparameters["knots"] == "uniform"
+
+    fitted = default.fit(sub)
+    sm = next(s for s in fitted._smooths if s["variable"] == "driv_m_age")
+    u0 = float(sm["u_min"])
+    eps = 1e-4
+    pts = np.array([u0 - eps, u0, u0 + eps])
+    log_rel = np.log(fitted.smooth_effect("driv_m_age", pts)["relativity"].to_numpy())
+    slope_left = (log_rel[1] - log_rel[0]) / eps
+    slope_right = (log_rel[2] - log_rel[1]) / eps
+    assert slope_left == pytest.approx(slope_right, rel=1e-2, abs=1e-4)
+
+    coef = fitted.coefficient_table()
+    assert {"se_robust", "p_robust"} <= set(coef.columns)
+    assert np.all(np.isfinite(coef["se_robust"])) and np.all(np.isfinite(coef["p_robust"]))
+
+    eff_r = fitted.smooth_effect("driv_m_age", [25.0, 45.0, 65.0], robust=True)
+    assert np.all(np.isfinite(eff_r["ci_low"])) and np.all(np.isfinite(eff_r["ci_high"]))
+
+    scaled = PoissonGAMFrequencyModel(SPEC, criterion="ubre_scaled").fit(sub)
+    assert scaled.diagnostics_summary()["converged"]
+
+
+def test_gam_woodbury_and_bspline_unique_equivalence(prepared_md):
+    """Vérifie l'équivalence exacte de `_bspline_basis` (valeurs uniques) et de Woodbury dans `_select_lambdas`."""
+    from actuarial_pricing.modeling.frequency.gam import _bspline_basis, _select_lambdas, _spline_knots
+
+    rng = np.random.default_rng(7)
+    x_rep = np.repeat(np.linspace(18.0, 80.0, 40), 25)
+    knots = _spline_knots(x_rep, np.ones_like(x_rep), 20.0, 75.0, 10, 3, "uniform")
+    b_fast = _bspline_basis(x_rep, knots, 3, 20.0, 75.0)
+    b_small = _bspline_basis(x_rep[:40], knots, 3, 20.0, 75.0)
+    np.testing.assert_array_equal(b_fast[:40], b_small)
+
+    train, _ = prepared_md
+    sub = _random_subset(train, size=10_000)
+    gam_ti = PoissonGAMFrequencyModel(SPEC, interaction_smooths=True).fit(sub)
+    assert gam_ti.diagnostics_summary()["converged"] and abs(gam_ti.diagnostics_summary()["balance"] - 1.0) < 1e-6

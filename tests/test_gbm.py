@@ -145,8 +145,8 @@ def test_hyperparameter_contract_and_immutability(md_split):
     fitted = model.fit(md_split[0])
     assert not model.is_fitted and fitted.is_fitted and fitted._rep_ok()
     assert model.hyperparameters["monotone_constraints"] is None
-    assert model.hyperparameters["max_cat_to_onehot"] == 12
-    assert fitted._lgb_params(fitted._backend, 0)["max_cat_to_onehot"] == 12
+    assert model.hyperparameters["max_cat_to_onehot"] == 4
+    assert fitted._lgb_params(fitted._backend, 0)["max_cat_to_onehot"] == 4
 
 def test_select_1se_prefers_parsimony():
     """Vérifie que la règle à une erreur-type privilégie la profondeur la plus faible puis le moins d'arbres."""
@@ -266,3 +266,67 @@ def test_gbm_partial_dependence_with_base_model(md_split):
     assert float(pdp_resp["annual_frequency"].mean()) < 0.25
     assert float(pdp_link["link_score"].mean()) < -1.0
     assert set(pdp_reg["value"]) == {"Bruxelles", "Flandre", "Wallonie"} and float(pdp_reg["annual_frequency"].mean()) < 0.25
+
+
+def test_gbm_p0_p1_regressions(md_split):
+    """Tests de non-régression P0/P1 pour GBM et BoostedGLM."""
+    import math
+    from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel
+    from actuarial_pricing.modeling.frequency.gbm import _LGB_MAX_DELTA_STEP
+    from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel
+
+    train, valid = md_split
+    sub = train.subset_by_indices(np.sort(np.random.default_rng(1).choice(train.size(), size=4000, replace=False)))
+    spec = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("driv_m_age", "lin"), GLMTerm("geo_postcode_2digits", "region")))
+
+    # BoostedGLM rejette exposure_treatment='free'
+    with pytest.raises(ValueError):
+        BoostedGLMFrequencyModel(PoissonGLMFrequencyModel(spec, exposure_treatment="free"), ML_FEATURES, n_estimators=5, backend="sklearn")
+
+    # BoostedGLM avec validation_fraction ajuste le GLM sur ~held uniquement
+    b_hold = BoostedGLMFrequencyModel(
+        PoissonGLMFrequencyModel(spec), ML_FEATURES, n_estimators=20, learning_rate=0.05,
+        interaction_depth=2, min_child_samples=100, validation_fraction=0.2, n_iter_no_change=5,
+        random_state=11, n_jobs=1, backend="sklearn",
+    ).fit(sub)
+    glm_full = PoissonGLMFrequencyModel(spec).fit(sub)
+    assert not np.allclose(b_hold.glm.predict(sub), glm_full.predict(sub))
+    preds_hold = b_hold.predict(sub)
+    assert np.all(np.isfinite(preds_hold)) and np.all(preds_hold > 0.0)
+
+    # Sous max_cat_to_onehot=4 par défaut, cat_smooth / cat_l2 agissent sur les catégorielles à > 4 modalités
+    m_low = _gbm("lightgbm", n_estimators=20, min_child_samples=50, min_category_exposure=20.0, cat_smooth=1.0, cat_l2=1.0).fit(sub)
+    m_high = _gbm("lightgbm", n_estimators=20, min_child_samples=50, min_category_exposure=20.0, cat_smooth=500.0, cat_l2=500.0).fit(sub)
+    assert not np.allclose(m_low.predict(valid.subset_by_indices(np.arange(500))), m_high.predict(valid.subset_by_indices(np.arange(500))))
+
+    # Compensation max_delta_step dans _lgb_params
+    p = m_low._lgb_params(m_low._backend, 0)
+    assert p["learning_rate"] == pytest.approx(m_low.hyperparameters["learning_rate"] * math.exp(_LGB_MAX_DELTA_STEP))
+
+    # PDP sur geo_postcode_2digits en mode raw avec modalités rares (_RARE_OR_UNSEEN_) et base_model
+    m_raw = _gbm("sklearn", n_estimators=10, min_child_samples=100, geo_granularity="raw", min_category_exposure=200.0, base_model=glm_full).fit(sub)
+    pdp_pc = m_raw.partial_dependence(sub, "geo_postcode_2digits", max_rows=500)
+    assert not pdp_pc.empty and np.all(np.isfinite(pdp_pc["annual_frequency"]))
+
+    # Équivalence bit-exacte du contexte LightGBM partagé par pli (GBM et BoostedGLM)
+    va_sub = valid.subset_by_indices(np.arange(1000))
+    m_lgb = _gbm("lightgbm", n_estimators=20, min_child_samples=100, n_jobs=1)
+    ctx = m_lgb._prepare_lgb_fold_context(sub, va_sub)
+    ck_ref = m_lgb.fit_tree_checkpoints(sub, [10, 20])
+    ck_ctx = m_lgb._fit_tree_checkpoints_with_lgb_context(sub, [10, 20], ctx)
+    p_ref = GBMFrequencyModel.predict_checkpoints(ck_ref, va_sub)
+    p_ctx = GBMFrequencyModel._predict_checkpoints_encoded(ck_ctx, ctx["x_va"], ctx["offset_va"])
+    for t in (10, 20):
+        np.testing.assert_allclose(p_ctx[t], p_ref[t], rtol=1e-12, atol=1e-14)
+
+    b_lgb = BoostedGLMFrequencyModel(
+        PoissonGLMFrequencyModel(spec), ML_FEATURES, n_estimators=20, learning_rate=0.05,
+        interaction_depth=2, min_child_samples=100, random_state=7, n_jobs=1, backend="lightgbm",
+    )
+    ck_b_ref = b_lgb.fit_tree_checkpoints(sub, [0, 10, 20])
+    b_ctx = b_lgb._booster_model(glm_full, 20)._prepare_lgb_fold_context(sub, va_sub)
+    ck_b_ctx = b_lgb._fit_tree_checkpoints_with_glm(sub, [0, 10, 20], glm_full, lgb_ctx=b_ctx)
+    pb_ref = BoostedGLMFrequencyModel.predict_checkpoints(ck_b_ref, va_sub)
+    pb_ctx = BoostedGLMFrequencyModel.predict_checkpoints(ck_b_ctx, va_sub)
+    for t in (0, 10, 20):
+        np.testing.assert_allclose(pb_ctx[t], pb_ref[t], rtol=1e-12, atol=1e-14)

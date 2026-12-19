@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Optional
 
 import numpy as np
+import pandas as pd
 
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import ModelingPhase
@@ -294,7 +296,11 @@ def _province(prefix: np.ndarray) -> np.ndarray:
 def _region(prefix: np.ndarray) -> np.ndarray:
     """Associe chaque préfixe postal à deux chiffres à sa région belge."""
     prov = _province(prefix)
-    return np.where(prov == "Bruxelles", "Bruxelles", np.where(np.isin(prov, list(_WALLONIA)), "Wallonie", "Flandre")).astype(object)
+    return np.where(
+        prov == "Bruxelles",
+        "Bruxelles",
+        np.where(np.isin(prov, list(_WALLONIA)), "Wallonie", np.where(prov == "inconnue", "inconnue", "Flandre")),
+    ).astype(object)
 
 
 def active_mask(variable: str, ds: PolicyDataset) -> np.ndarray:
@@ -306,24 +312,36 @@ def active_mask(variable: str, ds: PolicyDataset) -> np.ndarray:
     return np.ones(ds.size(), dtype=bool)
 
 
-def _labels(term: GLMTerm, ds: PolicyDataset, years: np.ndarray) -> np.ndarray:
-    """Extrait les modalités brutes avant fusion d'un terme codé en facteur."""
+def _factor_codes(term: GLMTerm, ds: PolicyDataset, years: np.ndarray) -> tuple[list[str], np.ndarray]:
+    """Renvoie `(modalites_uniques, indices)` sans allouer un tableau de chaînes de longueur `n`."""
+    n = ds.size()
+    if n == 0:
+        return [], np.empty(0, dtype=np.int64)
     kind = _kind(term.variable)
     if kind == "year":
-        return np.asarray(years, dtype=np.int64).astype(str).astype(object)
+        uniq, inv = np.unique(np.asarray(years, dtype=np.int64), return_inverse=True)
+        return [str(int(v)) for v in uniq.tolist()], inv.reshape(-1)
     if kind == "geo":
         pc = np.asarray(ds.column_array(term.variable), dtype=np.int64)
+        uniq, inv = np.unique(pc, return_inverse=True)
         if term.form == "region":
-            return _region(pc)
-        return _province(pc) if term.form == "province" else pc.astype(str).astype(object)
+            u_labels = [str(v) for v in _region(uniq).tolist()]
+        elif term.form == "province":
+            u_labels = [str(v) for v in _province(uniq).tolist()]
+        else:
+            u_labels = [str(int(v)) for v in uniq.tolist()]
+        return u_labels, inv.reshape(-1)
     raw = ds.column_array(term.variable)
-    if raw.dtype.kind in "US" or raw.dtype == object:
-        return np.asarray(raw, dtype=object)
+    if raw.dtype.kind in "US":
+        inv, uniq = pd.factorize(raw, sort=False)
+        return [str(v) for v in uniq.tolist()], np.asarray(inv, dtype=np.int64)
+    if raw.dtype == object:
+        uniq, inv = np.unique(np.asarray(raw, dtype=str), return_inverse=True)
+        return [str(v) for v in uniq.tolist()], inv.reshape(-1)
     x = np.asarray(raw, dtype=np.float64)
-    out = np.full(x.shape, _MISSING, dtype=object)
-    ok = np.isfinite(x)
-    out[ok] = np.round(x[ok]).astype(np.int64).astype(str)
-    return out
+    uniq, inv = np.unique(x, return_inverse=True)
+    u_labels = [_MISSING if not math.isfinite(float(v)) else str(int(np.round(float(v)))) for v in uniq.tolist()]
+    return u_labels, inv.reshape(-1)
 
 
 def numeric_values(variable: str, ds: PolicyDataset) -> np.ndarray:
@@ -335,35 +353,51 @@ def _rcs(z: np.ndarray, knots: np.ndarray) -> np.ndarray:
     """Construit la base d'une spline cubique naturelle incluant la pente linéaire."""
     t_last, t_prev, t_first = knots[-1], knots[-2], knots[0]
     scale = (t_last - t_first) ** 2
+    d = t_last - t_prev
+    c_prev = np.clip(z - t_prev, 0.0, None) ** 3 / d
+    c_last = np.clip(z - t_last, 0.0, None) ** 3 / d
     cols = [z] + [
-        (
-            np.clip(z - tj, 0.0, None) ** 3
-            - np.clip(z - t_prev, 0.0, None) ** 3 * (t_last - tj) / (t_last - t_prev)
-            + np.clip(z - t_last, 0.0, None) ** 3 * (t_prev - tj) / (t_last - t_prev)
-        ) / scale
+        (np.clip(z - tj, 0.0, None) ** 3 - c_prev * (t_last - tj) + c_last * (t_prev - tj)) / scale
         for tj in knots[:-2]
     ]
     return np.column_stack(cols)
 
 
-def _learn_term(term: GLMTerm, ds: PolicyDataset, years: np.ndarray, exposure: np.ndarray, min_level_exposure: float, reference_year: int) -> dict[str, Any]:
+def _learn_term(
+    term: GLMTerm,
+    ds: PolicyDataset,
+    years: np.ndarray,
+    exposure: np.ndarray,
+    min_level_exposure: float,
+    reference_year: int,
+    *,
+    factor_cache: Optional[dict[str, tuple[list[str], np.ndarray]]] = None,
+) -> dict[str, Any]:
     """Apprend les paramètres de codage d'un terme sur l'échantillon d'ajustement."""
     if _is_factor(term):
         gmap = term.group_map()
-        groups = np.array([gmap.get(str(lab), str(lab)) for lab in _labels(term, ds, years)], dtype=object)
-        names, inverse = np.unique(groups.astype(str), return_inverse=True)
-        expo = np.bincount(inverse, weights=exposure, minlength=names.size)
+        u_labels, inv = _factor_codes(term, ds, years)
+        if factor_cache is not None:
+            factor_cache[term.variable] = (u_labels, inv)
+        u_groups = [gmap.get(lab, lab) for lab in u_labels]
+        names_sorted = sorted(set(u_groups))
+        grp_pos = {g: i for i, g in enumerate(names_sorted)}
+        u_to_grp = np.array([grp_pos[g] for g in u_groups], dtype=np.int64)
+        grp_inv = u_to_grp[inv]
+        expo = np.bincount(grp_inv, weights=exposure, minlength=len(names_sorted))
         if _kind(term.variable) == "year":
-            present = [str(n) for n in names]
-            reference = str(reference_year) if str(reference_year) in present else max(present, key=int)
-            kept = [n for n in present if n != reference]
+            reference = str(reference_year) if str(reference_year) in names_sorted else max(names_sorted, key=int)
+            kept = [n for n in names_sorted if n != reference]
+            if not kept and len(names_sorted) == 1:
+                return {"kind": "factor", "groups": gmap, "reference": reference, "levels": (),
+                        "exposure": {n: float(e) for n, e in zip(names_sorted, expo)}}
         else:
-            reference = str(names[np.argmax(expo)])
-            kept = [str(n) for n, e in zip(names, expo) if str(n) != reference and e >= min_level_exposure]
+            reference = names_sorted[int(np.argmax(expo))]
+            kept = [n for n, e in zip(names_sorted, expo) if n != reference and e >= min_level_exposure]
         if not kept:
             raise _FormUnavailable(f"{term.label}: a single level after pooling")
         return {"kind": "factor", "groups": gmap, "reference": reference, "levels": tuple(kept),
-                "exposure": {str(n): float(e) for n, e in zip(names, expo)}}
+                "exposure": {n: float(e) for n, e in zip(names_sorted, expo)}}
     x = numeric_values(term.variable, ds)
     xa = x[active_mask(term.variable, ds) & np.isfinite(x)]
     if xa.size == 0 or float(np.max(xa)) <= float(np.min(xa)):
@@ -372,13 +406,24 @@ def _learn_term(term: GLMTerm, ds: PolicyDataset, years: np.ndarray, exposure: n
     shift = 0.0 if float(np.min(xa)) > 0.0 else 1.0 - float(np.min(xa))
     log_center, log_scale = float(np.log(center + shift)), float(np.std(np.log(xa + shift))) or 1.0
     knots = None
+    rcs_transform = None
     if term.form in _KNOT_PROBS:
-        knots = np.quantile((xa - center) / scale, _KNOT_PROBS[term.form])
+        za = (xa - center) / scale
+        knots = np.quantile(za, _KNOT_PROBS[term.form])
         if np.unique(np.round(knots, 10)).size < knots.size:
             raise _FormUnavailable(f"{term.label}: tied knots")
+        raw_rcs = _rcs(za, knots)
+        raw_origin = _rcs(np.array([0.0]), knots)[0]
+        centered_rcs = raw_rcs - raw_origin
+        _, r_mat = np.linalg.qr(centered_rcs, mode="reduced")
+        if r_mat.shape[0] == r_mat.shape[1] and float(np.min(np.abs(np.diag(r_mat)))) > 1e-10:
+            inv_r = np.linalg.inv(r_mat) * math.sqrt(float(za.size))
+            signs = np.where(np.diag(inv_r) < 0.0, -1.0, 1.0)
+            rcs_transform = inv_r * signs[None, :]
+            rcs_transform.flags.writeable = False
     basis: dict[str, Any] = {
         "kind": "continuous", "form": term.form, "center": center, "scale": scale, "shift": shift,
-        "log_center": log_center, "log_scale": log_scale, "knots": knots,
+        "log_center": log_center, "log_scale": log_scale, "knots": knots, "rcs_transform": rcs_transform,
         "x_min": float(np.min(xa)), "x_max": float(np.max(xa)),
     }
     basis["origin"] = _continuous_columns(basis, np.array([center]))[0]
@@ -395,15 +440,27 @@ def _continuous_columns(basis: Mapping[str, Any], x: np.ndarray) -> np.ndarray:
         return ((np.log(np.clip(x + basis["shift"], 1e-12, None)) - basis["log_center"]) / basis["log_scale"])[:, None]
     if form == "quad":
         return np.column_stack([z, z * z])
-    return _rcs(z, basis["knots"])
+    raw = _rcs(z, basis["knots"])
+    tmat = basis.get("rcs_transform")
+    return raw if tmat is None else raw @ tmat
 
 
-def _term_block(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...]]:
+def _term_block(
+    term: GLMTerm,
+    basis: Mapping[str, Any],
+    ds: PolicyDataset,
+    years: np.ndarray,
+    *,
+    factor_cache: Optional[Mapping[str, tuple[list[str], np.ndarray]]] = None,
+) -> tuple[np.ndarray, tuple[str, ...]]:
     """Construit les colonnes et les noms d'un effet principal selon son codage appris."""
     if basis["kind"] == "factor":
         gmap = basis["groups"]
         pos = {lev: i + 1 for i, lev in enumerate(basis["levels"])}
-        codes = np.array([pos.get(gmap.get(str(lab), str(lab)), 0) for lab in _labels(term, ds, years)], dtype=np.int64)
+        cached = None if factor_cache is None else factor_cache.get(term.variable)
+        u_labels, inv = _factor_codes(term, ds, years) if cached is None else cached
+        u_codes = np.array([pos.get(gmap.get(lab, lab), 0) for lab in u_labels], dtype=np.int64)
+        codes = u_codes[inv] if u_codes.size else np.empty(0, dtype=np.int64)
         mat = np.zeros((codes.size, len(basis["levels"])))
         hit = codes > 0
         mat[np.flatnonzero(hit), codes[hit] - 1] = 1.0
@@ -415,10 +472,8 @@ def _term_block(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, year
     return mat, tuple(f"{term.variable}:{basis['form']}{s}" for s in suffix)
 
 
-def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, years: np.ndarray, rep: str = "slope") -> tuple[np.ndarray, tuple[str, ...]]:
-    """Construit la représentation d'un terme pour une interaction d'ordre deux."""
-    if basis["kind"] == "factor":
-        return _term_block(term, basis, ds, years)
+def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset, rep: str = "slope") -> tuple[np.ndarray, tuple[str, ...]]:
+    """Construit la représentation d'un terme continu pour une interaction d'ordre deux."""
     x = numeric_values(term.variable, ds)
     active = active_mask(term.variable, ds) & np.isfinite(x)
     xv = np.where(active, x, basis["center"])
@@ -438,6 +493,8 @@ def _interaction_rep(term: GLMTerm, basis: Mapping[str, Any], ds: PolicyDataset,
 def _interaction_block(a: tuple[np.ndarray, tuple[str, ...]], b: tuple[np.ndarray, tuple[str, ...]]) -> tuple[np.ndarray, tuple[str, ...]]:
     """Calcule les produits deux à deux des colonnes de deux termes."""
     (ma, na), (mb, nb) = a, b
+    if ma.shape[1] == 0 or mb.shape[1] == 0:
+        return np.zeros((ma.shape[0], 0), dtype=np.float64), ()
     return np.column_stack([ma[:, i] * mb[:, j] for i in range(ma.shape[1]) for j in range(mb.shape[1])]), tuple(f"{x} x {y}" for x in na for y in nb)
 
 
@@ -455,24 +512,54 @@ class GLMDesign:
         bases = {t.variable: MappingProxyType(_learn_term(t, ds, years, exposure, min_level_exposure, reference_year)) for t in spec.terms}
         return cls(spec, MappingProxyType(bases))
 
-    def build(self, ds: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
+    @classmethod
+    def learn_and_build(
+        cls,
+        spec: GLMSpec,
+        ds: PolicyDataset,
+        years: np.ndarray,
+        min_level_exposure: float,
+        reference_year: int,
+    ) -> tuple[GLMDesign, np.ndarray, tuple[str, ...], dict[str, slice]]:
+        """Apprend les bases et construit la matrice de design en réutilisant les codes facteurs."""
+        exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
+        fcache: dict[str, tuple[list[str], np.ndarray]] = {}
+        bases = {
+            t.variable: MappingProxyType(_learn_term(t, ds, years, exposure, min_level_exposure, reference_year, factor_cache=fcache))
+            for t in spec.terms
+        }
+        design = cls(spec, MappingProxyType(bases))
+        x, names, slices = design._build_with_cache(ds, years, fcache)
+        return design, x, names, slices
+
+    def _build_with_cache(
+        self,
+        ds: PolicyDataset,
+        years: np.ndarray,
+        factor_cache: Optional[Mapping[str, tuple[list[str], np.ndarray]]] = None,
+    ) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
         """Construit la matrice de design avec la constante en première colonne."""
         blocks, names, slices = [np.ones((ds.size(), 1))], ["(constante)"], {}
+        main_blocks: dict[str, tuple[np.ndarray, tuple[str, ...]]] = {}
         for t in self.spec.terms:
-            mat, nm = _term_block(t, self.bases[t.variable], ds, years)
+            mat, nm = _term_block(t, self.bases[t.variable], ds, years, factor_cache=factor_cache)
+            main_blocks[t.variable] = (mat, nm)
             slices[t.variable] = slice(len(names), len(names) + len(nm))
             blocks.append(mat)
             names.extend(nm)
         for a, b in self.spec.interactions:
             ra, rb = self.spec.reps(a, b)
-            mat, nm = _interaction_block(
-                _interaction_rep(self.spec.term(a), self.bases[a], ds, years, ra),
-                _interaction_rep(self.spec.term(b), self.bases[b], ds, years, rb),
-            )
+            rep_a = main_blocks[a] if self.bases[a]["kind"] == "factor" else _interaction_rep(self.spec.term(a), self.bases[a], ds, ra)
+            rep_b = main_blocks[b] if self.bases[b]["kind"] == "factor" else _interaction_rep(self.spec.term(b), self.bases[b], ds, rb)
+            mat, nm = _interaction_block(rep_a, rep_b)
             slices[f"{a} x {b}"] = slice(len(names), len(names) + len(nm))
             blocks.append(mat)
             names.extend(nm)
         return np.column_stack(blocks), tuple(names), slices
+
+    def build(self, ds: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
+        """Construit la matrice de design avec la constante en première colonne."""
+        return self._build_with_cache(ds, years)
 
     def continuous_rows(self, variable: str, x: np.ndarray) -> np.ndarray:
         """Évalue les colonnes centrées d'un effet principal continu sur une grille de valeurs."""

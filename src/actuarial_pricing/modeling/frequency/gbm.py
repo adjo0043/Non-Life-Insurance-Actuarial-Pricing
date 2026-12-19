@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import uuid
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
@@ -26,7 +27,6 @@ from actuarial_pricing.modeling.frequency._tree_features import (
     YEAR_COLUMN,
     TreeFeatureMixin,
     _PoissonDevianceScorer,
-    ids_digest,
     mean_poisson_deviance,
 )
 from actuarial_pricing.modeling.frequency._tree_features import level_label as _label_of
@@ -94,6 +94,9 @@ def _unique_labels(dataset: PolicyDataset, column: str) -> tuple[list[str], np.n
     """Extrait les libellés uniques d'une colonne et l'indice correspondant par police."""
     source = _GEO_SOURCE if column in _DERIVED_CATEGORICAL else column
     arr = dataset.column_array(source)
+    if column not in _DERIVED_CATEGORICAL and arr.dtype.kind == "U":
+        inverse, uniq = pd.factorize(arr, sort=False)
+        return [str(v) for v in uniq.tolist()], np.asarray(inverse, dtype=np.int64)
     uniq, inverse = np.unique(arr, return_inverse=True)
     inverse = inverse.reshape(-1)
     if column in _DERIVED_CATEGORICAL:
@@ -277,8 +280,8 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             de l'encodage hors pli au-delà de 12 modalités (>= 0).
         cat_l2: Pénalité L2 des coupures catégorielles natives sous `lightgbm` (>= 0).
         max_cat_to_onehot: Nombre maximal de modalités pour le découpage une contre toutes sous
-            `lightgbm` (>= 1 ; égal par défaut à `_MAX_ONEHOT_LEVELS` afin d'éviter les partitions
-            ensemblistes opportunistes sur les variables à cardinalité intermédiaire).
+            `lightgbm` (>= 1 ; 4 par défaut afin que les variables de 5 à 12 modalités bénéficient
+            des partitions optimales de Fisher régularisées par `cat_smooth` et `cat_l2`).
         random_state: Graine aléatoire (>= 0 ou `None`).
         n_jobs: Nombre de fils d'exécution de `lightgbm` (>= 1, ou -1 pour tous).
         include_risk_year: Si `True`, inclut l'exercice comme variable explicative.
@@ -315,7 +318,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         min_category_exposure: float = 1000.0,
         cat_smooth: float = 50.0,
         cat_l2: float = 10.0,
-        max_cat_to_onehot: int = _MAX_ONEHOT_LEVELS,
+        max_cat_to_onehot: int = 4,
         random_state: Optional[int] = None,
         n_jobs: int = 1,
         include_risk_year: bool = True,
@@ -418,7 +421,14 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             columns.append(YEAR_COLUMN)
         return tuple(dict.fromkeys(columns))
 
-    def _learn_schema(self, dataset: PolicyDataset, counts: np.ndarray, volumes: np.ndarray) -> dict[str, Any]:
+    def _learn_schema(
+        self,
+        dataset: PolicyDataset,
+        counts: np.ndarray,
+        volumes: np.ndarray,
+        *,
+        label_cache: Optional[dict[str, tuple[list[str], np.ndarray]]] = None,
+    ) -> dict[str, Any]:
         """Apprend le schéma d'encodage des variables à partir des polices d'entraînement."""
         engine = self._engine
         columns = self._model_columns(dataset)
@@ -433,7 +443,13 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         for col in columns:
             start = len(matrix_names)
             if _is_categorical(col):
-                labels_u, inverse = _unique_labels(dataset, col)
+                cached_lbl = None if label_cache is None else label_cache.get(col)
+                if cached_lbl is None:
+                    labels_u, inverse = _unique_labels(dataset, col)
+                    if label_cache is not None:
+                        label_cache[col] = (labels_u, inverse)
+                else:
+                    labels_u, inverse = cached_lbl
                 expo_u = np.bincount(inverse, weights=exposures, minlength=len(labels_u))
                 expo_map: dict[str, float] = {}
                 for lvl, e in zip(labels_u, expo_u.tolist()):
@@ -451,7 +467,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
                     mode = "onehot"
                 spec: dict[str, Any] = {"levels": levels, "mode": mode, "unseen": unseen, "te_values": (), "te_default": 0.0}
                 if mode == "target":
-                    codes = self._category_codes(dataset, col, spec)
+                    codes = self._category_codes(dataset, col, spec, label_cache=label_cache)
                     values, c0 = _credibility_table(codes, np.asarray(counts, dtype=np.float64), np.asarray(volumes, dtype=np.float64), len(levels), float(self._cat_smooth))
                     spec["te_values"], spec["te_default"] = tuple(float(v) for v in values.tolist()), c0
                 categorical[col] = MappingProxyType(spec)
@@ -481,9 +497,21 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         }
 
     @staticmethod
-    def _category_codes(dataset: PolicyDataset, column: str, spec: Mapping[str, Any]) -> np.ndarray:
+    def _category_codes(
+        dataset: PolicyDataset,
+        column: str,
+        spec: Mapping[str, Any],
+        *,
+        label_cache: Optional[dict[str, tuple[list[str], np.ndarray]]] = None,
+    ) -> np.ndarray:
         """Convertit les modalités d'une colonne en codes entiers selon le schéma."""
-        labels_u, inverse = _unique_labels(dataset, column)
+        cached_lbl = None if label_cache is None else label_cache.get(column)
+        if cached_lbl is None:
+            labels_u, inverse = _unique_labels(dataset, column)
+            if label_cache is not None:
+                label_cache[column] = (labels_u, inverse)
+        else:
+            labels_u, inverse = cached_lbl
         lut = {lvl: k for k, lvl in enumerate(spec["levels"])}
         codes_u = np.array([lut.get(lvl, spec["unseen"]) for lvl in labels_u], dtype=np.int64)
         return codes_u[inverse]
@@ -495,7 +523,14 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             return math.nan if schema["schema_engine"] == "lightgbm" else _MISSING_SENTINEL
         return float(schema["medians"].get(column, 0.0))
 
-    def _encode(self, dataset: PolicyDataset, schema: Mapping[str, Any], *, fitting: bool) -> np.ndarray:
+    def _encode(
+        self,
+        dataset: PolicyDataset,
+        schema: Mapping[str, Any],
+        *,
+        fitting: bool,
+        label_cache: Optional[dict[str, tuple[list[str], np.ndarray]]] = None,
+    ) -> np.ndarray:
         """Construit la matrice des caractéristiques pour les arbres selon le schéma appris."""
         out = np.empty((dataset.size(), len(schema["matrix_names"])), dtype=np.float32)
         for col, (a, b) in zip(schema["columns"], schema["slices"]):
@@ -503,7 +538,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
                 out[:, a] = self._effective_risk_years(dataset, fitting=fitting)
             elif col in schema["categorical"]:
                 spec = schema["categorical"][col]
-                out[:, a:b] = _categorical_block(self._category_codes(dataset, col, spec), spec)
+                out[:, a:b] = _categorical_block(self._category_codes(dataset, col, spec, label_cache=label_cache), spec)
             else:
                 arr = np.asarray(dataset.column_array(col), dtype=np.float64)
                 out[:, a] = np.where(np.isfinite(arr), arr, self._numeric_fill(schema, col))
@@ -521,8 +556,18 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             v = self._numeric_fill(schema, column)
         return np.array([v], dtype=np.float32)
 
-    def _oof_target_encode(self, x: np.ndarray, dataset: PolicyDataset, schema: Mapping[str, Any], y: np.ndarray,
-                           volumes: np.ndarray, rows: np.ndarray, rng: np.random.Generator) -> None:
+    def _oof_target_encode(
+        self,
+        x: np.ndarray,
+        dataset: PolicyDataset,
+        schema: Mapping[str, Any],
+        y: np.ndarray,
+        volumes: np.ndarray,
+        rows: np.ndarray,
+        rng: np.random.Generator,
+        *,
+        label_cache: Optional[dict[str, tuple[list[str], np.ndarray]]] = None,
+    ) -> None:
         """Remplace en place l'encodage des catégorielles à forte cardinalité par sa version hors pli."""
         targets = [(col, ab) for col, ab in zip(schema["columns"], schema["slices"])
                    if col in schema["categorical"] and schema["categorical"][col]["mode"] == "target"]
@@ -532,7 +577,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         yr, vr = y[rows], volumes[rows]
         for col, (a, _) in targets:
             spec = schema["categorical"][col]
-            codes = self._category_codes(dataset, col, spec)[rows]
+            codes = self._category_codes(dataset, col, spec, label_cache=label_cache)[rows]
             for k in range(_TARGET_ENCODING_FOLDS):
                 out_k, in_k = fold_of != k, fold_of == k
                 values, c0 = _credibility_table(codes[out_k], yr[out_k], vr[out_k], len(spec["levels"]), float(self._cat_smooth))
@@ -543,6 +588,158 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Ajuste le modèle de boosting sur le jeu de données préparé."""
         return self._fit_trajectory(prepared_dataset, None)[0]
+
+    def _fit_with_held(self, prepared_dataset: PolicyDataset, held: np.ndarray) -> Self:
+        """Ajuste le modèle en réutilisant un masque de validation pré-découpé (usage interne)."""
+        working_self, subset = self._prepare_fit_subset(prepared_dataset)
+        n_before = prepared_dataset.size()
+        fitted = working_self._fit_trajectory(subset, None, precomputed_held=held)[0]
+        return self._check_fitted_instance(fitted, prepared_dataset, n_before)
+
+    def _prepare_lgb_fold_context(
+        self,
+        train_ds: PolicyDataset,
+        val_ds: Optional[PolicyDataset] = None,
+    ) -> dict[str, Any]:
+        """Prépare une fois par pli le schéma, les matrices encodées et le `lgb.Dataset` binné."""
+        import lightgbm as lgb
+
+        if self._engine != "lightgbm" or self._validation_fraction is not None:
+            raise ValueError("_prepare_lgb_fold_context requires backend='lightgbm' and validation_fraction=None")
+        working_self, subset = self._prepare_fit_subset(train_ds)
+        y = np.asarray(working_self._claim_counts(subset), dtype=np.float64)
+        if float(y.sum()) <= 0.0:
+            raise ValueError("no claim in the training sample: cannot fit GBMFrequencyModel")
+        volumes = working_self._volume(subset)
+        rng = np.random.default_rng(working_self._random_state)
+        fit_rows = np.arange(y.size, dtype=np.int64)
+        label_cache: dict[str, tuple[list[str], np.ndarray]] = {}
+        schema = working_self._learn_schema(subset, y, volumes, label_cache=label_cache)
+        x_eval = working_self._encode(subset, schema, fitting=True, label_cache=label_cache)
+        has_target = any(spec["mode"] == "target" for spec in schema["categorical"].values())
+        if has_target:
+            x = x_eval.copy()
+            working_self._oof_target_encode(x, subset, schema, y, volumes, fit_rows, rng, label_cache=label_cache)
+        else:
+            x = x_eval
+        initial = math.log(float(y.sum()) / float(volumes.sum()))
+        lgb_seed = int(rng.integers(0, 2**31 - 1))
+        cat_idx = list(schema["native_categorical"])
+        dtrain = lgb.Dataset(
+            x,
+            label=y,
+            init_score=np.log(volumes) + initial,
+            feature_name=list(schema["matrix_names"]),
+            categorical_feature=cat_idx,
+            params={"feature_pre_filter": False},
+            free_raw_data=False,
+        ).construct()
+        scorer_f = _PoissonDevianceScorer(y)
+        const_f = (scorer_f.y_log_y - scorer_f.sum_y) / max(scorer_f.n, 1)
+        ctx: dict[str, Any] = {
+            "subset": subset,
+            "n_before": train_ds.size(),
+            "y": y,
+            "volumes": volumes,
+            "schema": schema,
+            "x": x,
+            "x_eval": x_eval,
+            "initial": initial,
+            "lgb_seed": lgb_seed,
+            "dtrain": dtrain,
+            "scorer_f": scorer_f,
+            "const_f": const_f,
+            "can_use_inner": (x is x_eval) and hasattr(lgb.Booster, "_Booster__inner_predict"),
+        }
+        if val_ds is not None:
+            ctx["x_va"] = working_self._encode(val_ds, schema, fitting=False)
+            ctx["offset_va"] = np.asarray(working_self._total_log_offset(val_ds), dtype=np.float64)
+        return ctx
+
+    def _fit_tree_checkpoints_with_lgb_context(
+        self,
+        dataset: PolicyDataset,
+        tree_counts: Sequence[int],
+        lgb_ctx: Mapping[str, Any],
+    ) -> dict[int, Self]:
+        """Entraîne une trajectoire LightGBM en réutilisant un `lgb.Dataset` déjà binné."""
+        import lightgbm as lgb
+
+        if self._engine != "lightgbm" or self._validation_fraction is not None:
+            raise ValueError("_fit_tree_checkpoints_with_lgb_context requires backend='lightgbm' and validation_fraction=None")
+        if not isinstance(tree_counts, Sequence) or isinstance(tree_counts, (str, bytes)) or not tree_counts:
+            raise ValueError("tree_counts must be a non-empty sequence of integers >= 1")
+        if not all(_is_int(t, 1) for t in tree_counts):
+            raise ValueError("all entries in tree_counts must be integers >= 1")
+        requested = tuple(sorted(set(int(t) for t in tree_counts)))
+        subset = lgb_ctx["subset"]
+        n_before = int(lgb_ctx["n_before"])
+        schema = lgb_ctx["schema"]
+        y = lgb_ctx["y"]
+        volumes = lgb_ctx["volumes"]
+        x_eval = lgb_ctx["x_eval"]
+        initial = float(lgb_ctx["initial"])
+        dtrain = lgb_ctx["dtrain"]
+        scorer_f = lgb_ctx["scorer_f"]
+        const_f = float(lgb_ctx["const_f"])
+        can_use_inner = bool(lgb_ctx["can_use_inner"])
+        n_rounds = max(requested)
+        params = self._lgb_params(schema, int(lgb_ctx["lgb_seed"]))
+        evals: dict[str, dict[str, list[float]]] = {}
+        callbacks: list[Any] = [lgb.record_evaluation(evals)]
+        inner_mu: dict[int, np.ndarray] = {}
+        if can_use_inner:
+            ckpt_set = frozenset(requested)
+
+            def _capture_mu(env: Any) -> None:
+                it = env.iteration + 1
+                if it in ckpt_set:
+                    inner_mu[it] = np.array(env.model._Booster__inner_predict(data_idx=0), dtype=np.float64, copy=True)
+
+            callbacks.append(_capture_mu)
+        booster = lgb.train(params, dtrain, num_boost_round=int(n_rounds), valid_sets=[dtrain], valid_names=["fit"], callbacks=callbacks)
+        dev_fit = 2.0 * (np.asarray(evals["fit"]["poisson"], dtype=np.float64) + const_f)
+        dev_valid = np.full(dev_fit.size, np.nan)
+        sum_yf = float(y.sum())
+        if can_use_inner and len(inner_mu) == len(requested) and all(
+            bool(np.all(np.isfinite(inner_mu[t]))) and float(inner_mu[t].sum()) > 0.0 for t in requested
+        ):
+            points = []
+            for t in requested:
+                mu_raw = inner_mu[t]
+                balance = float(sum_yf / float(mu_raw.sum()))
+                points.append((t, balance, scorer_f.from_mu(balance * mu_raw)))
+        else:
+            pred_kw = {"num_threads": int(self._n_jobs)} if self._n_jobs > 0 else {}
+            points, score, done = [], np.full(y.size, initial, dtype=np.float64), 0
+            for t in requested:
+                score += np.asarray(booster.predict(x_eval, raw_score=True, start_iteration=done, num_iteration=t - done, **pred_kw), dtype=np.float64)
+                done = t
+                points.append((t, *self._balance(y, volumes, score)))
+        trajectory_id = uuid.uuid4().hex
+        out: dict[int, Self] = {}
+        for best, balance, train_dev in points:
+            path = {"fit": dev_fit[:best].copy(), "validation": dev_valid[:best].copy()}
+            for arr in path.values():
+                arr.flags.writeable = False
+            backend = {
+                **schema,
+                "initial_score": initial,
+                "trees": (),
+                "steps": (),
+                "tree_columns": (),
+                "lgb_booster": booster,
+                "best_iteration": int(best),
+                "validation_mean_deviance": math.nan,
+                "deviance_path": MappingProxyType(path),
+                "balance_factor": balance,
+                "train_mean_deviance": train_dev,
+                "n_jobs": int(self._n_jobs),
+                "trajectory_id": trajectory_id,
+            }
+            fitted = self._fitted_copy(subset, _backend=MappingProxyType(backend), _n_estimators=int(best))
+            out[int(best)] = self._check_fitted_instance(fitted, dataset, n_before)
+        return out
 
     def fit_tree_checkpoints(self, dataset: PolicyDataset, tree_counts: Sequence[int]) -> dict[int, Self]:
         """Ajuste une trajectoire unique jusqu'au maximum de `tree_counts` et retourne un modèle par palier.
@@ -569,30 +766,47 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         fitted = working_self._fit_trajectory(subset, requested)
         return {t: self._check_fitted_instance(m, dataset, n_before) for t, m in zip(requested, fitted)}
 
-    def _fit_trajectory(self, prepared_dataset: PolicyDataset, checkpoints: Optional[tuple[int, ...]]) -> list[Self]:
+    def _fit_trajectory(
+        self,
+        prepared_dataset: PolicyDataset,
+        checkpoints: Optional[tuple[int, ...]],
+        *,
+        precomputed_held: Optional[np.ndarray] = None,
+    ) -> list[Self]:
         """Entraîne la séquence d'arbres et construit les instances ajustées aux points demandés."""
         y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
         if float(y.sum()) <= 0.0:
             raise ValueError("no claim in the training sample: cannot fit GBMFrequencyModel")
         volumes = self._volume(prepared_dataset)
         rng = np.random.default_rng(self._random_state)
-        if self._validation_fraction is None:
+        if precomputed_held is not None:
+            held = np.asarray(precomputed_held, dtype=bool)
+        elif self._validation_fraction is None:
             held = np.zeros(y.size, dtype=bool)
         else:
             held = _stratified_holdout(y, self._validation_fraction, rng)
         fit_rows = np.flatnonzero(~held)
         # Le schéma est appris uniquement sur les polices d'entraînement pour éviter toute fuite.
         fit_ds = prepared_dataset if fit_rows.size == y.size else prepared_dataset.subset_by_indices(fit_rows)
-        schema = self._learn_schema(fit_ds, y[fit_rows], volumes[fit_rows])
-        x_eval = self._encode(prepared_dataset, schema, fitting=True)
-        x = x_eval.copy()
-        self._oof_target_encode(x, prepared_dataset, schema, y, volumes, fit_rows, rng)
+        label_cache: dict[str, tuple[list[str], np.ndarray]] = {}
+        schema = self._learn_schema(
+            fit_ds,
+            y[fit_rows],
+            volumes[fit_rows],
+            label_cache=label_cache if fit_ds is prepared_dataset else None,
+        )
+        x_eval = self._encode(prepared_dataset, schema, fitting=True, label_cache=label_cache)
+        has_target = any(spec["mode"] == "target" for spec in schema["categorical"].values())
+        if has_target:
+            x = x_eval.copy()
+            self._oof_target_encode(x, prepared_dataset, schema, y, volumes, fit_rows, rng, label_cache=label_cache)
+        else:
+            x = x_eval
         initial = math.log(float(y[fit_rows].sum()) / float(volumes[fit_rows].sum()))
         n_rounds = max(checkpoints) if checkpoints else int(self._n_estimators)
         train = self._train_lightgbm if self._engine == "lightgbm" else self._train_sklearn
         core, points = train(schema, x, x_eval, y, volumes, held, initial, rng, n_rounds, checkpoints)
         trajectory_id = uuid.uuid4().hex
-        digest = ids_digest(prepared_dataset)
         out: list[Self] = []
         for best, balance, train_dev in points:
             path = {k: v[: (best if checkpoints else v.size)].copy() for k, v in core["path"].items()}
@@ -601,20 +815,17 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             dev_valid = path["validation"]
             backend = {
                 **schema,
-                "engine": self._engine,
                 "initial_score": initial,
                 "trees": tuple(core["trees"][:best]),
                 "steps": tuple(core["steps"][:best]),
                 "tree_columns": tuple(core["tree_columns"][:best]),
                 "lgb_booster": core["booster"],
                 "best_iteration": int(best),
-                "n_iterations_run": int(best if checkpoints else core["n_run"]),
                 "validation_mean_deviance": float(dev_valid[best - 1]) if dev_valid.size >= best else math.nan,
                 "deviance_path": MappingProxyType(path),
                 "balance_factor": balance,
                 "train_mean_deviance": train_dev,
-                "n_obs": int(y.size),
-                "ids_digest": digest,
+                "n_jobs": int(self._n_jobs),
                 "trajectory_id": trajectory_id,
             }
             learned: dict[str, Any] = {"_backend": MappingProxyType(backend)}
@@ -631,13 +842,19 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return balance, mean_poisson_deviance(y, balance * mu_raw)
 
     def _lgb_params(self, schema: Mapping[str, Any], seed: int) -> dict[str, Any]:
-        """Construit les paramètres LightGBM avec hessienne et pénalité ramenées en sinistres attendus."""
+        """Construit les paramètres LightGBM avec compensation complète du facteur `exp(poisson_max_delta_step)`.
+
+        En objectif Poisson, LightGBM multiplie les hessiennes internes par `exp(0.7) ≈ 2.0138`.
+        Compenser `learning_rate`, `min_sum_hessian_in_leaf`, `lambda_l2`, `cat_smooth` et `cat_l2`
+        par ce facteur garantit un pas de Newton nominal cohérent avec `backend="sklearn"` et
+        l'Algorithme 3 d'ACTUF506 (slide 97).
+        """
         hessian_scale = math.exp(_LGB_MAX_DELTA_STEP)
         params: dict[str, Any] = {
             "objective": "poisson",
             "metric": "poisson",
             "poisson_max_delta_step": _LGB_MAX_DELTA_STEP,
-            "learning_rate": float(self._learning_rate),
+            "learning_rate": float(self._learning_rate) * hessian_scale,
             "num_leaves": int(self._interaction_depth + 1),
             "max_depth": -1,
             "min_data_in_leaf": int(self._min_child_samples),
@@ -646,8 +863,8 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
             "bagging_fraction": float(self._subsample),
             "bagging_freq": 1 if self._subsample < 1.0 else 0,
             "feature_fraction": float(self._colsample_bytree),
-            "cat_smooth": float(self._cat_smooth),
-            "cat_l2": float(self._cat_l2),
+            "cat_smooth": float(self._cat_smooth) * hessian_scale,
+            "cat_l2": float(self._cat_l2) * hessian_scale,
             "max_cat_to_onehot": int(self._max_cat_to_onehot),
             "use_missing": True,
             "zero_as_missing": False,
@@ -691,19 +908,45 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         if has_valid and self._n_iter_no_change is not None:
             # L'arrêt anticipé ne surveille que la part de validation.
             callbacks.append(lgb.early_stopping(int(self._n_iter_no_change), first_metric_only=True, verbose=False))
+        can_use_inner = (x is x_eval) and (not has_valid) and hasattr(lgb.Booster, "_Booster__inner_predict")
+        inner_mu: dict[int, np.ndarray] = {}
+        if can_use_inner:
+            ckpt_set = frozenset(checkpoints) if checkpoints else frozenset((int(n_rounds),))
+
+            def _capture_mu(env: Any) -> None:
+                it = env.iteration + 1
+                if it in ckpt_set:
+                    inner_mu[it] = np.array(env.model._Booster__inner_predict(data_idx=0), dtype=np.float64, copy=True)
+
+            callbacks.append(_capture_mu)
         booster = lgb.train(params, dtrain, num_boost_round=int(n_rounds), valid_sets=valid_sets, valid_names=valid_names, callbacks=callbacks)
         dev_fit = 2.0 * (np.asarray(evals["fit"]["poisson"], dtype=np.float64) + const_f)
         n_run = int(dev_fit.size)
         dev_valid = 2.0 * (np.asarray(evals["valid"]["poisson"], dtype=np.float64) + const_v) if has_valid else np.full(n_run, np.nan)
-        core = {"booster": booster, "trees": (), "steps": (), "tree_columns": (), "n_run": n_run, "path": {"fit": dev_fit, "validation": dev_valid}}
+        core = {"booster": booster, "trees": (), "steps": (), "tree_columns": (), "path": {"fit": dev_fit, "validation": dev_valid}}
         pred_kw = {"num_threads": int(self._n_jobs)} if self._n_jobs > 0 else {}
+        sum_yf = float(yf.sum())
         if checkpoints:
+            if can_use_inner and len(inner_mu) == len(checkpoints) and all(
+                bool(np.all(np.isfinite(inner_mu[t]))) and float(inner_mu[t].sum()) > 0.0 for t in checkpoints
+            ):
+                points = []
+                for t in checkpoints:
+                    mu_raw = inner_mu[t]
+                    balance = float(sum_yf / float(mu_raw.sum()))
+                    points.append((t, balance, scorer_f.from_mu(balance * mu_raw)))
+                return core, points
             points, score, done = [], np.full(yf.size, initial, dtype=np.float64), 0
             for t in checkpoints:
                 score += np.asarray(booster.predict(x_eval_f, raw_score=True, start_iteration=done, num_iteration=t - done, **pred_kw), dtype=np.float64)
                 done = t
                 points.append((t, *self._balance(yf, vf, score)))
             return core, points
+        if can_use_inner and n_run in inner_mu:
+            mu_raw = inner_mu[n_run]
+            if bool(np.all(np.isfinite(mu_raw))) and float(mu_raw.sum()) > 0.0:
+                balance = float(sum_yf / float(mu_raw.sum()))
+                return core, [(n_run, balance, scorer_f.from_mu(balance * mu_raw))]
         best = int(np.argmin(dev_valid)) + 1 if has_valid else n_run
         score = initial + np.asarray(booster.predict(x_eval_f, raw_score=True, num_iteration=best, **pred_kw), dtype=np.float64)
         return core, [(best, *self._balance(yf, vf, score))]
@@ -775,7 +1018,7 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
                 score_eval = _boosted_score(initial, trees, steps, tree_columns, x_eval_f)
                 points.append((m + 1, *self._balance(yf, vf, score_eval)))
         n_run = len(trees)
-        core = {"booster": None, "trees": tuple(trees), "steps": tuple(steps), "tree_columns": tuple(tree_columns), "n_run": n_run,
+        core = {"booster": None, "trees": tuple(trees), "steps": tuple(steps), "tree_columns": tuple(tree_columns),
                 "path": {"fit": np.array(dev_fit), "validation": np.array(dev_valid)}}
         if checkpoints:
             return core, points
@@ -787,7 +1030,15 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         return core, [(best, *self._balance(yf, vf, score_eval))]
 
     @staticmethod
-    def _raw_score(be: Mapping[str, Any], x: np.ndarray, start: int = 0, stop: Optional[int] = None, *, with_initial: bool = True) -> np.ndarray:
+    def _raw_score(
+        be: Mapping[str, Any],
+        x: np.ndarray,
+        start: int = 0,
+        stop: Optional[int] = None,
+        *,
+        with_initial: bool = True,
+        num_threads: Optional[int] = None,
+    ) -> np.ndarray:
         """Calcule le score brut avant équilibrage pour les arbres compris entre `start` et `stop`."""
         stop = int(be["best_iteration"]) if stop is None else int(stop)
         initial = float(be["initial_score"]) if with_initial else 0.0
@@ -795,21 +1046,19 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         if booster is not None:
             if stop <= start:
                 return np.full(x.shape[0], initial, dtype=np.float64)
-            return initial + np.asarray(booster.predict(x, raw_score=True, start_iteration=start, num_iteration=stop - start), dtype=np.float64)
+            n_threads = int(be.get("n_jobs", 0)) if num_threads is None else int(num_threads)
+            pred_kw = {"num_threads": n_threads} if n_threads > 0 else {}
+            return initial + np.asarray(booster.predict(x, raw_score=True, start_iteration=start, num_iteration=stop - start, **pred_kw), dtype=np.float64)
         return _boosted_score(initial, be["trees"][start:stop], be["steps"][start:stop], be["tree_columns"][start:stop], x)
 
-    def _link_score(self, x: np.ndarray) -> np.ndarray:
+    def _link_score(self, x: np.ndarray, *, num_threads: Optional[int] = None) -> np.ndarray:
         """Calcule le logarithme de la fréquence annuelle prédite, équilibrage global inclus."""
         be = self._require_fitted()
         if x.shape[0] <= _PRED_BATCH_ROWS:
-            raw = self._raw_score(be, x)
+            raw = self._raw_score(be, x, num_threads=num_threads)
         else:
-            raw = np.concatenate([self._raw_score(be, x[i:i + _PRED_BATCH_ROWS]) for i in range(0, x.shape[0], _PRED_BATCH_ROWS)])
+            raw = np.concatenate([self._raw_score(be, x[i:i + _PRED_BATCH_ROWS], num_threads=num_threads) for i in range(0, x.shape[0], _PRED_BATCH_ROWS)])
         return math.log(be["balance_factor"]) + np.clip(raw, -30.0, 30.0)
-
-    def _unit_frequency(self, x: np.ndarray) -> np.ndarray:
-        """Calcule la fréquence annuelle prédite par police, équilibrage global inclus."""
-        return np.exp(self._link_score(x))
 
     def _predict_impl(self, dataset: PolicyDataset) -> np.ndarray:
         """Prédit le nombre attendu de sinistres pour chaque police du jeu de données."""
@@ -817,6 +1066,29 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         x = self._encode(dataset, be, fitting=False)
         eta = self._raw_score(be, x) + self._total_log_offset(dataset)
         return be["balance_factor"] * np.exp(np.clip(eta, -30.0, 30.0))
+
+    @staticmethod
+    def _predict_checkpoints_encoded(
+        models: Mapping[int, GBMFrequencyModel],
+        x: np.ndarray,
+        offset: np.ndarray,
+    ) -> dict[int, np.ndarray]:
+        """Prédit chaque palier d'une trajectoire depuis une matrice et un offset déjà encodés."""
+        if not models:
+            return {}
+        ordered = sorted(models.items())
+        bes = [m._require_fitted() for _, m in ordered]
+        if len({be["trajectory_id"] for be in bes}) != 1:
+            raise ValueError("predict_checkpoints requires models from a single fit_tree_checkpoints call")
+        largest = ordered[-1][1]
+        be_max = bes[-1]
+        score = np.full(x.shape[0], float(be_max["initial_score"]), dtype=np.float64)
+        done, out = 0, {}
+        for (t, _), be in zip(ordered, bes):
+            score += largest._raw_score(be_max, x, done, be["best_iteration"], with_initial=False)
+            done = int(be["best_iteration"])
+            out[t] = be["balance_factor"] * np.exp(np.clip(score + offset, -30.0, 30.0))
+        return out
 
     @staticmethod
     def predict_checkpoints(models: Mapping[int, GBMFrequencyModel], dataset: PolicyDataset) -> dict[int, np.ndarray]:
@@ -835,20 +1107,11 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         if not models:
             return {}
         ordered = sorted(models.items())
-        bes = [m._require_fitted() for _, m in ordered]
-        if len({be["trajectory_id"] for be in bes}) != 1:
-            raise ValueError("predict_checkpoints requires models from a single fit_tree_checkpoints call")
         largest = ordered[-1][1]
-        be_max = bes[-1]
+        be_max = largest._require_fitted()
         x = largest._encode(dataset, be_max, fitting=False)
         offset = np.asarray(largest._total_log_offset(dataset), dtype=np.float64)
-        score = np.full(x.shape[0], float(be_max["initial_score"]), dtype=np.float64)
-        done, out = 0, {}
-        for (t, _), be in zip(ordered, bes):
-            score += largest._raw_score(be_max, x, done, be["best_iteration"], with_initial=False)
-            done = int(be["best_iteration"])
-            out[t] = be["balance_factor"] * np.exp(np.clip(score + offset, -30.0, 30.0))
-        return out
+        return GBMFrequencyModel._predict_checkpoints_encoded(models, x, offset)
 
     def deviance_path(self) -> pd.DataFrame:
         """Retourne la déviance moyenne après chaque arbre sur l'entraînement et la validation.
@@ -945,9 +1208,10 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         has_base, cached_base_log, geo_rep = self._prepare_pdp_base(sample_ds, feature)
         rows = []
         xg = x.copy()
+        pdp_threads = os.cpu_count() or 1
         for value in grid:
             xg[:, a:b] = self._value_block(be, feature, value)
-            link = self._link_score(xg)
+            link = self._link_score(xg, num_threads=pdp_threads)
             if has_base:
                 base_log = self._base_log_for_grid(sample_ds, feature, value, cached_base_log=cached_base_log, geo_rep=geo_rep)
                 link = link + base_log
@@ -1001,7 +1265,12 @@ class GBMFrequencyModel(TreeFeatureMixin, FrequencyModel):
         backend = getattr(self, "_backend", None)
         if not self._is_fitted:
             return backend is None
-        if not (isinstance(backend, Mapping) and backend.get("balance_factor", 0.0) > 0.0 and _is_int(backend.get("best_iteration", 0), 1)):
+        if not (
+            isinstance(backend, Mapping)
+            and math.isfinite(backend.get("balance_factor", 0.0))
+            and backend.get("balance_factor", 0.0) > 0.0
+            and _is_int(backend.get("best_iteration", 0), 1)
+        ):
             return False
         if backend.get("lgb_booster") is not None:
             return True

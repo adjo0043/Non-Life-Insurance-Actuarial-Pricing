@@ -258,3 +258,62 @@ def test_select_cv_candidates_includes_parsimonious_nodesizes():
     # Les 5 meilleurs OOB + meilleur mtry pour nodesize=1000 (mtry=2) et nodesize=2500 (mtry=3) ; pas nodesize=100.
     assert set(pairs) == {(4, 250), (6, 250), (3, 250), (9, 250), (4, 500), (2, 1000), (3, 2500)}
     assert cands["dev_oob"].is_monotonic_increasing
+
+
+def test_rf_evaluate_oob_grid_matches_individual_fits(md_split):
+    """Vérifie que `evaluate_oob_grid` reproduit exactement les déviances OOB des ajustements séparés."""
+    train, _ = md_split
+    pairs = [(3, 250), (6, 250), (3, 500)]
+    template = _rf(n_estimators=12, random_state=17, n_jobs=1)
+    grid_res = template.evaluate_oob_grid(train, pairs)
+    assert len(grid_res) == len(pairs)
+    for (mtry, nodesize), (oob_dev, elapsed_s) in zip(pairs, grid_res):
+        ref = _rf(n_estimators=12, max_features=mtry, min_samples_leaf=nodesize, random_state=17, n_jobs=1).fit(train)
+        assert np.isclose(oob_dev, ref._backend["oob_mean_deviance"], rtol=1e-12, atol=1e-14)
+        assert elapsed_s >= 0.0
+
+
+def test_rf_p0_p1_regressions(md_split):
+    """Tests de non-régression P0/P1 pour la forêt aléatoire."""
+    import warnings
+    from actuarial_pricing.domain.exceptions import EmptyDatasetError
+    from actuarial_pricing.modeling.frequency.glm import GLMSpec, GLMTerm, PoissonGLMFrequencyModel
+
+    train, valid = md_split
+    sub = train.subset_by_indices(np.sort(np.random.default_rng(1).choice(train.size(), size=4000, replace=False)))
+
+    # permutation_importance déterministe quel que soit n_jobs
+    rf1 = _rf(n_estimators=10, min_samples_leaf=100, min_leaf_exposure=10.0, n_jobs=1, random_state=9).fit(sub)
+    rf2 = _rf(n_estimators=10, min_samples_leaf=100, min_leaf_exposure=10.0, n_jobs=2, random_state=9).fit(sub)
+    imp1 = rf1.permutation_importance(sub, random_state=123).sort_values("feature")["importance"].to_numpy()
+    imp2 = rf2.permutation_importance(sub, random_state=123).sort_values("feature")["importance"].to_numpy()
+    np.testing.assert_allclose(imp1, imp2, rtol=1e-12, atol=1e-12)
+
+    # predict_checkpoints rejette un dataset vide
+    empty = sub.subset_by_indices([])
+    with pytest.raises(EmptyDatasetError):
+        PoissonRandomForestFrequencyModel.predict_checkpoints({10: rf1}, empty)
+
+    # evaluate_oob_grid rejette leaf < 1
+    with pytest.raises(ValueError):
+        _rf(n_estimators=5).evaluate_oob_grid(sub, [(2, -5)])
+
+    # oob_deviance_path sur n=2 n'émet aucun RuntimeWarning
+    pos_idx = np.flatnonzero(_claims(sub) > 0.0)[:1]
+    zero_idx = np.flatnonzero(_claims(sub) == 0.0)[:1]
+    tiny = sub.subset_by_indices(np.concatenate([pos_idx, zero_idx]))
+    rf_tiny = _rf(n_estimators=4, min_samples_leaf=1, min_leaf_exposure=0.0, min_category_exposure=0.0, compute_oob=False, n_jobs=1).fit(tiny)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        path_tiny = rf_tiny.oob_deviance_path(tiny)
+    assert len(path_tiny) == 4
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    # PDP geo_region avec base_model au niveau province
+    base_prov = PoissonGLMFrequencyModel(
+        GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("geo_postcode_2digits", "province")))
+    ).fit(sub)
+    rf_prov = _rf(n_estimators=8, min_samples_leaf=100, min_leaf_exposure=10.0, min_category_exposure=50.0, base_model=base_prov, n_jobs=1).fit(sub)
+    pdp_reg = rf_prov.partial_dependence(valid.subset_by_indices(np.arange(1000)), "geo_region", max_rows=500)
+    assert set(pdp_reg["value"]) == {"Bruxelles", "Flandre", "Wallonie"}
+    assert np.all(np.isfinite(pdp_reg["annual_frequency"])) and np.all(pdp_reg["annual_frequency"] > 0.0)

@@ -11,7 +11,7 @@ import numpy as np
 from actuarial_pricing.domain.dataset import PolicyDataset
 from actuarial_pricing.domain.exceptions import UnfittedModelError
 from actuarial_pricing.modeling.base import FrequencyModel, cumulative_phase_features
-from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel
+from actuarial_pricing.modeling.frequency.gbm import GBMFrequencyModel, _stratified_holdout
 from actuarial_pricing.modeling.frequency.glm import PoissonGLMFrequencyModel
 
 __all__ = ["BoostedGLMFrequencyModel"]
@@ -50,17 +50,21 @@ class BoostedGLMFrequencyModel(FrequencyModel):
             raise TypeError(f"glm must be a PoissonGLMFrequencyModel, got {type(glm).__name__}")
         if glm.is_fitted:
             raise ValueError("glm must be unfitted: BoostedGLMFrequencyModel refits it in every fit()")
+        if glm.exposure_treatment != "offset":
+            raise ValueError("BoostedGLMFrequencyModel requires a base GLM with exposure_treatment='offset'")
         if "base_model" in gbm_params or "n_estimators" in gbm_params or "reference_prediction_year" in gbm_params:
             raise ValueError("base_model, n_estimators and reference_prediction_year are set by BoostedGLMFrequencyModel")
         params = {"validation_fraction": None, **gbm_params}
         # Validation des hyperparamètres des arbres dès la construction.
-        GBMFrequencyModel(glm.phase, features or cumulative_phase_features(glm.phase), n_estimators=1,
-                          include_risk_year=include_risk_year, reference_prediction_year=glm.reference_prediction_year, **params)
+        probe = GBMFrequencyModel(glm.phase, features or cumulative_phase_features(glm.phase), n_estimators=1,
+                                  include_risk_year=include_risk_year, reference_prediction_year=glm.reference_prediction_year, **params)
+        resolved_gbm = {k: v for k, v in probe.hyperparameters.items() if k != "n_estimators"}
         super().__init__(glm.phase, features or cumulative_phase_features(glm.phase), include_risk_year=include_risk_year,
                          reference_prediction_year=glm.reference_prediction_year)
         self._glm = glm
         self._n_estimators = n_estimators
         self._gbm_params = MappingProxyType(params)
+        self._resolved_gbm_params = MappingProxyType(resolved_gbm)
         self._fitted_glm: Optional[PoissonGLMFrequencyModel] = None
         self._booster: Optional[GBMFrequencyModel] = None
 
@@ -83,8 +87,9 @@ class BoostedGLMFrequencyModel(FrequencyModel):
         """Renvoie les hyperparamètres combinés du GLM et du boosting."""
         return {
             **{f"glm_{k}": v for k, v in self._glm.hyperparameters.items()},
+            "glm_exposure_treatment": self._glm.exposure_treatment,
+            **dict(self._resolved_gbm_params),
             "n_estimators": self._n_estimators,
-            **dict(self._gbm_params),
         }
 
     def _booster_model(self, glm_fitted: PoissonGLMFrequencyModel, n_trees: int) -> GBMFrequencyModel:
@@ -95,6 +100,15 @@ class BoostedGLMFrequencyModel(FrequencyModel):
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
         """Réestime le GLM puis entraîne le boosting avec ce GLM en offset."""
+        val_frac = self._gbm_params.get("validation_fraction")
+        if val_frac is not None and self._n_estimators > 0:
+            y = np.asarray(self._claim_counts(prepared_dataset), dtype=np.float64)
+            rng = np.random.default_rng(self._resolved_gbm_params.get("random_state"))
+            held = _stratified_holdout(y, float(val_frac), rng)
+            fit_idx = np.flatnonzero(~held)
+            glm_fitted = self._glm.fit(prepared_dataset.subset_by_indices(fit_idx))
+            booster = self._booster_model(glm_fitted, self._n_estimators)._fit_with_held(prepared_dataset, held)
+            return self._fitted_copy(prepared_dataset, _fitted_glm=glm_fitted, _booster=booster)
         glm_fitted = self._glm.fit(prepared_dataset)
         booster = self._booster_model(glm_fitted, self._n_estimators).fit(prepared_dataset) if self._n_estimators > 0 else None
         return self._fitted_copy(prepared_dataset, _fitted_glm=glm_fitted, _booster=booster)
@@ -128,6 +142,37 @@ class BoostedGLMFrequencyModel(FrequencyModel):
             out[t] = self._check_fitted_instance(model, dataset, n_before)
         return out
 
+    def _fit_tree_checkpoints_with_glm(
+        self,
+        dataset: PolicyDataset,
+        tree_counts: Sequence[int],
+        glm_fitted: PoissonGLMFrequencyModel,
+        *,
+        lgb_ctx: Optional[Mapping[str, Any]] = None,
+    ) -> dict[int, Self]:
+        """Entraîne la trajectoire de boosting en réutilisant un GLM déjà ajusté sur `dataset`."""
+        if not isinstance(tree_counts, Sequence) or isinstance(tree_counts, (str, bytes)) or not tree_counts:
+            raise ValueError("tree_counts must be a non-empty sequence of integers >= 0")
+        if not all(_is_count(t) for t in tree_counts):
+            raise ValueError("all entries in tree_counts must be integers >= 0")
+        requested = tuple(sorted(set(int(t) for t in tree_counts)))
+        working_self, subset = self._prepare_fit_subset(dataset)
+        n_before = dataset.size()
+        positive = [t for t in requested if t > 0]
+        if positive:
+            bm = working_self._booster_model(glm_fitted, max(positive))
+            if lgb_ctx is not None:
+                boosters = bm._fit_tree_checkpoints_with_lgb_context(subset, positive, lgb_ctx)
+            else:
+                boosters = bm.fit_tree_checkpoints(subset, positive)
+        else:
+            boosters = {}
+        out = {}
+        for t in requested:
+            model = working_self._fitted_copy(subset, _fitted_glm=glm_fitted, _booster=boosters.get(t), _n_estimators=t)
+            out[t] = self._check_fitted_instance(model, dataset, n_before)
+        return out
+
     @staticmethod
     def predict_checkpoints(models: Mapping[int, BoostedGLMFrequencyModel], dataset: PolicyDataset) -> dict[int, np.ndarray]:
         """Prédit les sinistres attendus de chaque point d'une même trajectoire en un seul passage.
@@ -139,6 +184,11 @@ class BoostedGLMFrequencyModel(FrequencyModel):
         Returns:
             Dictionnaire `{nombre d'arbres: sinistres attendus}`.
         """
+        if not models:
+            return {}
+        ref_glm = next(iter(models.values()))._require_glm()
+        if any(m._require_glm() is not ref_glm for m in models.values()):
+            raise ValueError("predict_checkpoints requires models sharing the same fitted base GLM")
         boosted = {t: m._booster for t, m in models.items() if m._booster is not None}
         out = GBMFrequencyModel.predict_checkpoints(boosted, dataset) if boosted else {}
         for t, m in models.items():

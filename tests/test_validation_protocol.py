@@ -73,3 +73,78 @@ def test_cross_validate_severity_raises_on_empty_validation_claims(portfolio):
             ds.subset_by_indices(np.concatenate([pos_idx, zero_idx])),
             prepared_folds=prepared_folds,
         )
+
+
+def test_forward_temporal_cv_and_fixed_1se_and_cache_sig(prepared_md):
+    """Vérifie forward_temporal CV (GLM/GAM/Baseline), monotonie 1-SE et signatures de cache OOF."""
+    from actuarial_pricing.modeling.frequency.baseline import BaselineExposureFrequencyModel
+    from actuarial_pricing.modeling.frequency.boosted_glm import BoostedGLMFrequencyModel
+    from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel
+    from actuarial_pricing.modeling.oof_cache import build_cv_signature
+    from actuarial_pricing.modeling.validation import (
+        cross_validate_frequency_with_oof,
+        fixed_1se_tolerance,
+        prepare_cv_folds,
+    )
+    from _common import ML_FEATURES
+
+    ds = prepared_md[0].for_peril("md")
+    sub = ds.subset_by_indices(list(range(0, ds.size(), 25)))
+    spec = GLMSpec((GLMTerm("admi_risk_year", "factor"), GLMTerm("driv_m_age", "lin"), GLMTerm("veh_type", "factor")))
+    years = np.asarray(sub.column_array("admi_risk_year"), dtype=np.int64)
+    first_year = int(years.min())
+
+    for model in (
+        BaselineExposureFrequencyModel(ModelingPhase.PHASE_1_DRIVER_VEHICLE),
+        PoissonGLMFrequencyModel(spec, min_level_exposure=10.0),
+        PoissonGAMFrequencyModel(spec, log10_lambda_grid=(2.0,), min_level_exposure=10.0),
+    ):
+        rep = cross_validate_model(model, sub, strategy="forward_temporal")
+        assert rep.strategy == "forward_temporal" and np.isfinite(rep.mean_score)
+        rep_oof, oof, fids = cross_validate_frequency_with_oof(model, sub, strategy="forward_temporal")
+        assert rep_oof.mean_score == pytest.approx(rep.mean_score, rel=1e-12)
+        assert bool(np.all(fids[years == first_year] == -1))
+        assert bool(np.all(fids[years > first_year] >= 0))
+        assert bool(np.all(np.isfinite(oof[years > first_year])))
+
+    # Monotonie 1-SE : un candidat plus mauvais (delta plus grand) mais plus bruyant ne peut battre un meilleur
+    deltas = np.array([0.0, 2.0, 5.0, 8.0])
+    ses = np.array([0.0, 1.0, 1.5, 50.0])
+    tol = fixed_1se_tolerance(deltas, ses, n_std_errors=1.0)
+    within = deltas <= tol
+    assert within[0] and not within[3] and (not within[2] or within[1])
+
+    # Signature de cache sensible à prepared_folds et invariante au learning_rate implicite/explicite de BoostedGLM
+    folds_a = prepare_cv_folds(sub, n_splits=3, random_state=1)
+    folds_b = prepare_cv_folds(sub, n_splits=3, random_state=2)
+    glm_m = PoissonGLMFrequencyModel(spec)
+    sig_a = build_cv_signature(sub, glm_m, (), n_splits=3, prepared_folds=folds_a)
+    sig_b = build_cv_signature(sub, glm_m, (), n_splits=3, prepared_folds=folds_b)
+    assert sig_a != sig_b
+
+    b_imp = BoostedGLMFrequencyModel(glm_m, ML_FEATURES, n_estimators=10, backend="sklearn")
+    b_exp = BoostedGLMFrequencyModel(glm_m, ML_FEATURES, n_estimators=10, learning_rate=0.01, backend="sklearn")
+    assert build_cv_signature(sub, b_imp, (), n_splits=3) == build_cv_signature(sub, b_exp, (), n_splits=3)
+
+
+def test_folds_digest_cache_and_harmonizer_factor_cache(portfolio):
+    """Vérifie le cache `_folds_digest` et l'équivalence bit-exacte de `CategoryHarmonizer` sur plis slicés."""
+    from actuarial_pricing.modeling.oof_cache import _folds_digest
+    from actuarial_pricing.modeling.validation import prepare_cv_folds
+    from actuarial_pricing.preprocessing.transformers import CategoryHarmonizer
+
+    ds = portfolio[0].for_peril("md").subset_by_indices(list(range(0, 12000, 3)))
+    # Pré-remplit _factor_cache avant le découpage pour tester les modalités à effectif 0 dans un pli.
+    for col in ("veh_make", "veh_fuel", "veh_type", "veh_use"):
+        ds.factorized_column(col)
+    folds_1 = prepare_cv_folds(ds, n_splits=3, random_state=42)
+    folds_2 = prepare_cv_folds(ds, n_splits=3, random_state=7)
+    d1 = _folds_digest(folds_1)
+    assert _folds_digest(folds_1) == d1
+    assert _folds_digest(folds_2) != d1
+
+    tr_fold, va_fold, _ = folds_1[0]
+    harm = CategoryHarmonizer(min_exposure=50.0).fit(tr_fold)
+    out_va = harm.transform_dataset(va_fold)
+    for rec_in, rec_out in zip(va_fold, out_va):
+        assert rec_out == harm.transform_record(rec_in)

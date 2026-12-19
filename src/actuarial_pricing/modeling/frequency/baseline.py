@@ -50,7 +50,6 @@ class BaselineExposureFrequencyModel(FrequencyModel):
         self._lambda_bar = None
         if not self._rep_ok():
             raise ValueError("Invalid configuration for BaselineExposureFrequencyModel")
-        assert self._rep_ok()
 
     @property
     def lambda_bar(self) -> float:

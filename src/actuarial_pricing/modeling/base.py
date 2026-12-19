@@ -597,7 +597,10 @@ class FrequencyModel(ActuarialModel):
         Returns:
             Tableau NumPy 1D de fréquences annuelles strictement positives.
         """
-        return self.predict(dataset.with_exposure(1.0))
+        if not isinstance(dataset, PolicyDataset):
+            raise TypeError(f"dataset must be a PolicyDataset, got {type(dataset).__name__}")
+        unit_ds = dataset._with_col_overrides({"admi_risk_exposure": np.ones(dataset.size(), dtype=np.float64)})
+        return self.predict(unit_ds)
 
     def _prepare_training_subset(self, dataset: PolicyDataset) -> PolicyDataset:
         """Conserve toutes les polices observées pour l'ajustement de la fréquence."""

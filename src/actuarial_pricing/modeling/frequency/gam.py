@@ -35,7 +35,7 @@ __all__ = ["GAMFrequencyModel", "PoissonGAMFrequencyModel", "smooth_variables"]
 _YEAR: Final[str] = "admi_risk_year"
 _LOG10_LAMBDA_GRID: Final[tuple[float, ...]] = tuple(float(v) for v in np.round(np.arange(-3.0, 7.01, 0.5), 2))
 _MIN_DISTINCT_FOR_SMOOTH: Final[int] = 6
-_CRITERIA: Final[tuple[str, ...]] = ("ubre", "gcv")
+_CRITERIA: Final[tuple[str, ...]] = ("ubre", "ubre_scaled", "gcv")
 _KNOT_MODES: Final[tuple[str, ...]] = ("hybrid", "uniform")
 
 def smooth_variables(spec: GLMSpec) -> tuple[str, ...]:
@@ -98,9 +98,24 @@ def _spline_knots(u: np.ndarray, w: np.ndarray, lo: float, hi: float, n_basis: i
     return np.concatenate([left, breaks, right])
 
 def _bspline_basis(x: np.ndarray, knots: np.ndarray, degree: int, x_min: float, x_max: float) -> np.ndarray:
-    """Évalue la base B-splines en `x` ramené dans `[x_min, x_max]`."""
-    xc = np.clip(np.asarray(x, dtype=np.float64), x_min, x_max)
-    return BSpline.design_matrix(xc, knots, degree, extrapolate=False).toarray()
+    """Évalue la base B-splines en `x` avec extrapolation linéaire naturelle (C¹) hors `[x_min, x_max]`."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    if x_arr.size >= 64:
+        uniq, inv = np.unique(x_arr, return_inverse=True)
+        if uniq.size * 2 < x_arr.size:
+            return _bspline_basis(uniq, knots, degree, x_min, x_max)[inv]
+    xc = np.clip(x_arr, x_min, x_max)
+    out = BSpline.design_matrix(xc, knots, degree, extrapolate=False).toarray()
+    below = x_arr < x_min
+    above = x_arr > x_max
+    if bool(np.any(below)) or bool(np.any(above)):
+        n_basis = knots.size - degree - 1
+        d1 = BSpline(knots, np.eye(n_basis, dtype=np.float64), degree).derivative(1)
+        if bool(np.any(below)):
+            out[below] += (x_arr[below] - x_min)[:, None] * np.asarray(d1(x_min), dtype=np.float64)[None, :]
+        if bool(np.any(above)):
+            out[above] += (x_arr[above] - x_max)[:, None] * np.asarray(d1(x_max), dtype=np.float64)[None, :]
+    return out
 
 def _difference_penalty(n_basis: int, order: int) -> np.ndarray:
     """Construit la matrice de pénalité aux différences finies d'ordre `order`."""
@@ -119,9 +134,9 @@ def _row_kron(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def _poisson_deviance(y: np.ndarray, mu: np.ndarray) -> float:
     """Calcule la déviance de Poisson totale."""
-    with np.errstate(divide="ignore", invalid="ignore"):
-        term = np.where(y > 0.0, y * np.log(y / mu), 0.0)
-    return float(2.0 * np.sum(term - (y - mu)))
+    pos = y > 0.0
+    log_part = float(np.dot(y[pos], np.log(y[pos] / mu[pos]))) if bool(np.any(pos)) else 0.0
+    return float(2.0 * (log_part - float(np.sum(y)) + float(np.sum(mu))))
 
 def _cholesky(m: np.ndarray) -> tuple[np.ndarray, bool]:
     """Calcule la factorisation de Cholesky avec régularisation diagonale minimale si nécessaire."""
@@ -146,36 +161,92 @@ def _penalty_matrix(p: int, blocks: Sequence[_PenaltyBlock], lambdas: np.ndarray
         s[blk.cols, blk.cols] += lam * blk.matrix
     return s
 
-def _solve_working(a: np.ndarray, b: np.ndarray, zwz: float, s: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """Résout le système pénalisé de travail et renvoie coefficients, somme des carrés et `edf`."""
-    c = _cholesky(a + s)
-    beta = scipy.linalg.cho_solve(c, b, check_finite=False)
-    rss = max(zwz - 2.0 * float(beta @ b) + float(beta @ a @ beta), 0.0)
-    edf = float(np.trace(scipy.linalg.cho_solve(c, a, check_finite=False)))
-    return beta, rss, edf
+def _solve_working(a: np.ndarray, b: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Résout le système pénalisé de travail et renvoie les coefficients."""
+    return scipy.linalg.cho_solve(_cholesky(a + s), b, check_finite=False)
 
-def _criterion_value(rss: float, edf: float, n: int, criterion: str, gamma: float) -> float:
-    """Évalue le critère de lissage UBRE ou GCV du modèle de travail."""
+def _criterion_value(rss: float, edf: float, n: int, criterion: str, gamma: float, *, phi: float = 1.0) -> float:
+    """Évalue le critère de lissage UBRE, UBRE corrigé de la dispersion ou GCV du modèle de travail."""
     if criterion == "gcv":
         return n * rss / max(n - gamma * edf, 1.0) ** 2
+    if criterion == "ubre_scaled":
+        return rss + 2.0 * gamma * max(phi, 1.0) * edf
     return rss + 2.0 * gamma * edf
 
+def _penalty_factor(matrix: np.ndarray) -> np.ndarray:
+    """Factorise une matrice de pénalité symétrique PSD en `V` tel que `V @ V.T == matrix`."""
+    sym = 0.5 * (matrix + matrix.T)
+    eigvals, eigvecs = scipy.linalg.eigh(sym)
+    tol = 1e-12 * max(float(eigvals[-1]) if eigvals.size else 0.0, 1.0)
+    pos = eigvals > tol
+    if not bool(np.any(pos)):
+        return np.empty((matrix.shape[0], 0), dtype=np.float64)
+    return eigvecs[:, pos] * np.sqrt(eigvals[pos])[None, :]
+
+
 def _select_lambdas(a: np.ndarray, b: np.ndarray, zwz: float, blocks: Sequence[_PenaltyBlock], log_lambdas: np.ndarray,
-                    grid: Sequence[float], n: int, sweeps: int = 2, *, criterion: str = "ubre", gamma: float = 1.5) -> np.ndarray:
+                    grid: Sequence[float], n: int, sweeps: int = 2, *, criterion: str = "ubre", gamma: float = 1.5,
+                    phi: float = 1.0, block_factors: Optional[Sequence[np.ndarray]] = None) -> np.ndarray:
     """Sélectionne les paramètres de lissage en minimisant le critère sur la grille `grid`."""
     p = a.shape[0]
     current = log_lambdas.copy()
+    factors = [_penalty_factor(blk.matrix) for blk in blocks] if block_factors is None else list(block_factors)
     for _ in range(sweeps):
         changed = False
-        for k in range(len(blocks)):
+        for k, blk_k in enumerate(blocks):
+            s_other = np.zeros((p, p))
+            for j, blk in enumerate(blocks):
+                if j != k:
+                    s_other[blk.cols, blk.cols] += (10.0 ** current[j]) * blk.matrix
+            base_a = a + s_other
             best_val, best_g = math.inf, current[k]
-            for g in grid:
-                trial = current.copy()
-                trial[k] = g
-                _, rss, edf = _solve_working(a, b, zwz, _penalty_matrix(p, blocks, 10.0**trial))
-                val = _criterion_value(rss, edf, n, criterion, gamma)
-                if val < best_val - 1e-12:
-                    best_val, best_g = val, g
+            v_k = factors[k]
+            use_woodbury = v_k.shape[1] > 0
+            if use_woodbury:
+                try:
+                    c0 = scipy.linalg.cho_factor(base_a, lower=True, check_finite=False)
+                except np.linalg.LinAlgError:
+                    use_woodbury = False
+            if use_woodbury:
+                beta0 = scipy.linalg.cho_solve(c0, b, check_finite=False)
+                edf0 = float(np.trace(scipy.linalg.cho_solve(c0, a, check_finite=False)))
+                rhs_v = np.zeros((p, v_k.shape[1]), dtype=np.float64)
+                rhs_v[blk_k.cols, :] = v_k
+                w_mat = scipy.linalg.cho_solve(c0, rhs_v, check_finite=False)
+                g_mat = v_k.T @ w_mat[blk_k.cols, :]
+                g_mat = 0.5 * (g_mat + g_mat.T)
+                e_vals, q_mat = scipy.linalg.eigh(g_mat)
+                e_vals = np.maximum(e_vals, 0.0)
+                z_mat = w_mat @ q_mat
+                c_vec = q_mat.T @ (v_k.T @ beta0[blk_k.cols])
+                ab0 = a @ beta0
+                az = a @ z_mat
+                b0_b = float(beta0 @ b)
+                b0_a_b0 = float(beta0 @ ab0)
+                z_b = z_mat.T @ b
+                z_ab0 = z_mat.T @ ab0
+                z_az = z_mat.T @ az
+                diag_zaz = np.diag(z_az)
+                for g in grid:
+                    lam = 10.0 ** g
+                    scale_e = lam / (1.0 + lam * e_vals)
+                    d = scale_e * c_vec
+                    rss = max(zwz - 2.0 * (b0_b - float(d @ z_b)) + (b0_a_b0 - 2.0 * float(d @ z_ab0) + float(d @ (z_az @ d))), 0.0)
+                    edf = edf0 - float(scale_e @ diag_zaz)
+                    val = _criterion_value(rss, edf, n, criterion, gamma, phi=phi)
+                    if val < best_val - 1e-12:
+                        best_val, best_g = val, g
+            else:
+                for g in grid:
+                    m_try = base_a.copy()
+                    m_try[blk_k.cols, blk_k.cols] += (10.0 ** g) * blk_k.matrix
+                    c = _cholesky(m_try)
+                    beta = scipy.linalg.cho_solve(c, b, check_finite=False)
+                    rss = max(zwz - 2.0 * float(beta @ b) + float(beta @ a @ beta), 0.0)
+                    edf = float(np.trace(scipy.linalg.cho_solve(c, a, check_finite=False)))
+                    val = _criterion_value(rss, edf, n, criterion, gamma, phi=phi)
+                    if val < best_val - 1e-12:
+                        best_val, best_g = val, g
             if best_g != current[k]:
                 current[k], changed = best_g, True
         if not changed:
@@ -188,59 +259,77 @@ def _pirls(x: np.ndarray, y: np.ndarray, offset: np.ndarray, blocks: Sequence[_P
     n, p = x.shape
     log_lam = np.zeros(len(blocks))
     beta = np.zeros(p)
-    beta[0] = math.log(float(y.sum()) / float(np.exp(np.clip(offset, -30.0, 30.0)).sum()))
+    pos = np.flatnonzero(y > 0.0)
+    yp = y[pos]
+    y_log_y = float(np.dot(yp, np.log(yp))) if pos.size else 0.0
+    sum_y = float(np.sum(y))
+    beta[0] = math.log(sum_y / float(np.exp(np.clip(offset, -30.0, 30.0)).sum()))
 
-    def working(bet: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-        """Calcule les quantités du système quadratique de travail en `bet`."""
-        eta = np.clip(x @ bet + offset, -30.0, 30.0)
-        mu = np.exp(eta)
-        z = (eta - offset) + (y - mu) / mu
-        xw = x * mu[:, None]
-        return x.T @ xw, xw.T @ z, float(np.sum(mu * z * z))
+    def _dev(mu_vec: np.ndarray) -> float:
+        lp = (y_log_y - float(np.dot(yp, np.log(mu_vec[pos])))) if pos.size else 0.0
+        return 2.0 * (lp - sum_y + float(np.sum(mu_vec)))
 
-    a, b, zwz = working(beta)
+    xw = np.empty_like(x)
+
+    def working_from_eta(eta: np.ndarray, mu: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        """Calcule les quantités du système quadratique de travail depuis `(eta, mu)`."""
+        eta_no_off = eta - offset
+        z = eta_no_off + (y - mu) / mu
+        np.multiply(x, mu[:, None], out=xw)
+        return x.T @ xw, x.T @ (mu * eta_no_off + (y - mu)), float(np.sum(mu * z * z))
+
+    eta = np.clip(x @ beta + offset, -30.0, 30.0)
+    mu = np.exp(eta)
+    a, b, zwz = working_from_eta(eta, mu)
     # Chaque pénalité est mise à l'échelle de l'information de son bloc : lambda = 1 les équilibre.
     blocks = [_PenaltyBlock(blk.cols, blk.matrix * np.linalg.norm(a[blk.cols, blk.cols]) / max(np.linalg.norm(blk.matrix), 1e-12)) for blk in blocks]
+    block_factors = [_penalty_factor(blk.matrix) for blk in blocks]
     iterations, stable = 0, 0
     if blocks:
         for _ in range(max_iter):
             iterations += 1
-            new_log_lam = _select_lambdas(a, b, zwz, blocks, log_lam, grid, n, criterion=criterion, gamma=gamma)
+            phi_cur = max(float(np.sum((y - mu) ** 2 / mu) / max(n - p, 1.0)), 1.0) if criterion == "ubre_scaled" else 1.0
+            new_log_lam = _select_lambdas(a, b, zwz, blocks, log_lam, grid, n, criterion=criterion, gamma=gamma, phi=phi_cur, block_factors=block_factors)
             stable = stable + 1 if np.array_equal(new_log_lam, log_lam) else 0
             log_lam = new_log_lam
             s_cur = _penalty_matrix(p, blocks, 10.0**log_lam)
-            beta_new, _, _ = _solve_working(a, b, zwz, s_cur)
-            obj_cur = _poisson_deviance(y, np.exp(np.clip(x @ beta + offset, -30.0, 30.0))) + float(beta @ s_cur @ beta)
+            beta_new = _solve_working(a, b, s_cur)
+            obj_cur = _dev(mu) + float(beta @ s_cur @ beta)
             step, cand = 1.0, beta_new
-            obj_new = _poisson_deviance(y, np.exp(np.clip(x @ cand + offset, -30.0, 30.0))) + float(cand @ s_cur @ cand)
+            eta_c = np.clip(x @ cand + offset, -30.0, 30.0)
+            mu_c = np.exp(eta_c)
+            obj_new = _dev(mu_c) + float(cand @ s_cur @ cand)
             while obj_new > obj_cur and step > 1e-6:
                 step *= 0.5
                 cand = beta + step * (beta_new - beta)
-                obj_new = _poisson_deviance(y, np.exp(np.clip(x @ cand + offset, -30.0, 30.0))) + float(cand @ s_cur @ cand)
+                eta_c = np.clip(x @ cand + offset, -30.0, 30.0)
+                mu_c = np.exp(eta_c)
+                obj_new = _dev(mu_c) + float(cand @ s_cur @ cand)
             beta_delta = float(np.max(np.abs(cand - beta)))
-            beta = cand
-            a, b, zwz = working(beta)
+            beta, eta, mu = cand, eta_c, mu_c
+            a, b, zwz = working_from_eta(eta, mu)
             if stable >= 2 and beta_delta <= max(tol * 1e2, 1e-6):
                 break
     s = _penalty_matrix(p, blocks, 10.0**log_lam)
 
-    def penalized(bet: np.ndarray) -> float:
-        """Calcule la déviance de Poisson pénalisée en `bet`."""
-        return _poisson_deviance(y, np.exp(np.clip(x @ bet + offset, -30.0, 30.0))) + float(bet @ s @ bet)
-
-    obj = penalized(beta)
+    obj = _dev(mu) + float(beta @ s @ beta)
     converged = False
     for _ in range(max_iter):
         iterations += 1
-        beta_new, _, _ = _solve_working(a, b, zwz, s)
-        step, cand, obj_new = 1.0, beta_new, penalized(beta_new)
+        beta_new = _solve_working(a, b, s)
+        step, cand = 1.0, beta_new
+        eta_c = np.clip(x @ cand + offset, -30.0, 30.0)
+        mu_c = np.exp(eta_c)
+        obj_new = _dev(mu_c) + float(cand @ s @ cand)
         while obj_new > obj and step > 1e-6:
             step *= 0.5
             cand = beta + step * (beta_new - beta)
-            obj_new = penalized(cand)
+            eta_c = np.clip(x @ cand + offset, -30.0, 30.0)
+            mu_c = np.exp(eta_c)
+            obj_new = _dev(mu_c) + float(cand @ s @ cand)
         done = abs(obj - obj_new) <= tol * (abs(obj_new) + 0.1)
-        beta, obj = cand, obj_new
-        a, b, zwz = working(beta)
+        beta, eta, mu, obj = cand, eta_c, mu_c, obj_new
+        a, b, zwz = working_from_eta(eta, mu)
         if done:
             converged = True
             break
@@ -264,7 +353,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         log10_lambda_grid: Sequence[float] = _LOG10_LAMBDA_GRID,
         criterion: str = "ubre",
         gamma: float = 1.5,
-        knots: str = "hybrid",
+        knots: str = "uniform",
         boundary_quantiles: tuple[float, float] = (0.01, 0.99),
         interaction_smooths: bool = False,
         n_inter_basis: int = 5,
@@ -321,6 +410,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         self._names: Optional[tuple[str, ...]] = None
         self._slices: Optional[Mapping[str, slice]] = None
         self._covariance: Optional[np.ndarray] = None
+        self._robust_covariance: Optional[np.ndarray] = None
         self._stats: Optional[Mapping[str, Any]] = None
         self.dispersion: Optional[float] = None
         super().__init__(
@@ -411,12 +501,12 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             u = x
         return u, act
 
-    def _learn_smooth(self, variable: str, ds: PolicyDataset, transform: str = "identity", shift: float = 0.0) -> Optional[dict[str, Any]]:
-        """Apprend la base, les contraintes et la pénalité d'une spline, ou `None` si la variable est trop pauvre."""
+    def _learn_smooth(self, variable: str, ds: PolicyDataset, transform: str = "identity", shift: float = 0.0) -> tuple[Optional[dict[str, Any]], Optional[np.ndarray]]:
+        """Apprend la base, les contraintes et la pénalité d'une spline, ou `(None, None)` si la variable est trop pauvre."""
         u, act = self._scale_values(variable, ds, transform, shift)
         ua = u[act]
         if np.unique(ua).size < _MIN_DISTINCT_FOR_SMOOTH:
-            return None
+            return None, None
         exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
         w = exposure[act]
         xa = numeric_values(variable, ds)[act]
@@ -432,9 +522,10 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         penalty = null_space.T @ _difference_penalty(self._n_basis, self._penalty_order) @ null_space
         for arr in (knots, null_space):
             arr.flags.writeable = False
-        return {"kind": "s", "variable": variable, "transform": transform, "shift": float(shift), "knots": knots,
-                "u_min": lo, "u_max": hi, "x_min": float(np.min(xa)), "x_max": float(np.max(xa)),
-                "fill": float(np.median(xa)), "u_fill": fill, "null_space": null_space, "penalty": penalty}
+        sm = {"kind": "s", "variable": variable, "transform": transform, "shift": float(shift), "knots": knots,
+              "u_min": lo, "u_max": hi, "x_min": float(np.min(xa)), "x_max": float(np.max(xa)),
+              "fill": float(np.median(xa)), "u_fill": fill, "null_space": null_space, "penalty": penalty}
+        return sm, basis @ null_space
 
     def _smooth_basis(self, smooth: Mapping[str, Any], u: np.ndarray) -> np.ndarray:
         """Évalue les colonnes contraintes d'une spline aux valeurs `u`."""
@@ -469,18 +560,18 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         basis = _bspline_basis(np.where(act, u, marg["u_fill"]), marg["knots"], self._degree, marg["u_min"], marg["u_max"])
         return (basis @ marg["center"]) * act[:, None]
 
-    def _learn_tensor(self, sa: Mapping[str, Any], sb: Mapping[str, Any], ds: PolicyDataset, par_col: np.ndarray) -> Optional[list[dict[str, Any]]]:
-        """Apprend la base produit tensoriel `ti` et ses deux pénalités marginales, ou `None` si la base est vide."""
+    def _learn_tensor(self, sa: Mapping[str, Any], sb: Mapping[str, Any], ds: PolicyDataset, par_col: np.ndarray) -> tuple[Optional[list[dict[str, Any]]], Optional[np.ndarray]]:
+        """Apprend la base produit tensoriel `ti` et ses deux pénalités marginales, ou `(None, None)` si la base est vide."""
         ma, marg_a = self._tensor_marginal(ds, sa)
         mb, marg_b = self._tensor_marginal(ds, sb)
         tensor = _row_kron(ma, mb)
         if tensor.shape[1] < 2:
-            return None
+            return None, None
         ua, act_a = self._scale_values(sa["variable"], ds, sa["transform"], sa["shift"])
         ub, act_b = self._scale_values(sb["variable"], ds, sb["transform"], sb["shift"])
         act = act_a & act_b
         if not bool(act.any()):
-            return None
+            return None, None
         exposure = np.asarray(ds.column_array("admi_risk_exposure"), dtype=np.float64)
         w_full = np.where(act, exposure, 0.0)
         w_act = exposure[act]
@@ -492,14 +583,15 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         c_rows = np.vstack([w_full, w_full * ua_c, w_full * ub_c, w_full * ua_c * ub_c, w_full * par_col]) @ tensor
         null_space = _constraint_null_space(c_rows)
         if null_space.shape[1] == 0:
-            return None
+            return None, None
         ka, kb = ma.shape[1], mb.shape[1]
         da = marg_a["center"].T @ _difference_penalty(self._n_inter_basis, self._penalty_order) @ marg_a["center"]
         db = marg_b["center"].T @ _difference_penalty(self._n_inter_basis, self._penalty_order) @ marg_b["center"]
         penalties = (null_space.T @ np.kron(da, np.eye(kb)) @ null_space, null_space.T @ np.kron(np.eye(ka), db) @ null_space)
         null_space.flags.writeable = False
         base = {"kind": "ti", "variable": f"ti({sa['variable']},{sb['variable']})", "margins": (marg_a, marg_b), "null_space": null_space}
-        return [dict(base, penalty=pen) for pen in penalties]
+        parts = [dict(base, penalty=pen) for pen in penalties]
+        return parts, tensor @ null_space
 
     def _tensor_columns(self, smooth: Mapping[str, Any], ds: PolicyDataset) -> np.ndarray:
         """Évalue les colonnes contraintes d'un terme produit tensoriel `ti`."""
@@ -516,8 +608,11 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         # paramétrique de même spécification, pour qu'aucun pli de validation n'y contribue.
         spec = learn_spec_fusions(self._spec, prepared_dataset, make_model=self._fusion_glm)
         par_spec = _parametric_spec(spec)
-        design = GLMDesign.learn(par_spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
-        x_par, names_par, slices = self._build_parametric(design, prepared_dataset, years)
+        design, x_par, names_par, slices = GLMDesign.learn_and_build(par_spec, prepared_dataset, years, self._min_level_exposure, self._reference_prediction_year)
+        if self.exposure_treatment == "free":
+            slices = {**slices, LOG_EXPOSURE_TERM: slice(len(names_par), len(names_par) + 1)}
+            x_par = np.column_stack([x_par, self._log_exposure_covariate(prepared_dataset)[:, None]])
+            names_par = (*names_par, LOG_EXPOSURE_TERM)
         smooths, blocks, cols, names = [], [], [x_par], list(names_par)
         start = x_par.shape[1]
         learned: dict[str, dict[str, Any]] = {}
@@ -525,11 +620,10 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             form = par_spec.term(v).form
             transform = "log" if form == "log" else "identity"
             shift = float(design.bases[v]["shift"]) if transform == "log" else 0.0
-            sm = self._learn_smooth(v, prepared_dataset, transform, shift)
-            if sm is None:
+            sm, mat = self._learn_smooth(v, prepared_dataset, transform, shift)
+            if sm is None or mat is None:
                 continue
             learned[v] = sm
-            mat = self._smooth_columns(sm, prepared_dataset)
             k = mat.shape[1]
             sm["cols"] = slice(start, start + k)
             blocks.append(_PenaltyBlock(sm["cols"], sm.pop("penalty")))
@@ -542,10 +636,9 @@ class PoissonGAMFrequencyModel(FrequencyModel):
                 key = f"{a} x {b}"
                 if a not in learned or b not in learned or key not in slices or slices[key].stop - slices[key].start != 1:
                     continue
-                parts = self._learn_tensor(learned[a], learned[b], prepared_dataset, x_par[:, slices[key].start])
-                if parts is None:
+                parts, mat = self._learn_tensor(learned[a], learned[b], prepared_dataset, x_par[:, slices[key].start])
+                if parts is None or mat is None:
                     continue
-                mat = self._tensor_columns(parts[0], prepared_dataset)
                 k = mat.shape[1]
                 sl = slice(start, start + k)
                 sm = {key2: val for key2, val in parts[0].items() if key2 != "penalty"}
@@ -571,6 +664,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         beta = beta_s / scale
         cov = m_inv_s / np.outer(scale, scale)
         mu = np.exp(np.clip(x @ beta + offset, -30.0, 30.0))
+        robust_cov = cov @ (x.T @ (x * ((y - mu) ** 2)[:, None])) @ cov
         df_resid = max(n - edf_total, 1.0)
         phi = float(np.sum((y - mu) ** 2 / mu) / df_resid)
         loglik = float(np.sum(y * np.log(mu) - mu - scipy.special.gammaln(y + 1.0)))
@@ -591,16 +685,16 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             "df_resid": df_resid, "deviance": deviance, "mean_deviance": deviance / n, "null_deviance": _poisson_deviance(y, mu0),
             "log_likelihood": loglik, "phi_pearson": phi, "aic": aic,
             "aicc": aic + 2.0 * edf_total * (edf_total + 1.0) / max(n - edf_total - 1.0, 1.0),
-            "bic": -2.0 * loglik + edf_total * math.log(n), "gcv": n * deviance / df_resid**2,
+            "bic": -2.0 * loglik + edf_total * math.log(n), "gcv": n * deviance / max(n - self._gamma * edf_total, 1.0) ** 2,
             "ubre": deviance / n - 1.0 + 2.0 * self._gamma * edf_total / n,
             "balance": float(y.sum() / mu.sum()), "iterations": int(info["iterations"]), "converged": bool(info["converged"]),
         }
-        for arr in (beta, cov):
+        for arr in (beta, cov, robust_cov):
             arr.flags.writeable = False
         return self._fitted_copy(
             prepared_dataset,
             _spec=spec, _design=design, _smooths=tuple(MappingProxyType(s) for s in smooths), _beta=beta, _names=tuple(names),
-            _slices=MappingProxyType(slices), _covariance=cov, _stats=MappingProxyType(stats), dispersion=phi,
+            _slices=MappingProxyType(slices), _covariance=cov, _robust_covariance=robust_cov, _stats=MappingProxyType(stats), dispersion=phi,
         )
 
     def _build_parametric(self, design: GLMDesign, dataset: PolicyDataset, years: np.ndarray) -> tuple[np.ndarray, tuple[str, ...], dict[str, slice]]:
@@ -696,7 +790,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             UnfittedModelError: Si le modèle n'est pas ajusté.
         """
         self._require_fitted()
-        assert self._beta is not None and self._covariance is not None and self._names is not None and self._slices is not None
+        assert self._beta is not None and self._covariance is not None and self._robust_covariance is not None and self._names is not None and self._slices is not None
         k = int(self._stats["n_parametric"])
         owner = {0: "(constante)"}
         for term, sl in self._slices.items():
@@ -707,12 +801,15 @@ class PoissonGAMFrequencyModel(FrequencyModel):
         df_resid = float(self._stats["df_resid"])
         t_crit = float(scipy.stats.t.ppf(0.975, df=df_resid))
         se = np.sqrt(np.clip(np.diag(self._covariance)[:k], 0.0, None) * phi_eff)
+        se_r = np.sqrt(np.clip(np.diag(self._robust_covariance)[:k], 0.0, None))
         with np.errstate(divide="ignore", invalid="ignore"):
             p_q = 2.0 * scipy.stats.t.sf(np.abs(beta / se), df=df_resid)
+            p_r = 2.0 * scipy.stats.norm.sf(np.abs(beta / se_r))
         return pd.DataFrame({"column": self._names[:k], "term": [owner[i] for i in range(k)], "beta": beta, "relativity": np.exp(beta),
-                             "ci_low": np.exp(beta - t_crit * se), "ci_high": np.exp(beta + t_crit * se), "se_quasipoisson": se, "p_quasipoisson": p_q})
+                             "ci_low": np.exp(beta - t_crit * se), "ci_high": np.exp(beta + t_crit * se),
+                             "se_quasipoisson": se, "p_quasipoisson": p_q, "se_robust": se_r, "p_robust": p_r})
 
-    def smooth_effect(self, variable: str, grid: Optional[Sequence[float]] = None, *, reference: Optional[float] = None) -> pd.DataFrame:
+    def smooth_effect(self, variable: str, grid: Optional[Sequence[float]] = None, *, reference: Optional[float] = None, robust: bool = False) -> pd.DataFrame:
         """Calcule l'effet principal complet d'une variable lissée relativement à une valeur de référence.
 
         Args:
@@ -746,6 +843,11 @@ class PoissonGAMFrequencyModel(FrequencyModel):
 
         lmat = rows(xs) - rows(np.array([ref]))
         eff = lmat @ self._beta
+        if robust:
+            assert self._robust_covariance is not None
+            z_crit = float(scipy.stats.norm.ppf(0.975))
+            se = np.sqrt(np.clip(np.einsum("ij,jk,ik->i", lmat, self._robust_covariance, lmat), 0.0, None))
+            return pd.DataFrame({"x": xs, "relativity": np.exp(eff), "ci_low": np.exp(eff - z_crit * se), "ci_high": np.exp(eff + z_crit * se)})
         phi_eff = max(float(self.dispersion), 1.0)
         t_crit = float(scipy.stats.t.ppf(0.975, df=float(self._stats["df_resid"])))
         se = np.sqrt(np.clip(np.einsum("ij,jk,ik->i", lmat, self._covariance * phi_eff, lmat), 0.0, None))
@@ -773,7 +875,7 @@ class PoissonGAMFrequencyModel(FrequencyModel):
             and isinstance(getattr(self, "_pirls_tol", None), (int, float)) and self._pirls_tol > 0.0
         ):
             return False
-        learned = (self._design, self._smooths, self._beta, self._covariance, self._stats, self.dispersion)
+        learned = (self._design, self._smooths, self._beta, self._covariance, self._robust_covariance, self._stats, self.dispersion)
         if self.__dict__.get("_is_fitted", False):
             if any(v is None for v in learned):
                 return False

@@ -44,6 +44,7 @@ from actuarial_pricing.modeling.frequency.random_forest import PoissonRandomFore
 from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir  # noqa: E402
 from actuarial_pricing.modeling.validation import (  # noqa: E402
     CrossValidationReport,
+    fixed_1se_tolerance,
     fold_deviance_totals,
     oof_exposure_table,
     out_of_time_validation,
@@ -141,11 +142,14 @@ def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFreq
     """Reconstruit le modèle GBM retenu par `run_frequency_gbm.py` à partir de sa ligne de synthèse."""
     monotone = _summary_value(row, "monotone_constraints", lambda v: json.loads(str(v)), {})
     engine = backend or _summary_value(row, "backend", str, "lightgbm")
-    extra = (
-        {"max_cat_to_onehot": int(float(row["max_cat_to_onehot"]))}
-        if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"])
-        else {}
-    )
+    extra: dict[str, Any] = {}
+    if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"]):
+        extra["max_cat_to_onehot"] = int(float(row["max_cat_to_onehot"]))
+    if "cat_smooth" in row.index and pd.notna(row["cat_smooth"]):
+        extra["cat_smooth"] = float(row["cat_smooth"])
+    if "cat_l2" in row.index and pd.notna(row["cat_l2"]):
+        extra["cat_l2"] = float(row["cat_l2"])
+    eff_seed = _summary_value(row, "seed", lambda v: int(float(v)), seed)
     return GBMFrequencyModel(
         PHASE,
         ML_FEATURES,
@@ -161,7 +165,7 @@ def _gbm_from_summary(row: pd.Series, seed: int, backend: str | None) -> GBMFreq
         monotone_constraints=monotone or None,
         geo_granularity=_summary_value(row, "geo_granularity", str, _GBM_DEFAULTS["geo_granularity"]),
         min_category_exposure=_summary_value(row, "min_category_exposure", float, 1000.0),
-        random_state=seed,
+        random_state=eff_seed,
         n_jobs=_GBM_DEFAULTS["n_jobs"],
         include_risk_year=True,
         backend=engine,  # type: ignore[arg-type]
@@ -174,16 +178,19 @@ def _as_bool(value: Any) -> bool:
 
 def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str | None) -> BoostedGLMFrequencyModel:
     """Reconstruit le GLM boosté retenu par `run_frequency_boosted_glm.py` à partir de sa ligne de synthèse."""
-    extra = (
-        {"max_cat_to_onehot": int(float(row["max_cat_to_onehot"]))}
-        if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"])
-        else {}
-    )
+    extra: dict[str, Any] = {}
+    if "max_cat_to_onehot" in row.index and pd.notna(row["max_cat_to_onehot"]):
+        extra["max_cat_to_onehot"] = int(float(row["max_cat_to_onehot"]))
+    if "cat_smooth" in row.index and pd.notna(row["cat_smooth"]):
+        extra["cat_smooth"] = float(row["cat_smooth"])
+    if "cat_l2" in row.index and pd.notna(row["cat_l2"]):
+        extra["cat_l2"] = float(row["cat_l2"])
+    eff_seed = _summary_value(row, "seed", lambda v: int(float(v)), seed)
     return BoostedGLMFrequencyModel(
         glm,
         ML_FEATURES,
         n_estimators=_summary_value(row, "n_trees", lambda v: int(float(v)), 0),
-        learning_rate=_summary_value(row, "learning_rate", float, 0.02),
+        learning_rate=_summary_value(row, "learning_rate", float, _GBM_DEFAULTS["learning_rate"]),
         interaction_depth=int(row["interaction_depth"]),
         min_child_samples=int(row["min_leaf"]),
         subsample=_summary_value(row, "subsample", float, 0.5),
@@ -192,7 +199,7 @@ def _boosted_glm_from_summary(glm: Any, row: pd.Series, seed: int, backend: str 
         reg_lambda=_summary_value(row, "reg_lambda", float, 10.0),
         geo_granularity=_summary_value(row, "geo_granularity", str, "province_region"),
         min_category_exposure=_summary_value(row, "min_category_exposure", float, 1000.0),
-        random_state=seed,
+        random_state=eff_seed,
         n_jobs=_GBM_DEFAULTS["n_jobs"],
         include_risk_year=True,
         backend=backend or _summary_value(row, "backend", str, "lightgbm"),
@@ -212,7 +219,7 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
             criterion=_summary_value(gam_row, "criterion", str, "ubre"),
             gamma=_summary_value(gam_row, "gamma", float, 1.5),
             n_basis=_summary_value(gam_row, "n_basis", lambda v: int(float(v)), 12),
-            knots=_summary_value(gam_row, "knots", str, "hybrid"),
+            knots=_summary_value(gam_row, "knots", str, "uniform"),
             interaction_smooths=_summary_value(gam_row, "interaction_smooths", _as_bool, False),
         ), {})
 
@@ -263,6 +270,13 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
             nn_common["batch_size"] = int(nn_row["batch_size"])
         if "min_category_exposure" in nn_row.index and pd.notna(nn_row["min_category_exposure"]):
             nn_common["min_category_exposure"] = float(nn_row["min_category_exposure"])
+        if "activation" in nn_row.index and pd.notna(nn_row["activation"]):
+            nn_common["activation"] = str(nn_row["activation"])
+        if "optimizer" in nn_row.index and pd.notna(nn_row["optimizer"]):
+            nn_common["optimizer"] = str(nn_row["optimizer"])
+        if "output_init" in nn_row.index and pd.notna(nn_row["output_init"]):
+            nn_common["output_init"] = str(nn_row["output_init"])
+        eff_seed = _summary_value(nn_row, "seed", lambda v: int(float(v)), seed)
         stop = dict(max_epochs=300, validation_fraction=0.15) if epochs == 0 else dict(max_epochs=epochs, validation_fraction=None)
         nn = PoissonNeuralNetworkFrequencyModel(
             PHASE,
@@ -270,7 +284,7 @@ def _load_models(peril: str, root: Path, seed: int, gbm_backend: str | None) -> 
             hidden_layers=layers,
             l2_penalty=l2,
             n_networks=n_nets,
-            random_state=seed,
+            random_state=eff_seed,
             include_risk_year=True,
             **stop,
             **nn_common,
@@ -297,6 +311,18 @@ def _load_game_predictions(peril: str, root: Path, names: Sequence[str]) -> dict
         out[name] = df[col].to_numpy(dtype=np.float64)
     return out
 
+def _model_uses_feature(model: FrequencyModel, feat: str) -> bool:
+    """Indique si le modèle (ou sa composante de base) dépend de la variable `feat`."""
+    if feat in getattr(model, "features", ()) or (feat == "admi_risk_year" and getattr(model, "include_risk_year", False)):
+        return True
+    base = getattr(model, "base_model", None)
+    if base is not None and _model_uses_feature(base, feat):
+        return True
+    if isinstance(model, BoostedGLMFrequencyModel) and _model_uses_feature(model.glm, feat):
+        return True
+    return False
+
+
 def _agnostic_pdp(
     model: FrequencyModel,
     dataset: PolicyDataset,
@@ -307,6 +333,11 @@ def _agnostic_pdp(
     seed: int = 0,
 ) -> np.ndarray:
     """Calcule la dépendance partielle de la fréquence annuelle via l'interface commune des modèles."""
+    if hasattr(model, "partial_dependence"):
+        backend = getattr(model, "_backend", None)
+        if isinstance(backend, Mapping) and feature in backend.get("columns", ()):
+            pdp = model.partial_dependence(dataset, feature, grid=grid.tolist(), max_rows=max_rows, random_state=seed)
+            return pdp["annual_frequency"].to_numpy(dtype=np.float64)
     sub = dataset
     if dataset.size() > max_rows:
         idx = np.sort(np.random.default_rng(seed).choice(dataset.size(), size=max_rows, replace=False))
@@ -335,11 +366,15 @@ def _agnostic_permutation_importance(
     rows: list[dict[str, Any]] = []
     for feat in features:
         col_vals = np.asarray(val_dataset.column_array(feat))
+        uses = {name: _model_uses_feature(model, feat) for name, model in fitted_models.items()}
         deltas: dict[str, list[float]] = {name: [] for name in fitted_models}
         for _ in range(n_repeats):
             perm = col_vals[rng.permutation(n)]
             proxy = val_dataset._with_col_overrides({feat: perm})
             for name, model in fitted_models.items():
+                if not uses[name]:
+                    deltas[name].append(0.0)
+                    continue
                 dev_p = mean_poisson_deviance(y, model.predict(proxy))
                 deltas[name].append(dev_p - base_dev[name])
         for name, vals in deltas.items():
@@ -390,7 +425,6 @@ def plot_fig1_predictive(
             row = sub.loc[name]
             d = float(row["ecart_vs_glm"])
             se = float(row["et_vs_glm"])
-            won = int(row["plis_gagnes_vs_glm"])
             c = MODEL_STYLE[name]["color"]
             # Met chaque écart de pli à l'échelle totale (K * delta_k) pour le comparer à la somme.
             pts = fold_deltas[name] * fold_deltas[name].size
@@ -726,11 +760,21 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
     best_name = min(names, key=lambda n: float(fold_totals[n].sum()))
     game_preds = _load_game_predictions(peril, root, names)
 
+    vs_best_map = {
+        name: paired_fold_comparison(fold_totals[name], fold_totals[best_name], min_tolerance=0.0)
+        for name in names
+    }
+    tol_best = fixed_1se_tolerance(
+        [c.delta for c in vs_best_map.values()],
+        [c.std_error for c in vs_best_map.values()],
+        n_std_errors=1.0,
+    )
+
     rows: list[dict[str, Any]] = []
     fold_deltas_vs_glm: dict[str, np.ndarray] = {}
     for name in names:
         vs_glm = paired_fold_comparison(fold_totals[name], fold_totals["GLM"], min_tolerance=0.0)
-        vs_best = paired_fold_comparison(fold_totals[name], fold_totals[best_name], min_tolerance=0.0)
+        vs_best = vs_best_map[name]
         fold_deltas_vs_glm[name] = fold_totals[name] - fold_totals["GLM"]
         oof_total = float(fold_totals[name].sum())
         row: dict[str, Any] = {
@@ -747,7 +791,8 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
             "meilleur_cv": best_name,
             "ecart_vs_meilleur": vs_best.delta,
             "et_vs_meilleur": vs_best.std_error,
-            "dans_1_et_meilleur": bool(vs_best.delta <= vs_best.tolerance),
+            "se_1se_ref_meilleur": tol_best,
+            "dans_1_et_meilleur": bool(vs_best.delta <= tol_best),
             "equilibre_oof": balances[name],
         }
         if name in game_preds:
@@ -801,7 +846,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
     print(f"[{data.tag}] comparaison terminée en {time.time() - start:.1f} s.", flush=True)
     return summary
 
-def main() -> None:
+def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | None = None) -> None:
     """Exécute la comparaison uniformisée des modèles de fréquence sur les périls demandés."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -815,11 +860,11 @@ def main() -> None:
     parser.add_argument("--perm-repeats", type=int, default=3, help="répétitions de la permutation par variable")
     parser.add_argument("--fast", action="store_true", help="génère les figures 1, 2, 3 et 5 depuis le cache sans réajuster les modèles")
     parser.add_argument("--with-oot", action="store_true", help="ajoute la validation hors temps (out-of-time) pour tous les modèles")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = load_perils(args.input, args.perils)
+    data = {p: peril_data[p] for p in args.perils} if peril_data is not None else load_perils(args.input, args.perils)
     frames = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "comparison_all_perils", pd.concat(frames, ignore_index=True), show=True)
     print(f"[TERMINÉ] sorties comparatives dans {outdir}")

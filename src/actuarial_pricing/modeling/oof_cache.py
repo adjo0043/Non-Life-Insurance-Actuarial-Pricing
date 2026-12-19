@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
@@ -39,6 +40,9 @@ _INDICATOR_COLUMNS: tuple[str, ...] = (
     "flg_veh_age",
 )
 
+_DIGEST_CACHE: weakref.WeakKeyDictionary[PolicyDataset, dict[tuple[Any, ...], str]] = weakref.WeakKeyDictionary()
+_FOLDS_DIGEST_CACHE: weakref.WeakKeyDictionary[PolicyDataset, dict[tuple[Any, ...], str]] = weakref.WeakKeyDictionary()
+
 def _canonicalize(value: Any) -> Any:
     """Normalise récursivement une structure arbitraire en objets JSON déterministes."""
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -55,6 +59,29 @@ def _canonicalize(value: Any) -> Any:
 
 def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
     """Calcule une empreinte SHA-256 déterministe du jeu de données."""
+    col_cache = getattr(dataset, "_col_cache", {})
+    is_cache_map = isinstance(col_cache, Mapping)
+    ind_key = tuple(
+        (ind, id(col_cache[ind]))
+        for ind in _INDICATOR_COLUMNS
+        if is_cache_map and ind in col_cache
+    )
+    overridden_key = tuple(
+        (col, id(col_cache[col]))
+        for col in sorted(getattr(dataset, "_overridden_cols", ()))
+        if is_cache_map and col in col_cache
+    )
+    cache_key = (getattr(dataset, "_mod_count", 0), tuple(columns), ind_key, overridden_key)
+    bucket: Optional[dict[tuple[Any, ...], str]] = None
+    try:
+        bucket = _DIGEST_CACHE.setdefault(dataset, {})
+    except TypeError:
+        bucket = None
+    if bucket is not None:
+        cached = bucket.get(cache_key)
+        if cached is not None:
+            return cached
+
     h = hashlib.sha256()
     h.update(f"n={dataset.size()};".encode("utf-8"))
     h.update(np.ascontiguousarray(dataset.column_array("id"), dtype=np.int64).tobytes())
@@ -72,17 +99,72 @@ def _dataset_digest(dataset: PolicyDataset, columns: Sequence[str] = ()) -> str:
                 h.update("\n".join(str(v) for v in arr.tolist()).encode("utf-8"))
             else:
                 h.update(np.ascontiguousarray(arr).tobytes())
-    col_cache = getattr(dataset, "_col_cache", {})
-    if isinstance(col_cache, Mapping):
+    if is_cache_map:
         for ind in _INDICATOR_COLUMNS:
             if ind in col_cache:
                 h.update(f"|cached:{ind}:".encode("utf-8"))
                 h.update(np.ascontiguousarray(col_cache[ind]).tobytes())
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if bucket is not None:
+        bucket[cache_key] = digest
+    return digest
 
 def _transformer_spec(tr: FeatureTransformer) -> dict[str, Any]:
     """Décrit un transformateur par sa classe et ses paramètres de construction."""
     return {"class": f"{type(tr).__module__}.{type(tr).__qualname__}", "repr": repr(tr)}
+
+_MODEL_CACHE_VERSIONS: Mapping[str, int] = {
+    "PoissonGLMFrequencyModel": 2,
+    "PoissonGAMFrequencyModel": 2,
+    "PoissonRandomForestFrequencyModel": 2,
+    "GBMFrequencyModel": 2,
+    "BoostedGLMFrequencyModel": 2,
+    "PoissonNeuralNetworkFrequencyModel": 2,
+}
+
+
+def _folds_digest(
+    prepared_folds: Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]],
+) -> str:
+    """Calcule une empreinte SHA-256 déterministe d'une liste de plis préparés."""
+    bucket: Optional[dict[tuple[Any, ...], str]] = None
+    cache_key: Optional[tuple[Any, ...]] = None
+    if prepared_folds:
+        first_tr = prepared_folds[0][0]
+        try:
+            bucket = _FOLDS_DIGEST_CACHE.setdefault(first_tr, {})
+            cache_key = tuple(
+                (
+                    id(tr),
+                    getattr(tr, "_mod_count", 0),
+                    id(va),
+                    getattr(va, "_mod_count", 0),
+                    id(vi),
+                    len(vi),
+                    int(vi[0]) if len(vi) else -1,
+                    int(vi[-1]) if len(vi) else -1,
+                )
+                for tr, va, vi in prepared_folds
+            )
+        except TypeError:
+            bucket = None
+            cache_key = None
+        if bucket is not None and cache_key is not None:
+            cached = bucket.get(cache_key)
+            if cached is not None:
+                return cached
+
+    h = hashlib.sha256()
+    for train_fold, val_fold, val_idx in prepared_folds:
+        va_arr = np.ascontiguousarray(np.asarray(val_idx, dtype=np.int64))
+        h.update(va_arr.tobytes())
+        h.update(np.ascontiguousarray(train_fold.column_array("id"), dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(val_fold.column_array("id"), dtype=np.int64).tobytes())
+    digest = h.hexdigest()
+    if bucket is not None and cache_key is not None:
+        bucket[cache_key] = digest
+    return digest
+
 
 def _model_spec(
     model: ActuarialModel,
@@ -104,6 +186,7 @@ def _model_spec(
             base_entry["offset_digest"] = hashlib.sha256(base_offset.tobytes()).hexdigest()
     spec: dict[str, Any] = {
         "class": f"{type(model).__module__}.{type(model).__qualname__}",
+        "model_version": int(_MODEL_CACHE_VERSIONS.get(type(model).__qualname__, 1)),
         "phase": model.phase.name,
         "features": list(model.features),
         "include_risk_year": bool(model.include_risk_year),
@@ -145,6 +228,7 @@ def build_cv_signature(
     strategy: str = "stratified_kfold",
     random_state: Optional[int] = 42,
     ignore_hyperparams: frozenset[str] = frozenset(),
+    prepared_folds: Optional[Sequence[tuple[PolicyDataset, PolicyDataset, Sequence[int]]]] = None,
 ) -> str:
     """Construit la signature JSON canonique identifiant un passage de validation croisée.
 
@@ -169,6 +253,8 @@ def build_cv_signature(
         "transformers": [_transformer_spec(tr) for tr in transformers],
         "model": _model_spec(model, ignore_hyperparams=ignore_hyperparams, dataset=dataset),
     }
+    if prepared_folds is not None:
+        payload["folds_digest"] = _folds_digest(prepared_folds)
     return json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 def _cache_paths(cache_dir: Path, model_key: str, signature: str) -> tuple[Path, Path]:
@@ -333,6 +419,7 @@ def cached_cross_validate(
         sig = build_cv_signature(
             dataset, model, transformers,
             n_splits=n_splits, strategy=strategy, random_state=random_state, ignore_hyperparams=ignore_hyperparams,
+            prepared_folds=prepared_folds,
         )
         hit = load_cached_oof_cv(cache_dir, model_key, sig, expected_size=dataset.size(), require_oof=False)
         if hit is not None:
@@ -381,6 +468,7 @@ def cached_cross_validate_with_oof(
         sig = build_cv_signature(
             dataset, model, transformers,
             n_splits=n_splits, strategy="stratified_kfold", random_state=random_state, ignore_hyperparams=ignore_hyperparams,
+            prepared_folds=prepared_folds,
         )
         hit = load_cached_oof_cv(cache_dir, model_key, sig, expected_size=dataset.size(), require_oof=True)
         if hit is not None and hit[1] is not None and hit[2] is not None:
@@ -428,6 +516,7 @@ def cached_out_of_fold(
         sig = build_cv_signature(
             dataset, model, transformers,
             n_splits=n_splits, strategy="stratified_kfold", random_state=random_state, ignore_hyperparams=ignore_hyperparams,
+            prepared_folds=prepared_folds,
         )
         hit = load_cached_oof_cv(cache_dir, model_key, sig, expected_size=dataset.size(), require_oof=True)
         if hit is not None and hit[1] is not None and hit[2] is not None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -30,7 +31,7 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 
 from actuarial_pricing.modeling.frequency.neural_network import PoissonNeuralNetworkFrequencyModel  # noqa: E402
 from actuarial_pricing.modeling.oof_cache import build_cv_signature, load_cached_oof_cv, resolve_oof_cache_dir, save_cached_oof_cv  # noqa: E402
-from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report, paired_fold_comparison  # noqa: E402
+from actuarial_pricing.modeling.validation import _poisson_deviance, build_cv_report, fixed_1se_tolerance, paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     BLUE,
     CV_SEED,
@@ -55,8 +56,8 @@ from _common import (  # noqa: E402
 # Grilles par péril ; durée 0 : arrêt sur 15 % tenus à l'écart, sinon nombre fixe d'époques sur 100 % du pli.
 # Sur BI (sinistres rares), les durées fixes évitent le bruit d'un sous-échantillon d'arrêt à ~27 sinistres.
 GRIDS: dict[str, dict[str, tuple]] = {
-    "md": {"layers": ((5,), (10,), (20,), (10, 5)), "l2": (3e-5, 1e-4, 2.5e-4), "epochs": (0, 20, 40)},
-    "bi": {"layers": ((2,), (4,), (8,)), "l2": (3e-5, 1e-4, 2e-4), "epochs": (15, 25, 40)},
+    "md": {"layers": ((5,), (10,), (20,), (10, 5)), "l2": (3e-5, 1e-4, 2.5e-4), "epochs": (0, 10, 20, 40, 60, 80)},
+    "bi": {"layers": ((2,), (4,), (8,)), "l2": (3e-5, 1e-4, 2e-4), "epochs": (0, 5, 10, 15, 25, 40)},
 }
 N_NETWORKS = 5
 COMMON = dict(
@@ -83,19 +84,20 @@ def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.Data
     ref_totals = fold_totals[min_pos]
 
     enriched = grid.copy()
-    n_weights_col, deltas, ses, within = [], [], [], []
+    n_weights_col, deltas, ses = [], [], []
     for pos, row in enumerate(enriched.itertuples(index=False)):
         layers_tup = tuple(int(h) for h in str(row.layers).split("-"))
         n_weights_col.append(_count_weights(n_in, layers_tup))
         comp = paired_fold_comparison(fold_totals[pos], ref_totals, min_tolerance=0.0, n_std_errors=1.0)
         deltas.append(float(comp.delta))
         ses.append(float(comp.std_error))
-        within.append(bool(comp.delta <= comp.tolerance))
 
+    tol = fixed_1se_tolerance(deltas, ses, n_std_errors=1.0)
     enriched["n_weights"] = n_weights_col
     enriched["delta_vs_min"] = deltas
     enriched["se_vs_min"] = ses
-    enriched["within_1se"] = within
+    enriched["se_1se_ref"] = tol
+    enriched["within_1se"] = [bool(d <= tol) for d in deltas]
 
     eligible = enriched[enriched["within_1se"]]
     best_idx = min(
@@ -104,6 +106,7 @@ def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.Data
             int(enriched.loc[idx, "n_weights"]),
             len(str(enriched.loc[idx, "layers"]).split("-")),
             -float(enriched.loc[idx, "l2"]),
+            int(enriched.loc[idx, "epochs"]) if int(enriched.loc[idx, "epochs"]) > 0 else 10**9,
             float(enriched.loc[idx, "dev_cv"]),
         ),
     )
@@ -115,9 +118,7 @@ def _select_1se(grid: pd.DataFrame, data: PerilData, n_in: int) -> tuple[pd.Data
 def _nn(layers: tuple[int, ...], l2: float, epochs: int, seed: int, *, geo_granularity: str | None = None) -> PoissonNeuralNetworkFrequencyModel:
     """Construit un ensemble de réseaux de neurones de fréquence pour un réglage donné."""
     stop = dict(max_epochs=300, validation_fraction=0.15) if epochs == 0 else dict(max_epochs=epochs, validation_fraction=None)
-    common = dict(COMMON)
-    if geo_granularity is not None:
-        common["geo_granularity"] = geo_granularity
+    common = dict(COMMON) if geo_granularity is None else {**COMMON, "geo_granularity": geo_granularity}
     return PoissonNeuralNetworkFrequencyModel(PHASE, ML_FEATURES, hidden_layers=layers, l2_penalty=l2, n_networks=N_NETWORKS,
                                               random_state=seed, include_risk_year=True, **stop, **common)
 
@@ -147,11 +148,12 @@ def _evaluate_fixed(layers: tuple[int, ...], l2: float, epochs: tuple[int, ...],
         scores: dict[int, list[float]] = {ep: [] for ep in epochs}
         for k, (tr_f, va_f, va_idx) in enumerate(data.folds):
             ckpts = _nn(layers, l2, max(epochs), seed).fit_epoch_checkpoints(tr_f, epochs)
+            preds = PoissonNeuralNetworkFrequencyModel.predict_checkpoints(ckpts, va_f)
+            y_va = np.asarray(va_f.column_array("claim_number"), dtype=np.float64)
             fids[va_idx] = k
             for ep in epochs:
-                pred = ckpts[ep].predict(va_f)
-                oofs[ep][va_idx] = pred
-                scores[ep].append(float(_poisson_deviance(ckpts[ep]._claim_counts(va_f), pred)))
+                oofs[ep][va_idx] = preds[ep]
+                scores[ep].append(float(_poisson_deviance(y_va, preds[ep])))
         fold_weights = [len(va_idx) for _, _, va_idx in data.folds]
         for ep in epochs:
             report = build_cv_report(scores[ep], fold_weights=fold_weights)
@@ -253,7 +255,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
           f"terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-def main() -> None:
+def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | None = None) -> None:
     """Lance l'ajustement du réseau de neurones pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -262,11 +264,11 @@ def main() -> None:
     parser.add_argument("--outdir", "-o", default="outputs/frequence_nn")
     parser.add_argument("--perils", nargs="+", choices=PERILS, default=list(PERILS))
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--jobs", type=int, default=2, help="réglages évalués en parallèle")
-    args = parser.parse_args()
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 2, 4), help="réglages évalués en parallèle")
+    args = parser.parse_args(argv)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = load_perils(args.input, args.perils)
+    data = {p: peril_data[p] for p in args.perils} if peril_data is not None else load_perils(args.input, args.perils)
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_nn", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")

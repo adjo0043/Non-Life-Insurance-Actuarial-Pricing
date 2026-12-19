@@ -166,7 +166,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> dict:
     print(f"[{data.tag}] terminé en {time.time() - start:.0f} s.", flush=True)
     return row
 
-def main() -> None:
+def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | None = None) -> None:
     """Lance l'ajustement du GAM de fréquence pour les périls demandés en ligne de commande."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -176,10 +176,10 @@ def main() -> None:
     parser.add_argument("--perils", nargs="+", choices=PERILS, default=list(PERILS))
     parser.add_argument("--gamma", type=float, default=1.5, help="facteur de parcimonie du critère UBRE (>= 1)")
     parser.add_argument("--no-interaction-smooths", action="store_true", help="n'essaie pas les lissages ti(x_a, x_b)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    data = load_perils(args.input, args.perils)
+    data = {p: peril_data[p] for p in args.perils} if peril_data is not None else load_perils(args.input, args.perils)
     rows = [run_peril(data[p], args, outdir) for p in args.perils]
     save_table(outdir, "summary_gam", pd.DataFrame(rows), show=True)
     print(f"[TERMINÉ] sorties dans {outdir}")
