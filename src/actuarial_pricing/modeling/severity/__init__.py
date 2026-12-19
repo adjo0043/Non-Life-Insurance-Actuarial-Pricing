@@ -1,28 +1,23 @@
-"""Sous-package regroupant les modèles de sévérité (coût moyen) des sinistres."""
+"""Modèles de sévérité (coût moyen par sinistre)."""
 
 from .baseline import BaselineMeanSeverityModel
-from .composite import (
-    AttritionalSeverityModel,
-    CompositeSplicedSeverityModel,
-    ExceedancePropensityModel,
-    GPDExcessSeverityModel,
-)
+from .composite import CompositeSplicedSeverityModel
 from .gam import GAMSeverityModel
-from .gbm import GBMSeverityModel
+from .gbm import GBMSeverityModel, load_severity_gbm
 from .glm import GammaGLMSeverityModel, load_severity_glm
-from .neural_net import NeuralNetSeverityModel
-from .random_forest import RandomForestSeverityModel
+from .neural_net import NeuralNetSeverityModel, load_severity_nn
+from .random_forest import RandomForestSeverityModel, load_severity_rf
 
 __all__ = [
-    "AttritionalSeverityModel",
     "BaselineMeanSeverityModel",
     "CompositeSplicedSeverityModel",
-    "ExceedancePropensityModel",
     "GAMSeverityModel",
     "GBMSeverityModel",
-    "GPDExcessSeverityModel",
     "GammaGLMSeverityModel",
     "NeuralNetSeverityModel",
     "RandomForestSeverityModel",
+    "load_severity_gbm",
     "load_severity_glm",
+    "load_severity_nn",
+    "load_severity_rf",
 ]
