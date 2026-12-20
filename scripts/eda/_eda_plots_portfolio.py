@@ -13,6 +13,7 @@ import scipy.spatial.distance as ssd
 import seaborn as sns
 
 from actuarial_pricing import (
+    DEFAULT_CRAMERS_CATEGORICAL_FEATURES,
     DEFAULT_CRAMERS_NUMERIC_FEATURES,
     DEFAULT_NUMERICAL_FEATURES,
     DRIVER_AGE_CAPPING_BOUNDS,
@@ -66,9 +67,9 @@ def plot_fig1_data_quality(
             if col_name == "driv_y_age" and "driv_y_add_flg" in df.columns:
                 na_flg1 = df.loc[df["driv_y_add_flg"] == 1, col_name].isna().mean() * 100.0
                 extra = f" (si flg=1: {na_flg1:.1f}%)"
-            ax_miss.text(v + 1.4, i, f"{v:.1f}%{extra}", va="center", fontsize=8.0, fontweight="bold")
+            ax_miss.text(v + 1.4, i, f"{v:.1f}%{extra}", va="center", fontsize=8.6, fontweight="bold")
         ax_miss.set_yticks(y_pos)
-        ax_miss.set_yticklabels(miss_disp.index)
+        ax_miss.set_yticklabels(miss_disp.index, fontsize=8.8)
         ax_miss.set_ylim(-0.5, len(miss_disp) - 0.3)
         ax_miss.set_xlim(0, max(118.0, float(miss_disp.max()) * 1.45))
         ax_miss.set_xlabel("Proportion de NA (%)")
@@ -134,10 +135,10 @@ def plot_fig1_data_quality(
                 ax.axvline(bounds[1], color="#444444", ls="--", lw=1.0)
 
         ax.set_ylim(0, ax.get_ylim()[1] * 1.25)
-        ax.set_title(title, fontsize=10.0)
-        ax.set_xlabel(xlabel_full, fontsize=8.8)
-        ax.set_ylabel("Polices", fontsize=8.8)
-        ax.legend(loc="upper left" if col in ("driv_m_age", "admi_risk_exposure") else "upper right", fontsize=7.4)
+        ax.set_title(title, fontsize=10.6)
+        ax.set_xlabel(xlabel_full, fontsize=9.2)
+        ax.set_ylabel("Polices", fontsize=9.2)
+        ax.legend(loc="upper left" if col in ("driv_m_age", "admi_risk_exposure") else "upper right", fontsize=8.2)
         sns.despine(ax=ax)
 
     out_p = Path(out_dir) / "fig01_eda_qualite_et_bornes.png"
@@ -285,6 +286,127 @@ def plot_fig2_categorical_and_temporal(
     save_figure(fig, str(out_p))
     return out_p
 
+def plot_fig2b_temporal_drift(
+    drift_df: pd.DataFrame,
+    age_by_year_df: pd.DataFrame,
+    out_dir: str | Path,
+) -> Path:
+    """Trace la dérive temporelle du mix de portefeuille et de l'âge conducteur (2021–2024).
+
+    Args:
+        drift_df: Tableau synthétique annuel issu de `audit_portfolio_temporal_drift`.
+        age_by_year_df: Tableau annuel issu de `audit_driver_age_by_year`.
+        out_dir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin de l'image générée.
+    """
+    d = drift_df.sort_values("admi_risk_year").reset_index(drop=True)
+    a = age_by_year_df.sort_values("admi_risk_year").reset_index(drop=True)
+    years = d["admi_risk_year"].astype(int).to_numpy()
+    x = np.arange(len(years))
+
+    fig, axes = plt.subplots(2, 2, figsize=(14.5, 8.8))
+    plt.subplots_adjust(hspace=0.34, wspace=0.32, top=0.90)
+
+    # A. Âge conducteur principal
+    ax = axes[0, 0]
+    q25 = a["driv_m_age_q25"].to_numpy(dtype=np.float64)
+    q75 = a["driv_m_age_q75"].to_numpy(dtype=np.float64)
+    med = a["driv_m_age_median"].to_numpy(dtype=np.float64)
+    wmean = a["driv_m_age_weighted_mean"].to_numpy(dtype=np.float64)
+    ax.fill_between(x, q25, q75, color=PALETTE["sky"], alpha=0.28, label="IQR [Q25 ; Q75]")
+    ax.plot(x, med, "-s", color=PALETTE["blue"], lw=1.8, ms=6, label="Médiane")
+    ax.plot(x, wmean, "--o", color=PALETTE["orange"], lw=1.8, ms=6, label="Moyenne pondérée")
+    for xi, (wm, n_lt, n_gt) in enumerate(zip(wmean, a["driv_m_age_below_min"], a["driv_m_age_above_max"])):
+        ax.annotate(f"<18:{int(n_lt)}\n>80:{int(n_gt)}", (xi, q75[xi]), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=8.0, color=PALETTE["grey"])
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(y) for y in years])
+    ax.set_ylabel("Âge (ans)")
+    ax.set_ylim(float(np.min(q25)) - 4.0, float(np.max(q75)) + 10.0)
+    ax.set_title("A. Âge conducteur principal (driv_m_age)")
+    ax.legend(loc="lower right", fontsize=8.5)
+    sns.despine(ax=ax)
+
+    # B. Valeur & puissance moyennes pondérées
+    ax = axes[0, 1]
+    val_k = d["veh_value_moy_pond"].to_numpy(dtype=np.float64) / 1000.0
+    pwr = d["veh_power_moy_pond"].to_numpy(dtype=np.float64)
+    l1 = ax.plot(x, val_k, "-o", color=PALETTE["blue"], lw=1.9, ms=6, label="Valeur moyenne (k€, gauche)")
+    ax.set_ylabel("Valeur véhicule (k€)", color=PALETTE["blue"])
+    ax.tick_params(axis="y", labelcolor=PALETTE["blue"])
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(y) for y in years])
+    ax2 = ax.twinx()
+    l2 = ax2.plot(x, pwr, "--s", color=PALETTE["orange"], lw=1.9, ms=6, label="Puissance moyenne (kW, droite)")
+    ax2.set_ylabel("Puissance (kW)", color=PALETTE["orange"])
+    ax2.tick_params(axis="y", labelcolor=PALETTE["orange"])
+    ax.set_title("B. Valeur & puissance moyennes pondérées")
+    lines = l1 + l2
+    ax.legend(lines, [ln.get_label() for ln in lines], loc="upper left", fontsize=8.4)
+    ax.spines["top"].set_visible(False)
+    ax2.spines["top"].set_visible(False)
+
+    # C. Âge véhicule & ancienneté contrat
+    ax = axes[1, 0]
+    v_age = d["veh_age_moy_pond"].to_numpy(dtype=np.float64)
+    sen = d["cont_seniority_moy_pond"].to_numpy(dtype=np.float64)
+    ax.plot(x, v_age, "-o", color=PALETTE["green"], lw=1.9, ms=6, label="Âge véhicule (veh_age)")
+    ax.plot(x, sen, "--^", color=PALETTE["purple"], lw=1.9, ms=6, label="Ancienneté contrat (cont_seniority)")
+    for xi, (va, sn) in enumerate(zip(v_age, sen)):
+        ax.annotate(f"{va:.2f}", (xi, va), xytext=(0, 7), textcoords="offset points", ha="center", fontsize=8.1, color=PALETTE["green"])
+        ax.annotate(f"{sn:.2f}", (xi, sn), xytext=(0, -13), textcoords="offset points", ha="center", fontsize=8.1, color=PALETTE["purple"])
+    ax.set_ylim(float(np.min(sen)) - 0.35, float(np.max(v_age)) + 0.35)
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(y) for y in years])
+    ax.set_xlabel("Exercice de risque (admi_risk_year)")
+    ax.set_ylabel("Années (moyenne pondérée)")
+    ax.set_title("C. Âge moyen du parc & ancienneté contrat")
+    ax.legend(loc="best", fontsize=8.5)
+    sns.despine(ax=ax)
+
+    # D. Mix carburant (barres empilées) & exposition moyenne (courbe droite)
+    ax = axes[1, 1]
+    fuel_specs = [
+        ("part_petrol_pct", "Essence", PALETTE["blue"]),
+        ("part_gasoil_pct", "Diesel (gasoil)", PALETTE["grey"]),
+        ("part_hybrid_pct", "Hybride", PALETTE["green"]),
+        ("part_electricity_pct", "Électrique", PALETTE["orange"]),
+        ("part_autres_carburants_pct", "Autres", PALETTE["purple"]),
+    ]
+    bottom = np.zeros(len(years), dtype=np.float64)
+    bar_handles = []
+    for col, lbl, clr in fuel_specs:
+        if col not in d.columns:
+            continue
+        vals = d[col].to_numpy(dtype=np.float64)
+        if float(np.max(vals)) <= 0.05:
+            continue
+        h = ax.bar(x, vals, bottom=bottom, width=0.58, color=clr, edgecolor="#222222", lw=0.6, alpha=0.84, label=lbl)
+        bar_handles.append(h)
+        bottom += vals
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(y) for y in years])
+    ax.set_xlabel("Exercice de risque (admi_risk_year)")
+    ax.set_ylabel("Part de l'exposition (%)")
+    ax.set_ylim(0, 108)
+    ax2 = ax.twinx()
+    expo_m = d["exposition_moyenne"].to_numpy(dtype=np.float64)
+    l_exp = ax2.plot(x, expo_m, "-D", color=PALETTE["black"], lw=2.0, ms=6.2, label="Expo moyenne (AP, droite)")
+    ax2.set_ylabel("Exposition moyenne (AP/police)", color=PALETTE["black"])
+    ax2.set_ylim(max(0.0, float(np.min(expo_m)) - 0.12), float(np.max(expo_m)) + 0.12)
+    ax.set_title("D. Mix carburant & exposition moyenne")
+    all_h = [bh for bh in bar_handles] + l_exp
+    all_lbl = [bh.get_label() for bh in bar_handles] + [l_exp[0].get_label()]
+    ax.legend(all_h, all_lbl, loc="lower left", fontsize=7.8, ncol=2)
+    ax.spines["top"].set_visible(False)
+    ax2.spines["top"].set_visible(False)
+
+    fig.suptitle("Dérive temporelle du mix de portefeuille (2021–2024, échantillon train)", fontsize=12.5, fontweight="bold")
+    out_p = Path(out_dir) / "fig02b_eda_derive_temporelle_mix.png"
+    save_figure(fig, str(out_p))
+    return out_p
+
 def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str | Path) -> Path:
     """Trace la fréquence empirique et l'exposition par tranche d'âge du conducteur et par année.
 
@@ -399,12 +521,12 @@ def plot_fig4_correlations(
     Returns:
         Chemin de l'image générée.
     """
-    fig, (ax_spear, ax_cat) = plt.subplots(1, 2, figsize=(16.2, 7.2))
-    plt.subplots_adjust(wspace=0.36)
+    fig, (ax_spear, ax_cat) = plt.subplots(1, 2, figsize=(17.6, 8.0))
+    plt.subplots_adjust(wspace=0.34)
 
     ds_use = clipped_ds if clipped_ds is not None else QuantileClipper().fit(train_ds).transform_dataset(train_ds)
 
-    num_cols = [c for c in DEFAULT_NUMERICAL_FEATURES if c != "veh_years_claim_free" and c in df.columns]
+    num_cols = [c for c in (*DEFAULT_NUMERICAL_FEATURES, "admi_risk_exposure") if c != "veh_years_claim_free" and c in df.columns]
     sp_res = compute_spearman_matrix(ds_use, columns=num_cols, weights="exposure")
     sp_df = pd.DataFrame(sp_res.matrix, index=sp_res.feature_names, columns=sp_res.feature_names)
     sp_ord = _cluster_order(sp_df)
@@ -413,18 +535,25 @@ def plot_fig4_correlations(
 
     sns.heatmap(
         sp_df, mask=mask_sp, cmap="RdBu_r", vmin=-1.0, vmax=1.0, center=0.0,
-        annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 8.5},
+        annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 8.4},
         cbar_kws={"label": "rho de Spearman", "shrink": 0.80}, ax=ax_spear,
     )
-    ax_spear.set_title("A. Spearman pondéré (clustering hiérarchique)\n[hors veh_years_claim_free : 71,2 % NA]")
+    ax_spear.set_title("A. Spearman pondéré (clustering hiérarchique)\n[inclut admi_risk_exposure ; hors veh_years_claim_free : 71,2 % NA]", pad=12)
     ax_spear.set_xticklabels(ax_spear.get_xticklabels(), rotation=35, ha="right")
     ax_spear.set_yticklabels(ax_spear.get_yticklabels(), rotation=0)
 
+    cramer_num_cols = ("driv_m_age", "veh_age", "veh_power", "veh_value", "veh_weight", "cont_seniority", "admi_risk_exposure")
+    cramer_cols = [c for c in (*DEFAULT_CRAMERS_CATEGORICAL_FEATURES, *cramer_num_cols) if c in df.columns]
     flag_cols = [c for c in ("flg_missing_ycf", "flg_driv_m_age", "flg_veh_age") if c in df.columns]
     cr_res = compute_cramers_v_matrix(
-        ds_use, n_bins=5, extra_arrays={c: df[c].to_numpy() for c in flag_cols}, weights="exposure",
+        ds_use,
+        columns=cramer_cols,
+        n_bins=5,
+        extra_arrays={c: df[c].to_numpy() for c in flag_cols},
+        weights="exposure",
     )
-    cr_labels = [f"{name}_bin" if name in DEFAULT_CRAMERS_NUMERIC_FEATURES else name for name in cr_res.feature_names]
+    cramer_num_set = set(cramer_num_cols) | set(DEFAULT_CRAMERS_NUMERIC_FEATURES)
+    cr_labels = [f"{name}_bin" if name in cramer_num_set else name for name in cr_res.feature_names]
     cr_df = pd.DataFrame(cr_res.matrix, index=cr_labels, columns=cr_labels)
     cr_ord = _cluster_order(cr_df)
     cr_df = cr_df.loc[cr_ord, cr_ord]
@@ -432,13 +561,93 @@ def plot_fig4_correlations(
 
     sns.heatmap(
         cr_df, mask=mask_cr, cmap="YlGnBu", vmin=0.0, vmax=1.0,
-        annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 7.5},
+        annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 7.3},
         cbar_kws={"label": "V de Cramér pondéré", "shrink": 0.80}, ax=ax_cat,
     )
-    ax_cat.set_title("B. V de Cramér pondéré (regroupé par blocs de dépendance)\n[Catégorielles, année, indicatrices + continues en 5 quantiles]")
+    ax_cat.set_title("B. V de Cramér pondéré (regroupé par blocs de dépendance)\n[Catégorielles, année, indicatrices + 7 continues en 5 quantiles]", pad=12)
     ax_cat.set_xticklabels(ax_cat.get_xticklabels(), rotation=35, ha="right")
     ax_cat.set_yticklabels(ax_cat.get_yticklabels(), rotation=0)
 
     out_p = Path(out_dir) / "fig04_eda_colinearite_spearman_cramer.png"
+    save_figure(fig, str(out_p))
+    return out_p
+
+def plot_fig4b_pca_diagnostics(
+    pca_res: dict[str, np.ndarray],
+    pca_cols: tuple[str, ...],
+    out_dir: str | Path,
+) -> Path:
+    """Trace l'éboulis des valeurs propres et le cercle des corrélations (PC1–PC2) de l'ACP pondérée.
+
+    Args:
+        pca_res: Dictionnaire retourné par `compute_pca_diagnostics`.
+        pca_cols: Noms des variables incluses dans l'ACP.
+        out_dir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin de l'image générée.
+    """
+    eig = np.asarray(pca_res["eigenvalues"], dtype=np.float64)
+    evr = np.asarray(pca_res["explained_variance_ratio"], dtype=np.float64) * 100.0
+    cvr = np.asarray(pca_res["cumulative_variance_ratio"], dtype=np.float64) * 100.0
+    cond = np.asarray(pca_res["condition_indices"], dtype=np.float64)
+    load = np.asarray(pca_res["loadings"], dtype=np.float64)
+
+    fig, (ax_scree, ax_circ) = plt.subplots(1, 2, figsize=(14.5, 6.2))
+    plt.subplots_adjust(wspace=0.34, top=0.88)
+
+    # A. Éboulis + variance cumulée
+    x = np.arange(eig.size)
+    bars = ax_scree.bar(x, eig, color=PALETTE["blue"], edgecolor="#222222", alpha=0.86, width=0.62, label="Valeur propre (λ)")
+    ax_scree.axhline(1.0, color=PALETTE["orange"], ls="--", lw=1.3, label="Seuil de Kaiser (λ = 1)")
+    for b, ev in zip(bars, evr):
+        ax_scree.text(b.get_x() + b.get_width() / 2, b.get_height() + 0.04, f"{ev:.1f}%", ha="center", fontsize=8.4, fontweight="bold")
+    ax_scree.set_xticks(x)
+    ax_scree.set_xticklabels([f"PC{i + 1}" for i in range(eig.size)])
+    ax_scree.set_ylabel("Valeur propre (λ)", color=PALETTE["blue"])
+    ax_scree.set_ylim(0, float(np.max(eig)) * 1.24)
+    ax2 = ax_scree.twinx()
+    l_cum = ax2.plot(x, cvr, "-o", color=PALETTE["green"], lw=2.0, ms=6, label="Variance cumulée (%)")
+    ax2.set_ylabel("Variance expliquée cumulée (%)", color=PALETTE["green"])
+    ax2.set_ylim(0, 108)
+    ax_scree.set_title(f"A. Éboulis des valeurs propres\n(indice de conditionnement max = {float(np.max(cond)):.2f})")
+    h1, lb1 = ax_scree.get_legend_handles_labels()
+    h2, lb2 = ax2.get_legend_handles_labels()
+    ax_scree.legend(h1 + h2, lb1 + lb2, loc="center right", fontsize=8.4)
+    ax_scree.spines["top"].set_visible(False)
+    ax2.spines["top"].set_visible(False)
+
+    # B. Cercle des corrélations PC1 vs PC2
+    theta = np.linspace(0, 2 * np.pi, 360)
+    ax_circ.plot(np.cos(theta), np.sin(theta), color="#666666", lw=1.2)
+    ax_circ.axhline(0, color="#CCCCCC", lw=0.9, ls="--")
+    ax_circ.axvline(0, color="#CCCCCC", lw=0.9, ls="--")
+
+    veh_block = {"veh_power", "veh_weight", "veh_value"}
+    for i, name in enumerate(pca_cols):
+        cx, cy = float(load[i, 0]), float(load[i, 1])
+        clr = PALETTE["orange"] if name in veh_block else (PALETTE["green"] if name == "admi_risk_exposure" else PALETTE["blue"])
+        ax_circ.arrow(0.0, 0.0, cx, cy, head_width=0.04, head_length=0.045, fc=clr, ec=clr, lw=1.8, length_includes_head=True, zorder=3)
+        dx = 0.05 if cx >= 0 else -0.05
+        dy = 0.06 if cy >= 0 else -0.07
+        ha = "left" if cx >= 0 else "right"
+        if name == "veh_power":
+            dy += 0.10
+        elif name == "veh_weight":
+            dy -= 0.06
+        elif name == "veh_value":
+            dy -= 0.12
+        ax_circ.text(cx + dx, cy + dy, name, fontsize=9.0, fontweight="bold", color=clr, ha=ha, va="center")
+
+    ax_circ.set_xlim(-1.28, 1.28)
+    ax_circ.set_ylim(-1.18, 1.18)
+    ax_circ.set_aspect("equal", adjustable="box")
+    ax_circ.set_xlabel(f"PC1 ({evr[0]:.1f} % de variance)")
+    ax_circ.set_ylabel(f"PC2 ({evr[1]:.1f} % de variance)")
+    ax_circ.set_title("B. Cercle des corrélations (PC1–PC2)\n[orange : bloc véhicule ; vert : exposition]")
+    sns.despine(ax=ax_circ)
+
+    fig.suptitle("ACP normée pondérée par l'exposition (variables numériques écrêtées)", fontsize=12.5, fontweight="bold")
+    out_p = Path(out_dir) / "fig04b_eda_acp_colinearite.png"
     save_figure(fig, str(out_p))
     return out_p

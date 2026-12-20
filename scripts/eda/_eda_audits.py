@@ -33,6 +33,11 @@ from actuarial_pricing.analytics import (
     one_way_claims_table,
     severity_inflation_index,
 )
+from actuarial_pricing.analytics.correlation import (
+    DEFAULT_PCA_FEATURES,
+    audit_driver_age_by_year,
+    compute_pca_diagnostics,
+)
 from actuarial_pricing.preprocessing import QuantileClipper
 
 from _eda_style import (
@@ -571,6 +576,7 @@ def _consistency_rules(ds: PolicyDataset) -> list[tuple[str, str, str, np.ndarra
          power_to_weight > SUPERCAR_POWER_TO_WEIGHT_KW_PER_KG),
         ("R06", "à vérifier", "Voiture à une seule place", is_car & (seats == 1.0)),
         ("R07", "incohérent", f"Conducteur principal de moins de {B_LICENCE_MIN_AGE} ans", m_age < B_LICENCE_MIN_AGE),
+        ("R07b", "à vérifier", f"Conducteur principal de plus de {DRIVER_AGE_CAPPING_BOUNDS[1]} ans", m_age > float(DRIVER_AGE_CAPPING_BOUNDS[1])),
         ("R08", "à vérifier", f"Conducteur additionnel de moins de {ACCOMPANIED_DRIVING_MIN_AGE} ans",
          y_age < ACCOMPANIED_DRIVING_MIN_AGE),
         ("R09", "à vérifier", f"Ancienneté du contrat > âge du conducteur principal - {B_LICENCE_MIN_AGE}",
@@ -753,6 +759,276 @@ def print_complementary_eda_diagnostics(
     results.update(audit_vehicle_quantiles(train_ds))
     results.update(audit_record_consistency(train_ds, game_ds))
     return results
+
+def audit_data_dictionary(
+    filepath: str,
+    train_ds: PolicyDataset,
+    game_ds: PolicyDataset,
+) -> dict[str, object]:
+    """Construit le dictionnaire exhaustif des colonnes du CSV source (train et game).
+
+    Args:
+        filepath: Chemin du fichier CSV source (`Data/sample_auto_ulb.csv`).
+        train_ds: Jeu d'entraînement filtré et validé.
+        game_ds: Jeu d'évaluation validé.
+
+    Returns:
+        Dictionnaire contenant le tableau `data_dictionary` (une ligne par colonne CSV).
+    """
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+        header_line = f.readline().lstrip("\ufeff")
+    sep = ";" if ";" in header_line else ","
+    raw = pd.read_csv(filepath, sep=sep, encoding="utf-8", low_memory=False)
+    raw["id"] = pd.to_numeric(raw["id"], errors="coerce")
+
+    train_ids = set(np.asarray(train_ds.column_array("id"), dtype=np.int64).tolist())
+    game_ids = set(np.asarray(game_ds.column_array("id"), dtype=np.int64).tolist()) if game_ds.size() else set()
+    df_tr = raw[raw["id"].isin(train_ids)].copy()
+    df_ga = raw[raw["id"].isin(game_ids)].copy() if game_ids else raw.iloc[0:0].copy()
+
+    target_cols = {
+        "claim_nb_tpl_md", "claim_nb_tpl_bi",
+        "claim_amt_cut_tpl_md", "claim_amt_cut_tpl_bi",
+    }
+    meta_cols = {"id", "purpose", "admi_risk_year", "admi_risk_exposure"}
+    geo_aux_cols = {"geo_region_fr", "geo_province_fr", "geo_munty_fr", "geo_postcode_lng", "geo_postcode_lat"}
+
+    def _role(col: str) -> str:
+        if col in target_cols:
+            return "cible"
+        if col == "admi_risk_exposure":
+            return "offset_exposition"
+        if col == "admi_risk_year":
+            return "temporelle"
+        if col in meta_cols:
+            return "identifiant_split"
+        if col in geo_aux_cols:
+            return "geo_auxiliaire"
+        return "explicative"
+
+    rows: list[dict[str, object]] = []
+    min_age, max_age = DRIVER_AGE_CAPPING_BOUNDS
+    for col in raw.columns:
+        s_tr = df_tr[col]
+        s_ga = df_ga[col] if col in df_ga.columns else pd.Series(dtype=object)
+        pct_na_tr = float(s_tr.isna().mean() * 100.0) if len(s_tr) else float("nan")
+        pct_na_ga = float(s_ga.isna().mean() * 100.0) if len(s_ga) else float("nan")
+        n_uniq_tr = int(s_tr.nunique(dropna=True))
+
+        is_num = pd.api.types.is_numeric_dtype(s_tr)
+        if is_num:
+            valid = pd.to_numeric(s_tr, errors="coerce").dropna()
+            min_v = float(valid.min()) if len(valid) else float("nan")
+            p50_v = float(valid.median()) if len(valid) else float("nan")
+            p99_v = float(valid.quantile(0.99)) if len(valid) else float("nan")
+            max_v = float(valid.max()) if len(valid) else float("nan")
+        else:
+            min_v = p50_v = p99_v = max_v = float("nan")
+
+        notes: list[str] = []
+        if col == "driv_m_age" and is_num:
+            v = pd.to_numeric(s_tr, errors="coerce")
+            n_lt = int((v < min_age).sum())
+            n_gt = int((v > max_age).sum())
+            notes.append(f"<{min_age}: {n_lt} ; >{max_age}: {n_gt} (max={int(v.max())})")
+        elif col == "veh_age" and is_num:
+            v = pd.to_numeric(s_tr, errors="coerce")
+            notes.append(f">{VEHICLE_AGE_CAP} ans: {int((v > VEHICLE_AGE_CAP).sum())} (max={int(v.max())})")
+        elif col == "veh_seats" and is_num:
+            vc = pd.to_numeric(s_tr, errors="coerce").dropna().astype(int).value_counts().sort_index()
+            rare = [f"{int(k)}={int(cnt)}" for k, cnt in vc.items() if int(cnt) < 500]
+            if rare:
+                notes.append("modalités rares (<500 polices): " + ", ".join(rare))
+            else:
+                notes.append("toutes modalités >= 500 polices")
+        elif col == "veh_make":
+            vals_str = s_tr.dropna().astype(str)
+            n_raw = int(vals_str.nunique())
+            n_norm = int(vals_str.str.strip().str.lower().nunique())
+            n_ws = int((vals_str != vals_str.str.strip()).sum())
+            if n_raw == n_norm and n_ws == 0:
+                notes.append(f"aucun doublon casse/espace ({n_raw} modalités)")
+            else:
+                notes.append(f"brut={n_raw}, normalisé={n_norm}, espaces={n_ws}")
+        elif col == "veh_years_claim_free":
+            notes.append("NA structurel probable (colinéaire à veh_age hors NA)")
+        elif col == "driv_y_age" and "driv_y_add_flg" in df_tr.columns:
+            na_flg1 = float(df_tr.loc[df_tr["driv_y_add_flg"] == 1, col].isna().mean() * 100.0)
+            notes.append(f"conditionnel à driv_y_add_flg=1 (NA si flg=1: {na_flg1:.1f} %)")
+        elif col == "admi_risk_exposure":
+            n_zero = int((pd.to_numeric(raw.loc[raw["purpose"] == "train", col], errors="coerce") <= 0).sum())
+            notes.append(f"exclus expo<=0 dans train brut: {n_zero}")
+        elif col in target_cols and col.startswith("claim_amt_cut_"):
+            peril_nb_col = col.replace("claim_amt_cut_", "claim_nb_")
+            if peril_nb_col in df_tr.columns:
+                n_s = pd.to_numeric(df_tr[peril_nb_col], errors="coerce")
+                c_s = pd.to_numeric(df_tr[col], errors="coerce")
+                mask_p = np.isfinite(n_s) & np.isfinite(c_s) & (n_s >= 1)
+                if bool(np.any(mask_p)):
+                    unit = c_s[mask_p] / n_s[mask_p]
+                    notes.append(f"n_sin={int(n_s[mask_p].sum())}, moy_unit={float(c_s[mask_p].sum()/n_s[mask_p].sum()):,.0f} €, <{MICRO_CLAIM_EUR:.0f}€: {int((unit < MICRO_CLAIM_EUR).sum())}")
+
+        rows.append({
+            "variable": str(col),
+            "role": _role(str(col)),
+            "dtype": str(s_tr.dtype),
+            "pct_na_train": round(pct_na_tr, 3),
+            "pct_na_game": round(pct_na_ga, 3),
+            "n_unique_train": n_uniq_tr,
+            "min_train": round(min_v, 4) if np.isfinite(min_v) else np.nan,
+            "p50_train": round(p50_v, 4) if np.isfinite(p50_v) else np.nan,
+            "p99_train": round(p99_v, 4) if np.isfinite(p99_v) else np.nan,
+            "max_train": round(max_v, 4) if np.isfinite(max_v) else np.nan,
+            "note_qualite": " ; ".join(notes),
+        })
+
+    df_dict = pd.DataFrame(rows)
+    print("\n9. DICTIONNAIRE COMPLET DES VARIABLES & CONTRÔLES QUALITÉ")
+    print("-" * 95)
+    print(f"   - Colonnes CSV auditées : {len(df_dict)} | train = {len(df_tr):,} | game = {len(df_ga):,}")
+    for _, r in df_dict[df_dict["note_qualite"] != ""].iterrows():
+        print(f"   - {r['variable']:<22} [{r['role']:<17}] : {r['note_qualite']}")
+    return {"data_dictionary": df_dict}
+
+def audit_pca_and_collinearity(clipped_ds: PolicyDataset) -> dict[str, object]:
+    """Exécute l'ACP normée pondérée par l'exposition sur les variables numériques du portefeuille.
+
+    Args:
+        clipped_ds: Jeu d'entraînement écrêté (`QuantileClipper`).
+
+    Returns:
+        Dictionnaire contenant le résultat brut ACP, les colonnes, la table de variance
+        expliquée (`pca_variance`) et les saturations/cos² (`pca_loadings`).
+    """
+    pca_cols: tuple[str, ...] = (*DEFAULT_PCA_FEATURES, "admi_risk_exposure")
+    pca_res = compute_pca_diagnostics(clipped_ds, columns=pca_cols, weights="exposure")
+    eig = np.asarray(pca_res["eigenvalues"], dtype=np.float64)
+    evr = np.asarray(pca_res["explained_variance_ratio"], dtype=np.float64) * 100.0
+    cvr = np.asarray(pca_res["cumulative_variance_ratio"], dtype=np.float64) * 100.0
+    cond = np.asarray(pca_res["condition_indices"], dtype=np.float64)
+    load = np.asarray(pca_res["loadings"], dtype=np.float64)
+    cos2 = np.asarray(pca_res["cos2"], dtype=np.float64)
+
+    df_var = pd.DataFrame({
+        "composante": [f"PC{i + 1}" for i in range(eig.size)],
+        "valeur_propre": eig,
+        "variance_expliquee_pct": evr,
+        "variance_cumulee_pct": cvr,
+        "indice_conditionnement": cond,
+    })
+    df_load = pd.DataFrame({
+        "variable": list(pca_cols),
+        "PC1": load[:, 0],
+        "PC2": load[:, 1],
+        "PC3": load[:, 2] if load.shape[1] > 2 else np.nan,
+        "cos2_PC1_PC2": cos2[:, 0] + cos2[:, 1],
+    })
+
+    print("\n10. ACP PONDÉRÉE PAR L'EXPOSITION (DIAGNOSTIC DE COLINÉARITÉ)")
+    print("-" * 95)
+    print(df_var.round(3).to_string(index=False))
+    print("\n   Saturations (corrélations variables–axes) :")
+    print(df_load.round(3).to_string(index=False))
+    return {
+        "pca_result": pca_res,
+        "pca_columns": pca_cols,
+        "pca_variance": df_var,
+        "pca_loadings": df_load,
+    }
+
+def audit_portfolio_temporal_drift(train_ds: PolicyDataset) -> dict[str, object]:
+    """Audite la dérive temporelle du mix de portefeuille et de l'âge conducteur (2021–2024).
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant `portfolio_temporal_drift` et `driver_age_by_year`.
+    """
+    min_age, max_age = DRIVER_AGE_CAPPING_BOUNDS
+    age_audit = audit_driver_age_by_year(train_ds, min_age=min_age, max_age=max_age)
+    df_age_yr = pd.DataFrame([
+        {"admi_risk_year": int(yr), **dict(stats)}
+        for yr, stats in sorted(age_audit.items())
+    ])
+
+    years = np.asarray(train_ds.column_array("admi_risk_year"), dtype=np.int64)
+    exp = np.asarray(train_ds.column_array("admi_risk_exposure"), dtype=np.float64)
+    fuel = pd.Series(np.asarray(train_ds.column_array("veh_fuel"), dtype=object)).fillna("Missing").astype(str)
+    num_cols = ("driv_m_age", "veh_value", "veh_age", "veh_power", "veh_weight", "cont_seniority")
+    main_fuels = ("gasoil", "petrol", "hybrid", "electricity")
+
+    rows: list[dict[str, float | int]] = []
+    for yr in sorted(int(y) for y in np.unique(years)):
+        mask = years == yr
+        w = exp[mask]
+        w_sum = float(np.sum(w))
+        row: dict[str, float | int] = {
+            "admi_risk_year": yr,
+            "n_polices": int(np.sum(mask)),
+            "exposition_totale": w_sum,
+            "exposition_moyenne": w_sum / max(int(np.sum(mask)), 1),
+        }
+        for col in num_cols:
+            arr = np.asarray(train_ds.column_array(col), dtype=np.float64)[mask]
+            ok = np.isfinite(arr) & (w > 0.0)
+            row[f"{col}_moy_pond"] = float(np.average(arr[ok], weights=w[ok])) if bool(np.any(ok)) else float("nan")
+        fuel_yr = fuel.iloc[np.flatnonzero(mask)]
+        for f_name in main_fuels:
+            f_mask = (fuel_yr.str.lower() == f_name).to_numpy()
+            row[f"part_{f_name}_pct"] = float(np.sum(w[f_mask]) / max(w_sum, 1e-12) * 100.0)
+        other_mask = ~fuel_yr.str.lower().isin(main_fuels).to_numpy()
+        row["part_autres_carburants_pct"] = float(np.sum(w[other_mask]) / max(w_sum, 1e-12) * 100.0)
+        rows.append(row)
+
+    df_drift = pd.DataFrame(rows)
+    print("\n11. DÉRIVE TEMPORELLE DU MIX DE PORTEFEUILLE (2021–2024)")
+    print("-" * 95)
+    print(df_drift.round(2).to_string(index=False))
+    return {"portfolio_temporal_drift": df_drift, "driver_age_by_year": df_age_yr}
+
+def audit_micro_claims(train_ds: PolicyDataset) -> dict[str, object]:
+    """Quantifie le poids et l'effet des micro-sinistres (< 10 € et <= 1 €) sur MD et BI.
+
+    Args:
+        train_ds: Jeu d'entraînement validé.
+
+    Returns:
+        Dictionnaire contenant le tableau `micro_claims_audit`.
+    """
+    rows: list[dict[str, float | int | str]] = []
+    for label, peril in (("dommages matériels (MD)", "md"), ("dommages corporels (BI)", "bi")):
+        n = np.asarray(train_ds.column_array(f"claim_number_{peril}"), dtype=np.float64)
+        c = np.asarray(train_ds.column_array(f"claim_amount_{peril}"), dtype=np.float64)
+        hit = np.isfinite(n) & np.isfinite(c) & (n >= 1.0)
+        if not bool(np.any(hit)):
+            continue
+        n_h = n[hit]
+        c_h = c[hit]
+        s_h = c_h / n_h
+        lt10 = s_h < MICRO_CLAIM_EUR
+        le1 = s_h <= 1.0
+        n_tot = float(np.sum(n_h))
+        c_tot = float(np.sum(c_h))
+        n_lt10 = float(np.sum(n_h[lt10]))
+        c_lt10 = float(np.sum(c_h[lt10]))
+        s_floor = np.maximum(s_h, MICRO_CLAIM_EUR)
+        rows.append({
+            "garantie": label,
+            "n_sinistres_tot": int(n_tot),
+            "n_lt_10eur": int(n_lt10),
+            "pct_sinistres_lt_10eur": float(100.0 * n_lt10 / max(n_tot, 1.0)),
+            "part_charge_lt_10eur_pct": float(100.0 * c_lt10 / max(c_tot, 1e-12)),
+            "n_le_1eur": int(np.sum(n_h[le1])),
+            "severite_moy_brute": float(c_tot / max(n_tot, 1.0)),
+            "severite_moy_hors_lt_10eur": float((c_tot - c_lt10) / max(n_tot - n_lt10, 1.0)),
+            "severite_moy_plancher_10eur": float(np.sum(n_h * s_floor) / max(n_tot, 1.0)),
+        })
+    df_micro = pd.DataFrame(rows)
+    print("\n12. AUDIT DES MICRO-SINISTRES (< 10 €) MD & BI")
+    print("-" * 95)
+    print(df_micro.round(4).to_string(index=False))
+    return {"micro_claims_audit": df_micro}
 
 def audit_one_way(
     train_ds: PolicyDataset,

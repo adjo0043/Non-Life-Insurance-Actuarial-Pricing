@@ -354,11 +354,11 @@ def plot_fig8_univariate_frequency(
             ax.set_zorder(ax2.get_zorder() + 1)
             ax.patch.set_visible(False)
             ax.set_xticks(x)
-            ax.set_xticklabels([shorten_bin_label(l) for l in tab.labels], rotation=42, ha="right", fontsize=7.6)
+            ax.set_xticklabels([shorten_bin_label(l) for l in tab.labels], rotation=42, ha="right", fontsize=8.2)
             ttl = "veh_years_claim_free (= veh_age hors NA)" if tab.variable == "veh_years_claim_free" else tab.variable
-            ax.set_title(ttl, fontsize=9.6)
+            ax.set_title(ttl, fontsize=10.2)
             if idx % ncol == 0:
-                ax.set_ylabel("Fréq. (%)", fontsize=8.8)
+                ax.set_ylabel("Fréq. (%)", fontsize=9.2)
             sns.despine(ax=ax)
 
         for idx in range(len(sub_tabs), nrow * ncol):
@@ -445,11 +445,11 @@ def plot_fig8b_severity_one_way(
             ax.set_zorder(ax2.get_zorder() + 1)
             ax.patch.set_visible(False)
             ax.set_xticks(x)
-            ax.set_xticklabels([shorten_bin_label(l) for l in tab.labels], rotation=42, ha="right", fontsize=7.6)
+            ax.set_xticklabels([shorten_bin_label(l) for l in tab.labels], rotation=42, ha="right", fontsize=8.2)
             ttl = "veh_years_claim_free (= veh_age hors NA)" if tab.variable == "veh_years_claim_free" else tab.variable
-            ax.set_title(ttl, fontsize=9.6)
+            ax.set_title(ttl, fontsize=10.2)
             if idx % ncol == 0:
-                ax.set_ylabel("Sévérité", fontsize=8.8)
+                ax.set_ylabel("Sévérité", fontsize=9.2)
             sns.despine(ax=ax)
 
         for idx in range(len(sub_tabs), nrow * ncol):
@@ -561,20 +561,113 @@ def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str | Pat
             fmt="o", color=PALETTE["orange"], ecolor=PALETTE["grey"], capsize=3, ms=5.0,
         )
         for xi, (fi, k) in enumerate(zip(f, t_use.claims)):
-            ax.annotate(f"{int(k)}", (xi, fi), xytext=(6, 0), textcoords="offset points", va="center", fontsize=7.5)
+            ax.annotate(f"{int(k)}", (xi, fi), xytext=(6, 0), textcoords="offset points", va="center", fontsize=8.2)
         ax.axhline(100.0 * lam, color=PALETTE["black"], lw=1.0, ls="--")
         ax.set_ylim(bottom=0.0)
         ax.set_xticks(x)
-        ax.set_xticklabels(t_use.labels, rotation=28, ha="right", fontsize=7.8)
-        ax.set_title(t_use.variable, fontsize=9.8)
-        ax.set_ylabel("Fréq. BI (%)", fontsize=8.5)
+        ax.set_xticklabels(t_use.labels, rotation=28, ha="right", fontsize=8.4)
+        ax.set_title(t_use.variable, fontsize=10.2)
+        ax.set_ylabel("Fréq. BI (%)", fontsize=9.2)
         sns.despine(ax=ax)
     for idx in range(n, nrow * ncol):
         axes[idx // ncol, idx % ncol].set_visible(False)
     fig.suptitle(
         f"Fréquence RC corporelle BI ({int(claims_tot)} sinistres ; moyenne = {100.0 * lam:.3f} % ; IC Garwood 95 %)",
-        fontsize=11.0, fontweight="bold",
+        fontsize=11.5, fontweight="bold",
     )
     out_p = Path(out_dir) / "fig12_eda_frequence_corporelle.png"
+    save_figure(fig, str(out_p))
+    return out_p
+
+def plot_fig10b_bi_severity(
+    tables: list[GroupedClaimsTable],
+    train_ds: PolicyDataset,
+    out_dir: str | Path,
+) -> Path:
+    """Trace la sévérité univariée en responsabilité civile corporelle (BI) par variable explicative.
+
+    Args:
+        tables: Tableaux agrégés des sinistres corporels par variable explicative.
+        train_ds: Jeu d'entraînement validé (utilisé pour le diagnostic de plafond à 100 000 €).
+        out_dir: Dossier de sortie où enregistrer la figure.
+
+    Returns:
+        Chemin de l'image générée.
+    """
+    n_bi = np.asarray(train_ds.column_array("claim_number_bi"), dtype=np.float64)
+    c_bi = np.asarray(train_ds.column_array("claim_amount_bi"), dtype=np.float64)
+    hit = np.isfinite(n_bi) & np.isfinite(c_bi) & (n_bi >= 1.0)
+    unit_bi = c_bi[hit] / n_bi[hit]
+    claims_tot = int(np.sum(n_bi[hit]))
+    mean_bi = float(np.sum(c_bi[hit]) / max(claims_tot, 1))
+    cap_val = float(np.max(unit_bi)) if unit_bi.size else 0.0
+    n_at_cap = int(np.sum(np.abs(unit_bi - cap_val) <= 1e-6)) if unit_bi.size else 0
+    share_cap = float(100.0 * np.sum(c_bi[hit][np.abs(unit_bi - cap_val) <= 1e-6]) / max(float(np.sum(c_bi[hit])), 1e-12))
+
+    n = len(tables)
+    ncol = 3
+    nrow = max(1, int(np.ceil(n / ncol)))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(5.2 * ncol, 4.2 * nrow), squeeze=False)
+    plt.subplots_adjust(hspace=0.62, wspace=0.30, top=0.84)
+
+    all_hi = np.concatenate([t.severity_mean + 1.96 * np.nan_to_num(t.severity_se, nan=0.0) for t in tables])
+    finite_hi = all_hi[np.isfinite(all_hi)]
+    y_cap = max(float(np.quantile(finite_hi, 0.92)) * 1.12 if finite_hi.size else mean_bi * 2.5, mean_bi * 2.5)
+
+    for idx, tab in enumerate(tables):
+        t_use = _sort_table_by_exposure(tab) if tab.variable in ("geo_region_fr", "veh_fuel", "veh_use", "veh_type") else tab
+        ax = axes[idx // ncol, idx % ncol]
+        x = np.arange(len(t_use.labels))
+        ax2 = ax.twinx()
+        ax2.bar(x, t_use.claims, color=PALETTE["sky"], alpha=0.32, width=0.62)
+        ax2.set_ylim(0, float(np.max(t_use.claims)) * 2.6 if len(t_use.claims) and np.max(t_use.claims) > 0 else 1.0)
+        ax2.set_yticks([])
+
+        means = np.asarray(t_use.severity_mean, dtype=np.float64)
+        se = np.nan_to_num(np.asarray(t_use.severity_se, dtype=np.float64), nan=0.0)
+        lo = np.maximum(0.0, means - 1.96 * se)
+        hi = means + 1.96 * se
+        means_c = np.minimum(means, y_cap * 0.96)
+        hi_c = np.minimum(hi, y_cap * 0.97)
+        meds_c = np.minimum(np.asarray(t_use.severity_median, dtype=np.float64), y_cap * 0.96)
+
+        ax.errorbar(
+            x, means_c,
+            yerr=[np.maximum(0.0, means_c - lo), np.maximum(0.0, hi_c - means_c)],
+            fmt="o", color=PALETTE["green"], ecolor=PALETTE["grey"], capsize=3.0, ms=5.2, lw=1.5, zorder=3,
+        )
+        ax.plot(x, meds_c, "D", color=PALETTE["black"], ms=4.0, zorder=4)
+        for xi, (mv, hv) in enumerate(zip(means, hi)):
+            if hv > y_cap:
+                ax.annotate(f"↑{euro_tick_fmt(hv)}", (xi, y_cap * 0.95), ha="center", va="top", fontsize=7.2, fontweight="bold", color=PALETTE["orange"])
+
+        ax.axhline(mean_bi, color=PALETTE["orange"], lw=1.2, ls="--")
+        ax.set_ylim(0.0, y_cap)
+        ax.yaxis.set_major_formatter(FuncFormatter(euro_tick_fmt))
+        ax.set_zorder(ax2.get_zorder() + 1)
+        ax.patch.set_visible(False)
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{lbl}\n(n={int(k)})" for lbl, k in zip(t_use.labels, t_use.claims)], rotation=28, ha="right", fontsize=8.0)
+        ax.set_title(t_use.variable, fontsize=10.2)
+        if idx % ncol == 0:
+            ax.set_ylabel("Sévérité BI (€)", fontsize=9.2)
+        sns.despine(ax=ax)
+
+    for idx in range(n, nrow * ncol):
+        axes[idx // ncol, idx % ncol].set_visible(False)
+
+    handles = [
+        Patch(facecolor=PALETTE["sky"], alpha=0.32, label="Nombre de sinistres BI (fond)"),
+        Line2D([0], [0], color=PALETTE["green"], marker="o", lw=1.5, label="Moyenne ± 1,96 SE"),
+        Line2D([0], [0], color=PALETTE["black"], marker="D", ls="None", ms=4.5, label="Médiane"),
+        Line2D([0], [0], color=PALETTE["orange"], lw=1.2, ls="--", label=f"Moyenne BI ({mean_bi:,.0f} €)"),
+    ]
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.93), ncol=4, fontsize=8.8)
+    fig.suptitle(
+        f"Sévérité univariée RC corporelle BI ({claims_tot} sinistres ; moyenne = {mean_bi:,.0f} € ; "
+        f"plafond {cap_val:,.0f} € : {n_at_cap} sin. = {share_cap:.1f} % de la charge)",
+        fontsize=11.4, fontweight="bold", y=0.985,
+    )
+    out_p = Path(out_dir) / "fig12b_eda_severite_corporelle.png"
     save_figure(fig, str(out_p))
     return out_p

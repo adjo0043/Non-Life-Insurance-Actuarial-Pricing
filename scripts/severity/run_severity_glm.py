@@ -51,6 +51,7 @@ from _common import (  # noqa: E402
 # Régularisation douce par péril (plus forte en BI avec n = 229 sinistres)
 DEFAULT_ALPHA: dict[str, float] = {"md": 1e-4, "bi": 5e-3}
 MIN_CLAIMS_LEVEL: dict[str, float] = {"md": 15.0, "bi": 10.0}
+INCLUDE_RISK_YEAR_BY_PERIL: dict[str, bool] = {"md": True, "bi": False}
 
 
 def _build_glm(
@@ -63,6 +64,7 @@ def _build_glm(
     model_value_ratio: bool = False,
     min_severity_floor: float = 0.0,
     alpha: float | None = None,
+    include_risk_year: bool | None = None,
 ) -> GammaGLMSeverityModel:
     """Construit un GLM de sévérité paramétré pour un péril donné."""
     eff_feats = features if features else ("admi_risk_year",)
@@ -74,7 +76,7 @@ def _build_glm(
         geo_granularity=geo_gran,  # type: ignore[arg-type]
         min_level_claims=MIN_CLAIMS_LEVEL[peril],
         continuous_forms=forms,
-        include_risk_year=True,
+        include_risk_year=INCLUDE_RISK_YEAR_BY_PERIL[peril] if include_risk_year is None else include_risk_year,
         model_value_ratio=model_value_ratio,
         min_severity_floor=min_severity_floor,
     )
@@ -83,11 +85,12 @@ def _build_glm(
 def select_phased_severity_glm(data: PerilSeverityData) -> tuple[GammaGLMSeverityModel, pd.DataFrame]:
     """Sélectionne un GLM de sévérité en trois phases selon la règle d'un écart-type."""
     peril = data.peril
+    inc_yr = INCLUDE_RISK_YEAR_BY_PERIL[peril]
     base_model = GammaGLMSeverityModel(
         PHASE,
         ("admi_risk_year",),
         alpha=DEFAULT_ALPHA[peril],
-        include_risk_year=True,
+        include_risk_year=inc_yr,
     )
     cur_cv, _, _, cur_totals = cross_validate_severity(base_model, data)
     selected_feats: list[str] = []
@@ -99,7 +102,7 @@ def select_phased_severity_glm(data: PerilSeverityData) -> tuple[GammaGLMSeverit
             "step": 0,
             "phase": "base",
             "action": "base",
-            "change": "admi_risk_year:factor",
+            "change": "admi_risk_year:factor" if inc_yr else "constante",
             "n_features": 0,
             "dev_gamma_cv": cur_cv.mean_score,
             "oof_total_deviance": float(cur_totals.sum()),
@@ -193,6 +196,7 @@ def _run_benchmarks(
         m = GammaGLMSeverityModel(
             PHASE, feats, alpha=alpha, distribution_family=dist,  # type: ignore[arg-type]
             geo_granularity=geo, min_level_claims=min_clm, continuous_forms=forms,  # type: ignore[arg-type]
+            include_risk_year=base_glm.include_risk_year,
         )
         cv, oof, _, tot = cross_validate_severity(m, data)
         oof_ll = 0.0
@@ -226,6 +230,7 @@ def _run_benchmarks(
         m = GammaGLMSeverityModel(
             PHASE, feats_r, alpha=alpha, geo_granularity=geo,  # type: ignore[arg-type]
             min_level_claims=min_clm, continuous_forms={k: v for k, v in forms.items() if k in feats_r},
+            include_risk_year=base_glm.include_risk_year,
             model_value_ratio=use_ratio,
         )
         cv, oof, _, tot = cross_validate_severity(m, data)
@@ -239,7 +244,9 @@ def _run_benchmarks(
     for flr in (0.0, 10.0):
         m = GammaGLMSeverityModel(
             PHASE, feats, alpha=alpha, geo_granularity=geo,  # type: ignore[arg-type]
-            min_level_claims=min_clm, continuous_forms=forms, min_severity_floor=flr,
+            min_level_claims=min_clm, continuous_forms=forms,
+            include_risk_year=base_glm.include_risk_year,
+            min_severity_floor=flr,
         )
         cv, oof, _, tot = cross_validate_severity(m, data)
         row, _ = assess_severity(f"floor={flr:g}€", cv, oof, tot, data, base_totals)
@@ -320,9 +327,17 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
 
     forms = dict(model.hyperparameters.get("continuous_forms", {}))
     geo = str(model.hyperparameters.get("geo_granularity", "region"))
-    terms_desc = " + ".join(
-        f"{f}:{geo if f == 'geo_postcode_2digits' else forms.get(f, 'factor')}"
-        for f in ("admi_risk_year", *(v for v in model.features if v != "admi_risk_year"))
+    display_feats = (
+        *(("admi_risk_year",) if model.include_risk_year else ()),
+        *(v for v in model.features if v != "admi_risk_year"),
+    )
+    terms_desc = (
+        " + ".join(
+            f"{f}:{geo if f == 'geo_postcode_2digits' else forms.get(f, 'factor')}"
+            for f in display_feats
+        )
+        if display_feats
+        else "constante"
     )
     origin = f"{n_decisions} décision{'s' if n_decisions != 1 else ''}" if n_decisions is not None else "spec relue"
     print(f"[{tag}] GLM sévérité retenu (k={int(row['n_params'])}, {origin}, {time.time() - start:.1f} s) : {terms_desc}", flush=True)

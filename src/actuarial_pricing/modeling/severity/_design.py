@@ -264,7 +264,7 @@ class SeverityDesign:
         """
         smooth_set = set(smooth_features)
         ordered_cols: list[str] = [f for f in features if f != YEAR_COLUMN]
-        if (include_risk_year or YEAR_COLUMN in features) and np.unique(effective_years).size > 1:
+        if include_risk_year and np.unique(effective_years).size > 1:
             ordered_cols.append(YEAR_COLUMN)
 
         param_specs: list[Mapping[str, Any]] = []

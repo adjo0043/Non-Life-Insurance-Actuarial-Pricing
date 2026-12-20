@@ -21,8 +21,12 @@ from actuarial_pricing.preprocessing import QuantileClipper  # noqa: E402
 from _eda_audits import (  # noqa: E402
     _audit_amount_censoring,
     audit_bi_frequency,
+    audit_data_dictionary,
     audit_geographic_cardinalities,
+    audit_micro_claims,
     audit_one_way,
+    audit_pca_and_collinearity,
+    audit_portfolio_temporal_drift,
     load_aligned_geo_columns,
     load_and_filter_train_data,
     print_complementary_eda_diagnostics,
@@ -35,13 +39,16 @@ from _eda_plots_claims import (  # noqa: E402
     plot_fig8_univariate_frequency,
     plot_fig8b_severity_one_way,
     plot_fig10_bi_frequency,
+    plot_fig10b_bi_severity,
     plot_fig11_missing_confounding,
 )
 from _eda_plots_portfolio import (  # noqa: E402
     plot_fig1_data_quality,
     plot_fig2_categorical_and_temporal,
+    plot_fig2b_temporal_drift,
     plot_fig3_actuarial_age_profile,
     plot_fig4_correlations,
+    plot_fig4b_pca_diagnostics,
 )
 from _eda_style import (  # noqa: E402
     ONE_WAY_VARIABLES,
@@ -107,6 +114,11 @@ def main() -> None:
     print("-" * 95)
     print(censoring_df.round(4).to_string(index=False))
 
+    results.update(audit_data_dictionary(args.input, train_ds, game_ds))
+    results.update(audit_pca_and_collinearity(clipped_train_ds))
+    results.update(audit_portfolio_temporal_drift(train_ds))
+    results.update(audit_micro_claims(train_ds))
+
     active_index = None if args.no_index else dict(results["inflation_index"])  # type: ignore[arg-type]
     one_way_freq = audit_one_way(train_ds, variables=ONE_WAY_VARIABLES, clipped_ds=clipped_train_ds)
     results["one_way_indexed"] = audit_one_way(
@@ -126,8 +138,18 @@ def main() -> None:
 
     plot_fig1_data_quality(df_train, args.outdir, veh_bounds=results.get("vehicle_bounds"))  # type: ignore[arg-type]
     plot_fig2_categorical_and_temporal(df_train, args.outdir, geo_df=geo)
+    plot_fig2b_temporal_drift(
+        results["portfolio_temporal_drift"],  # type: ignore[arg-type]
+        results["driver_age_by_year"],  # type: ignore[arg-type]
+        args.outdir,
+    )
     plot_fig3_actuarial_age_profile(df_train, args.outdir)
     plot_fig4_correlations(train_ds, df_train, args.outdir, clipped_ds=clipped_train_ds)
+    plot_fig4b_pca_diagnostics(
+        results["pca_result"],  # type: ignore[arg-type]
+        results["pca_columns"],  # type: ignore[arg-type]
+        args.outdir,
+    )
     plot_fig5_severity_distribution(train_ds, args.outdir, active_index)
     plot_fig6_spatial_postcode2(train_ds, args.outdir, phi_p=results["exposure_audit"].phi_pearson)  # type: ignore[attr-defined]
     plot_fig7_exposure_proportionality(results["exposure_audit"], args.outdir, train_ds=train_ds, inflation_index=active_index)
@@ -140,13 +162,14 @@ def main() -> None:
     )
     plot_fig11_missing_confounding(results, args.outdir)
     plot_fig10_bi_frequency(results["bi_one_way"], args.outdir)  # type: ignore[arg-type]
+    plot_fig10b_bi_severity(results["bi_one_way"], train_ds, args.outdir)  # type: ignore[arg-type]
 
     df_tgt = build_target_claims_dataframe(train_ds)
     plot_all_target_claim_figures(df_tgt, Path(args.outdir) / "targets_md_bi")
 
     export_tables(results, one_way_freq, args.outdir)
 
-    print(f"\n[TERMINÉ] 16 figures harmonisées (fig01–fig12 + targets_md_bi) et 13 tableaux CSV générés dans '{args.outdir}'")
+    print(f"\n[TERMINÉ] 19 figures harmonisées (fig01–fig12b + targets_md_bi) et 19 tableaux CSV générés dans '{args.outdir}'")
 
 if __name__ == "__main__":
     main()

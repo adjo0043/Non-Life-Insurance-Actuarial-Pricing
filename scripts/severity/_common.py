@@ -382,7 +382,7 @@ def assess_severity(
         "ecart_vs_glm": pair.delta,
         "et_vs_glm": pair.std_error,
         "plis_gagnes_vs_glm": pair.folds_won,
-        "verdict_vs_glm": "référence" if np.allclose(fold_totals, ref_fold_totals) else pair.verdict,
+        "verdict_vs_glm": "référence" if np.allclose(fold_totals, ref_fold_totals, rtol=1e-12, atol=1e-12) else pair.verdict,
         "equilibre_oof": float(np.sum(w * y) / max(float(np.sum(w * oof_claiming)), 1e-12)),
         "ecart_calibration_max": max_gap,
     }

@@ -19,6 +19,7 @@ REFERENCE_YEAR: Final[int] = 2024
 INFLATION_CAP_QUANTILE: Final[float] = 0.95
 RARE_LEVEL_MIN_EXPOSURE: Final[float] = 100.0
 N_QUANTILE_BINS: Final[int] = 8
+DRIVER_AGE_HIGH_CAP: Final[int] = 80
 
 # Colonnes véhicule écrêtées aux quantiles [0,5 % ; 99,5 %] par QuantileClipper.
 VEHICLE_QUANTILE_COLUMNS: Final[tuple[str, ...]] = ("veh_power", "veh_value", "veh_weight")
@@ -136,13 +137,14 @@ def setup_publication_style() -> None:
         "grid.linewidth": 0.6,
         "grid.alpha": 0.8,
         "font.family": "sans-serif",
-        "font.size": 10,
-        "axes.titlesize": 11,
+        "font.size": 10.5,
+        "axes.titlesize": 11.5,
         "axes.titleweight": "bold",
-        "axes.labelsize": 9.5,
+        "axes.labelsize": 10.0,
         "axes.labelweight": "bold",
-        "xtick.labelsize": 8.5,
-        "ytick.labelsize": 8.5,
+        "xtick.labelsize": 9.0,
+        "ytick.labelsize": 9.0,
+        "legend.fontsize": 8.8,
         "legend.frameon": True,
         "legend.facecolor": "white",
         "legend.edgecolor": "#CCCCCC",
@@ -274,6 +276,12 @@ def export_tables(results: dict[str, object], one_way_freq: list[GroupedClaimsTa
         ("vehicle_outliers", "outliers_vehicule.csv"),
         ("record_consistency", "incoherences_polices.csv"),
         ("censoring_audit", "audit_ecretement.csv"),
+        ("data_dictionary", "dictionnaire_variables.csv"),
+        ("pca_variance", "pca_diagnostics.csv"),
+        ("pca_loadings", "pca_loadings.csv"),
+        ("portfolio_temporal_drift", "derive_temporelle_portefeuille.csv"),
+        ("driver_age_by_year", "derive_age_conducteur_annuel.csv"),
+        ("micro_claims_audit", "audit_micro_sinistres.csv"),
     ):
         if key in results:
             save_table(results[key], os.path.join(tab_dir, filename))  # type: ignore[arg-type]

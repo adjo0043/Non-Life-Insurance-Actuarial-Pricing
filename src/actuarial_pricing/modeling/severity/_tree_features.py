@@ -128,9 +128,9 @@ class TreeFeatureLearner:
                 df[col] = df[col].fillna(self.medians.get(col, 0.0))
         cols = [c for c in self.cat_cols] + [c for c in self.num_cols if c in df.columns]
         out = df[cols].copy()
+        for c in self.cat_cols:
+            out[c] = pd.Categorical(out[c], categories=self.categories.get(c, None))
         if self.backend == "lightgbm":
-            for c in self.cat_cols:
-                out[c] = pd.Categorical(out[c], categories=self.categories.get(c, None))
             return out
         if self.cat_cols:
             out = pd.get_dummies(out, columns=self.cat_cols, dtype=float)

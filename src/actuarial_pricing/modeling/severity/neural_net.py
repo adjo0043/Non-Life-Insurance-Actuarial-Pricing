@@ -60,6 +60,25 @@ def _build_mlp(input_dim: int, hidden_sizes: Sequence[int], dropout: float) -> A
     return MLP()
 
 
+def _standardization_params(X_df: pd.DataFrame, num_cols: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    """Moyenne / écart-type des colonnes numériques (indicatrices laissées telles quelles).
+
+    Indispensable pour un MLP : les variables brutes (valeur du véhicule en euros, termes
+    quadratiques…) feraient exploser la sortie η dès les premières itérations.
+    """
+    n_cols = X_df.shape[1]
+    mean = np.zeros(n_cols, dtype=np.float64)
+    scale = np.ones(n_cols, dtype=np.float64)
+    num = set(num_cols)
+    for j, col in enumerate(X_df.columns):
+        if col in num:
+            x = X_df[col].to_numpy(dtype=np.float64)
+            mean[j] = float(np.mean(x))
+            sd = float(np.std(x))
+            scale[j] = sd if math.isfinite(sd) and sd > 1e-12 else 1.0
+    return mean, scale
+
+
 def _weighted_gamma_nll(eta: Any, y: Any, w: Any) -> Any:
     import torch
     eta_c = torch.clamp(eta, -30.0, 30.0)
@@ -134,6 +153,8 @@ class NeuralNetSeverityModel(SeverityModel):
         self._learner: Optional[TreeFeatureLearner] = None
         self._state_dicts: tuple[dict[str, Any], ...] = ()
         self._input_dim: int = 0
+        self._x_mean: Optional[np.ndarray] = None
+        self._x_scale: Optional[np.ndarray] = None
         self._balance_factor: float = 1.0
         self._smearing_factor: float = 1.0
         self._diagnostics: Optional[Mapping[str, Any]] = None
@@ -276,7 +297,8 @@ class NeuralNetSeverityModel(SeverityModel):
             allow_nan=False,
         ).fit(prepared_dataset, weights)
         X_df = learner.transform(prepared_dataset)
-        X = X_df.values.astype(np.float64)
+        x_mean, x_scale = _standardization_params(X_df, learner.num_cols)
+        X = (X_df.values.astype(np.float64) - x_mean) / x_scale
         input_dim = X.shape[1]
 
         y_adj = y_fit * np.exp(-np.clip(offset, -30.0, 30.0))
@@ -305,7 +327,7 @@ class NeuralNetSeverityModel(SeverityModel):
         if self._distribution_family == "lognormal":
             raw_preds = np.exp(np.clip(eta_train + offset, -30.0, 30.0))
         else:
-            raw_preds = np.maximum(np.exp(eta_train), 1e-8) * np.exp(np.clip(offset, -30.0, 30.0))
+            raw_preds = np.exp(np.clip(eta_train + offset, -30.0, 30.0))
         raw_preds = np.maximum(raw_preds, 1e-8)
 
         veh_val = np.asarray(prepared_dataset.column_array("veh_value"), dtype=np.float64) if self.model_value_ratio else None
@@ -370,6 +392,8 @@ class NeuralNetSeverityModel(SeverityModel):
             _learner=learner,
             _state_dicts=state_dicts,
             _input_dim=input_dim,
+            _x_mean=x_mean,
+            _x_scale=x_scale,
             _balance_factor=balance_factor,
             _smearing_factor=smearing,
             _diagnostics=diagnostics,
@@ -382,6 +406,8 @@ class NeuralNetSeverityModel(SeverityModel):
         import torch
         X_df = self._learner.transform(dataset)
         X = X_df.values.astype(np.float64)
+        if self._x_mean is not None and self._x_scale is not None:
+            X = (X - self._x_mean) / self._x_scale
         x_t = torch.from_numpy(X.astype(np.float32))
         etas = []
         with torch.no_grad():

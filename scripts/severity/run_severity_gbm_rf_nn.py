@@ -31,6 +31,7 @@ from _common import (
     cross_validate_severity,
     load_severity_perils,
     null_severity_oof,
+    phase_severity_candidates,
     save_table,
     selected_severity_glm,
     write_game_severity_predictions,
@@ -42,7 +43,9 @@ MODEL_TAGS = {"GBM": "gbm", "RandomForest": "rf", "NeuralNet": "nn"}
 def _build_models(data, root):
     glm = selected_severity_glm(data.peril, root)
     hp = dict(glm.hyperparameters)
-    features = glm.features
+    features = tuple(
+        dict.fromkeys([*(f for fs in phase_severity_candidates().values() for f in fs), "admi_risk_year"])
+    )
     peril = data.peril
     common = dict(
         geo_granularity=str(hp.get("geo_granularity", "region")),
