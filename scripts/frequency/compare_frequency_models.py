@@ -22,6 +22,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.gridspec import GridSpec  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -411,8 +412,9 @@ def plot_fig1_predictive(
     ax1.axvline(0.0, color=INK, lw=0.8)
     ax1.set_yticks(y_pos, names)
     ax1.set_xlim(min(0.0, float(np.min(gains)) - 0.15 * span), max(0.0, float(np.max(gains))) + 0.22 * span)
-    ax1.set_xlabel("Gain relatif de déviance OOF vs modèle nul (%)")
-    ax1.set_title("(a) Gain relatif vs modèle nul", loc="left", fontsize=10)
+    ax1.set_xlabel("Gain relatif de déviance hors pli face au modèle nul (%)")
+    ax1.xaxis.set_major_formatter(DECIMAL_COMMA)
+    ax1.set_title("(a) Gain relatif face au modèle nul", loc="left", fontsize=10)
     ax1.grid(axis="x", color=GRID, lw=0.8)
     ax1.spines[["top", "right"]].set_visible(False)
 
@@ -442,7 +444,7 @@ def plot_fig1_predictive(
             verdict = str(sub.loc[name, "verdict_vs_glm"])
             ax2.text(xmax + 0.35 * pad, yi, f"{won}/5 plis ({verdict})", va="center", ha="left", fontsize=8, color=INK)
         ax2.set_yticks(yc, challengers)
-    ax2.set_xlabel(r"$\Delta D_{\mathrm{OOF}}$ apparié vs GLM (négatif = meilleur ; barre épaisse $\pm 1\,\mathrm{ET}$, fine $\pm 1{,}96\,\mathrm{ET}$)")
+    ax2.set_xlabel(r"$\Delta D$ hors pli, apparié au GLM (négatif = meilleur ; barre épaisse $\pm 1\,\mathrm{ET}$, fine $\pm 1{,}96\,\mathrm{ET}$)")
     ax2.set_title("(b) Comparaison appariée pli par pli face au GLM", loc="left", fontsize=10)
     ax2.grid(axis="x", color=GRID, lw=0.8)
     ax2.spines[["top", "right"]].set_visible(False)
@@ -477,20 +479,20 @@ def plot_fig2_calibration(
         df = exposures[name].set_index("band").reindex(bands)
         oe = np.maximum(df["oe_ratio"].to_numpy(dtype=float), 1e-4)
         ymin = min(ymin, float(np.nanmin(oe)) * 0.92)
-        ymax = max(ymax, float(np.nanmax(oe)) * 1.08)
+        ymax = max(ymax, float(np.nanmax(oe)) * 1.18)
         st = MODEL_STYLE[name]
         ax.plot(base_x + off, oe, marker=st["marker"], ls="none", ms=6.5, color=st["color"],
                 label=f"{name} (équilibre {balances[name]:.3f})".replace(".", ","))
     ax.axhline(1.0, color=GREY, lw=0.9)
     ax.set_xticks(base_x, bands, fontsize=9)
-    ax.set_ylim(max(0.3, ymin), min(2.5, ymax))
+    ax.set_ylim(max(0.3, ymin), min(3.6, ymax))
     plain_log_axis(ax)
     ax.set_ylabel("Ratio O/E (échelle log)")
     ax.set_xlabel("Durée d'exposition")
     ax.grid(axis="y", color=GRID, lw=0.8)
     ax.spines[["top", "right"]].set_visible(False)
     ax.legend(ncol=min(m, 3), frameon=False, fontsize=8.5, loc="upper right")
-    ax.set_title(f"{tag} — Observé / attendu hors pli (OOF) selon la durée d'exposition (test de l'offset)", loc="left", fontsize=11)
+    ax.set_title(f"{tag} — Observé / attendu hors pli selon la durée d'exposition", loc="left", fontsize=11)
     fig.tight_layout()
     fig.savefig(outdir / f"fig_compare_{tag.lower()}_02_calibration.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -511,8 +513,60 @@ def _bin_continuous(values: np.ndarray, expo: np.ndarray, *, peril: str, step_md
         edges[0] -= 1e-6
         edges[-1] += 1e-6
     codes = np.clip(np.digitize(vals, edges) - 1, 0, edges.size - 2)
-    labels = [f"{edges[i]:.0f}-{edges[i + 1]:.0f}" for i in range(edges.size - 1)]
+    labels = []
+    for i in range(edges.size - 1):
+        inside = vals[codes == i]
+        low, high = (float(inside.min()), float(inside.max())) if inside.size else (edges[i], edges[i + 1])
+        labels.append(f"{low:.0f}" if round(low) == round(high) else f"{low:.0f}–{high:.0f}")
     return codes, labels
+
+def draw_local_calibration(
+    ax: plt.Axes,
+    xs: np.ndarray,
+    observed: np.ndarray,
+    predicted: Mapping[str, np.ndarray],
+    *,
+    nominal: bool = False,
+    detached: int = 0,
+    ci: tuple[np.ndarray, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Trace la fréquence observée et les prédictions par classe.
+
+    Les courbes ne relient que des classes ordonnées : les modalités nominales et les `detached`
+    premières classes (valeurs manquantes) restent des points isolés.
+
+    Args:
+        ax: Axe de tracé.
+        xs: Positions des classes.
+        observed: Fréquence observée par classe.
+        predicted: Fréquence prédite par classe et par modèle.
+        nominal: Vrai si les classes n'ont pas d'ordre.
+        detached: Nombre de classes initiales à ne pas relier.
+        ci: Bornes basse et haute de l'intervalle de confiance de la fréquence observée.
+
+    Returns:
+        Poignées de légende par série.
+    """
+    start = xs.size if nominal else detached
+    line, points = slice(start, None), slice(0, start)
+    n_side = max(len(predicted), 1)
+    if ci is not None:
+        lower, upper = ci
+        ax.fill_between(xs[line], lower[line], upper[line], color=INK, alpha=0.10, lw=0)
+        ax.errorbar(xs[points], observed[points], yerr=[(observed - lower)[points], (upper - observed)[points]],
+                    fmt="none", ecolor=INK, alpha=0.45, lw=1.2, capsize=2.5, zorder=4)
+    ax.plot(xs[line], observed[line], color=INK, lw=2.2, marker="o", ms=4.2, zorder=6)
+    ax.plot(xs[points], observed[points], color=INK, ls="none", marker="o", ms=5.0, zorder=6)
+    label = "Observé" if ci is None else "Observé (IC 95 %)"
+    handles: dict[str, Any] = {label: Line2D([], [], color=INK, lw=2.2, marker="o", ms=4.2)}
+    for rank, (name, freq) in enumerate(predicted.items()):
+        st = MODEL_STYLE[name]
+        side = rank - n_side // 2
+        shift = 0.10 * (side if side < 0 else side + 1)
+        ax.plot(xs[line], freq[line], color=st["color"], ls=st["ls"], lw=st["lw"], zorder=5)
+        ax.plot(xs[points] + shift, freq[points], color=st["color"], ls="none", marker=st["marker"], ms=4.6, zorder=5)
+        handles[name] = Line2D([], [], color=st["color"], ls=st["ls"], lw=st["lw"], marker=st["marker"], ms=4.2)
+    return handles
 
 def plot_fig3_local_oof(
     data: PerilData,
@@ -558,13 +612,8 @@ def plot_fig3_local_oof(
         xs = np.arange(k)[ok]
         obs_freq = np.bincount(codes, weights=y, minlength=k)[ok] / e_bin[ok]
 
-        h_obs = ax.plot(xs, obs_freq, color=INK, lw=2.2, marker="o", ms=4.5, label="Observé (OOF)", zorder=6)[0]
-        handles_map.setdefault("Observé (OOF)", h_obs)
-        for name, oof in oofs.items():
-            pred_freq = np.bincount(codes, weights=oof, minlength=k)[ok] / e_bin[ok]
-            st = MODEL_STYLE[name]
-            h = ax.plot(xs, pred_freq, color=st["color"], ls=st["ls"], lw=st["lw"], label=name, zorder=5)[0]
-            handles_map.setdefault(name, h)
+        predicted = {name: np.bincount(codes, weights=oof, minlength=k)[ok] / e_bin[ok] for name, oof in oofs.items()}
+        handles_map.update(draw_local_calibration(ax, xs, obs_freq, predicted, nominal=title == "Région belge"))
 
         ax.set_title(title, loc="left", fontsize=10)
         ax.set_ylabel("Fréquence annuelle", fontsize=8.5)
@@ -577,11 +626,11 @@ def plot_fig3_local_oof(
         ax_e.set_ylim(0.0, float(np.max(e_bin[ok])) * 1.15)
         ax_e.set_yticks([])
         ax_e.set_ylabel("Expo.", fontsize=7.5, color=GREY)
-        ax_e.set_xticks(xs, [labels[i] for i in xs], fontsize=8, rotation=25 if k > 7 else 0)
+        ax_e.set_xticks(xs, [labels[i] for i in xs], fontsize=7.6, rotation=32 if k > 7 else 0, ha="right" if k > 7 else "center")
         ax_e.spines[["top", "right", "left"]].set_visible(False)
 
     fig.legend(list(handles_map.values()), list(handles_map.keys()), loc="upper center", ncol=len(handles_map), frameon=False, fontsize=8.8, bbox_to_anchor=(0.5, 0.955))
-    fig.suptitle(f"{data.tag} — Calibration locale hors pli (OOF) : Observé vs Prédit", x=0.01, ha="left", fontsize=11.5)
+    fig.suptitle(f"{data.tag} — Calibration locale hors pli : fréquences observées et prédites", x=0.5, ha="center", fontsize=11.5)
     fig.savefig(outdir / f"fig_compare_{data.peril}_03_local_oof.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -668,6 +717,7 @@ def plot_fig4_effects_importance(
     ax_imp.set_yticks(y_pos, top_feats, fontsize=8.8)
     ax_imp.set_xlim(min(0.0, float(importance_df["delta_deviance"].min()) * 1e4 * 1.1), None)
     ax_imp.set_xlabel(r"Hausse de déviance de Poisson hors échantillon par permutation ($\times 10^{-4}$)")
+    ax_imp.xaxis.set_major_formatter(DECIMAL_COMMA)
     ax_imp.set_title("Importance par permutation hors échantillon (pli de validation 1, top 10 variables)", loc="left", fontsize=10)
     ax_imp.grid(axis="x", color=GRID, lw=0.8)
     ax_imp.spines[["top", "right"]].set_visible(False)

@@ -61,6 +61,16 @@ MODEL_COLORS: dict[str, str] = {
     "GAM": "#009e73",
     "Composite_GPD": "#d55e00",
 }
+DISPLAY_NAMES: dict[str, str] = {
+    "Baseline": "Constante",
+    "Baseline_Annuel": "Exercice seul",
+    "GLM": "GLM Gamma",
+    "GLM_LogNormal": "GLM log-normal",
+    "GAM": "GAM",
+    "Composite_GPD": "Composite GPD",
+}
+# Prédictions constantes par pli ou par exercice : leurs tranches reflètent les plis, pas la calibration
+PIECEWISE_CONSTANT: frozenset[str] = frozenset({"Baseline", "Baseline_Annuel"})
 COMPLEXITY_RANK: dict[str, int] = {
     "Baseline": 0,
     "Baseline_Annuel": 1,
@@ -69,6 +79,12 @@ COMPLEXITY_RANK: dict[str, int] = {
     "GAM": 3,
     "Composite_GPD": 4,
 }
+
+def _composite_size(model: CompositeSplicedSeverityModel) -> float:
+    """Compte les coefficients du modèle composite : couche attritionnelle, propension, forme et échelle GPD."""
+    attritional, propensity, _ = model.components
+    inner = attritional._fitted_inner
+    return float(inner._fit_result.beta.size + propensity._beta.size + 2)
 
 def _read_gam_config(root: Path, peril: str) -> tuple[str, float, float]:
     """Lit la configuration GAM retenue (`smoothing_method`, `gamma_gcv`, `smoothing_lambda`)."""
@@ -97,7 +113,7 @@ def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, Sev
     peril = data.peril
     glm = selected_severity_glm(peril, root)
     hp = dict(glm.hyperparameters)
-    alpha = float(hp.get("alpha", 1e-4 if peril == "md" else 5e-3))
+    alpha = float(hp.get("alpha", 0.0))
     geo_gran = str(hp.get("geo_granularity", "region"))
     min_clm = float(hp.get("min_level_claims", 15.0 if peril == "md" else 10.0))
     forms = dict(hp.get("continuous_forms", {}))
@@ -150,8 +166,9 @@ def plot_predictive_comparison(tag: str, summary: pd.DataFrame, outdir: Path) ->
     cols = [MODEL_COLORS.get(n, BLUE) for n in names]
     ax1.barh(y_pos, gains, color=cols, height=0.58)
     ax1.axvline(0.0, color="#222222", lw=0.8)
-    ax1.set_yticks(y_pos, names)
-    ax1.set_xlabel("Gain relatif de déviance Gamma OOF vs modèle constant (%)")
+    ax1.set_yticks(y_pos, [DISPLAY_NAMES.get(n, n) for n in names])
+    ax1.xaxis.set_major_formatter(DECIMAL_COMMA)
+    ax1.set_xlabel("Gain relatif de déviance Gamma hors pli face au modèle constant (%)")
     ax1.set_title("(a) Gain prédictif hors pli", loc="left", fontsize=10)
     ax1.grid(axis="x", color=GRID, lw=0.8)
     ax1.spines[["top", "right"]].set_visible(False)
@@ -165,8 +182,8 @@ def plot_predictive_comparison(tag: str, summary: pd.DataFrame, outdir: Path) ->
         ax2.plot([d - 1.96 * se, d + 1.96 * se], [yi, yi], color=c, lw=1.2)
         ax2.plot([d - se, d + se], [yi, yi], color=c, lw=3.5)
         ax2.scatter([d], [yi], color=c, s=50, zorder=4)
-    ax2.set_yticks(yc, list(challengers["modele"]))
-    ax2.set_xlabel("Écart de déviance Gamma totale vs GLM (négatif = meilleur)")
+    ax2.set_yticks(yc, [DISPLAY_NAMES.get(n, n) for n in challengers["modele"]])
+    ax2.set_xlabel("Écart de déviance Gamma totale face au GLM (négatif = meilleur)")
     ax2.set_title("(b) Comparaison appariée pli par pli face au GLM", loc="left", fontsize=10)
     ax2.grid(axis="x", color=GRID, lw=0.8)
     ax2.spines[["top", "right"]].set_visible(False)
@@ -184,8 +201,8 @@ def plot_calibration_comparison(tag: str, calibrations: dict[str, pd.DataFrame],
         calibrations: Tables de calibration par modèle.
         outdir: Dossier de sortie de la figure PNG.
     """
-    names = list(calibrations)
-    fig, axes = plt.subplots(1, len(names), figsize=(2.6 * len(names), 3.6), sharey=True, squeeze=False)
+    names = [n for n in calibrations if n not in PIECEWISE_CONSTANT]
+    fig, axes = plt.subplots(1, len(names), figsize=(2.9 * len(names), 3.6), sharey=True, squeeze=False)
     for idx, name in enumerate(names):
         ax = axes[0, idx]
         sub = calibrations[name]
@@ -194,7 +211,7 @@ def plot_calibration_comparison(tag: str, calibrations: dict[str, pd.DataFrame],
         ax.plot(x, sub["oe_ratio"], "o-", color=MODEL_COLORS.get(name, BLUE), lw=1.5, ms=4.5)
         ax.axhline(1.0, color=GREY, lw=0.9, ls="--")
         ax.set_xticks(x)
-        ax.set_title(name, fontsize=9.5, loc="left")
+        ax.set_title(DISPLAY_NAMES.get(name, name), fontsize=9.5, loc="left")
         ax.set_xlabel("Tranche prédite", fontsize=8)
         if idx == 0:
             ax.set_ylabel("Ratio O/E hors pli")
@@ -235,7 +252,7 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
         if name == "Baseline":
             edf_by_model[name] = 1.0
         elif name == "Composite_GPD":
-            edf_by_model[name] = float(edf_by_model.get("GLM", 1.0)) + 2.0
+            edf_by_model[name] = _composite_size(fit_m)
         else:
             diag = fit_m.diagnostics_summary() if hasattr(fit_m, "diagnostics_summary") else {}
             edf_by_model[name] = float(diag.get("edf_total", diag.get("n_params", 1.0)))

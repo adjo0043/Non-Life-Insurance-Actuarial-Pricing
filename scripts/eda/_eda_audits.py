@@ -891,7 +891,7 @@ def audit_data_dictionary(
     return {"data_dictionary": df_dict}
 
 def audit_pca_and_collinearity(clipped_ds: PolicyDataset) -> dict[str, object]:
-    """Exécute l'ACP normée pondérée par l'exposition sur les 6 covariables numériques explicatives.
+    """Exécute l'ACP normée pondérée par l'exposition sur les variables numériques du portefeuille.
 
     Args:
         clipped_ds: Jeu d'entraînement écrêté (`QuantileClipper`).

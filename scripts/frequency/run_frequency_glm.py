@@ -42,6 +42,7 @@ from actuarial_pricing.modeling.validation import (  # noqa: E402
     out_of_time_validation,
     paired_fold_comparison,
 )
+from _plot_labels import VARIABLE_LABELS  # noqa: E402
 from _common import (  # noqa: E402
     PERILS,
     PerilData,
@@ -112,17 +113,24 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
     if not variables:
         return
     expo = np.asarray(prepared.column_array("admi_risk_exposure"), dtype=np.float64)
-    fig, axes = plt.subplots(2, len(variables), figsize=(4.2 * len(variables), 4.6), squeeze=False,
-                             gridspec_kw={"height_ratios": [3, 1]}, sharex="col")
+    ncols = min(3, len(variables))
+    nrows = -(-len(variables) // ncols)
+    fig = plt.figure(figsize=(4.1 * ncols, 3.7 * nrows + 0.5))
+    outer = fig.add_gridspec(nrows, ncols, hspace=0.34, wspace=0.24, top=0.90, bottom=0.05, left=0.07, right=0.985)
     for j, var in enumerate(variables):
         eff = effects[effects["variable"] == var]
-        ax, axh = axes[0, j], axes[1, j]
+        inner = outer[j // ncols, j % ncols].subgridspec(2, 1, height_ratios=[3, 1], hspace=0.08)
+        ax = fig.add_subplot(inner[0])
+        axh = fig.add_subplot(inner[1], sharex=ax)
+        ax.tick_params(labelbottom=False)
         ax.fill_between(eff["x"], eff["ci_low"], eff["ci_high"], color=BLUE, alpha=0.18, lw=0)
         ax.plot(eff["x"], eff["relativity"], color=BLUE, lw=2)
         ax.axhline(1.0, color=GREY, lw=0.8)
         plain_log_axis(ax)
         form = str(eff["form"].iloc[0])
-        ax.set_title(f"{var} ({_FORM_LABELS.get(form, form)})", fontsize=10, loc="left")
+        ax.set_title(f"{VARIABLE_LABELS.get(var, var)}\n{_FORM_LABELS.get(form, form)}", fontsize=10, loc="left")
+        if j % ncols == 0:
+            ax.set_ylabel("Relativité (échelle log)")
         ax.grid(color=GRID, lw=0.8)
         ax.spines[["top", "right"]].set_visible(False)
         x = np.asarray(prepared.column_array(var), dtype=np.float64)
@@ -130,9 +138,6 @@ def plot_effects(tag: str, effects: pd.DataFrame, prepared: PolicyDataset, outdi
         axh.hist(x[ok], bins=exposure_hist_bins(x[ok]), weights=expo[ok], color=GREY)
         axh.set_yticks([])
         axh.spines[["top", "right", "left"]].set_visible(False)
-    axes[0, 0].set_ylabel("Relativité (échelle log)")
-    fig.suptitle(f"{tag} : effets des variables continues (IC sandwich à 95 %, exposition en dessous)", x=0.01, ha="left", fontsize=11)
-    fig.tight_layout()
     fig.savefig(outdir / f"fig_glm_{tag.lower()}_effects.png", dpi=150)
     plt.close(fig)
 

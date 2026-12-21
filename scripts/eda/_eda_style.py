@@ -12,6 +12,8 @@ import pandas as pd
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.text import Text  # noqa: E402
+from matplotlib.ticker import Formatter  # noqa: E402
 
 from actuarial_pricing.analytics import GroupedClaimsTable  # noqa: E402
 
@@ -109,7 +111,7 @@ def shorten_bin_label(lbl: str) -> str:
     """
     m = re.match(r"^\[([^,]+),\s*([^)\]]+)[)\]]$", str(lbl).strip())
     if not m:
-        return str(lbl)
+        return "Manquant" if str(lbl) == "Missing" else str(lbl)
     try:
         a, b = float(m.group(1)), float(m.group(2))
     except ValueError:
@@ -123,6 +125,16 @@ def shorten_bin_label(lbl: str) -> str:
         return f"{v:.0f}" if abs(v - round(v)) < 1e-6 else f"{v:.1f}"
 
     return f"{_fmt(a)}–{_fmt(b)}"
+
+def age_band_label(lbl: str) -> str:
+    """Écrit les classes d'âge extrêmes `[16, 30)` et `[60, 120)` sous la forme `< 30` et `≥ 60`."""
+    m = re.match(r"^\[(\d+),\s*(\d+)\)$", str(lbl).strip())
+    if not m:
+        return str(lbl)
+    low, high = int(m.group(1)), int(m.group(2))
+    if low < B_LICENCE_MIN_AGE:
+        return f"< {high}"
+    return f"≥ {low}" if high > 100 else str(lbl)
 
 def setup_publication_style() -> None:
     """Configure les paramètres globaux Matplotlib pour des figures prêtes à l'export."""
@@ -153,6 +165,52 @@ def setup_publication_style() -> None:
         "savefig.bbox": "tight",
     })
 
+_NUMERIC_INTERVAL: Final[re.Pattern[str]] = re.compile(r"\[(-?[\d.]+),\s*(-?[\d.]+)\)")
+_NUMERIC_PAIR: Final[re.Pattern[str]] = re.compile(r"\[(-?[\d.]+),\s*(-?[\d.]+)\]")
+
+def french_numbers(text: str) -> str:
+    """Convertit les nombres et intervalles d'un texte de figure à la typographie française.
+
+    Args:
+        text: Texte contenant des nombres au format anglais.
+
+    Returns:
+        Texte avec virgule décimale, espace des milliers et intervalles `[a ; b[`.
+    """
+    if "$" in text:
+        return text
+    out = re.sub(r"(\[-?[\d.,]*\d),\s(?=-?\d)", r"\1 ; ", text)
+    out = re.sub(r"(\[-?[\d.,]+ ; -?[\d.,]+)\)", r"\1[", out)
+    out = _NUMERIC_INTERVAL.sub(r"[\1 ; \2[", out)
+    out = _NUMERIC_PAIR.sub(r"[\1 ; \2]", out)
+    out = re.sub(r"\b[1-9]\d{0,2}(?:,\d{3})+(?!\d)", lambda m: m.group(0).replace(",", "\u202f"), out)
+    out = re.sub(r"(?<=\d)\.(?=\d)", ",", out)
+    return re.sub(r"(?<=\d)%", "\u202f%", out)
+
+class _FrenchFormatter(Formatter):
+    """Applique la typographie française aux graduations d'un formateur existant."""
+
+    def __init__(self, inner: Formatter) -> None:
+        """Conserve le formateur d'origine."""
+        self._inner = inner
+
+    def __call__(self, x: float, pos: int | None = None) -> str:
+        """Formate une graduation puis convertit ses nombres."""
+        return french_numbers(self._inner(x, pos))
+
+    def set_locs(self, locs: object) -> None:
+        """Transmet les positions au formateur d'origine."""
+        self._inner.set_axis(self.axis)
+        self._inner.set_locs(locs)
+
+def apply_french_typography(fig: plt.Figure) -> None:
+    """Convertit les textes et les graduations d'une figure à la typographie française."""
+    for axes in fig.axes:
+        for axis in (axes.xaxis, axes.yaxis):
+            axis.set_major_formatter(_FrenchFormatter(axis.get_major_formatter()))
+    for artist in fig.findobj(Text):
+        artist.set_text(french_numbers(artist.get_text()))
+
 def save_figure(fig: plt.Figure, out_path: str) -> None:
     """Enregistre une figure Matplotlib sur disque puis ferme son contexte.
 
@@ -163,6 +221,7 @@ def save_figure(fig: plt.Figure, out_path: str) -> None:
     parent_dir = os.path.dirname(os.path.abspath(out_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
+    apply_french_typography(fig)
     try:
         fig.savefig(out_path)
     finally:

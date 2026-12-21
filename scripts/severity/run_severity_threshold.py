@@ -19,6 +19,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import FuncFormatter  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from scipy.optimize import minimize  # noqa: E402
@@ -109,7 +110,7 @@ def _style(ax: plt.Axes) -> None:
     ax.set_axisbelow(True)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
-    ax.tick_params(colors=MUTED, labelsize=8)
+    ax.tick_params(which="both", colors=MUTED, labelsize=8)
 
 def _mark_thresholds(
     ax: plt.Axes,
@@ -130,6 +131,14 @@ def _mark_thresholds(
     ax.set_xscale("log")
     ax.set_xlabel(f"Seuil u, coûts indexés au niveau de {REFERENCE_YEAR} (€, échelle log)", fontsize=9)
     _style(ax)
+
+def _french_axes(fig: plt.Figure) -> None:
+    """Écrit les graduations linéaires avec une virgule décimale et une espace des milliers."""
+    linear = FuncFormatter(lambda v, _pos: f"{v:,.10g}".replace(",", " ").replace(".", ","))
+    for ax in fig.axes:
+        for axis, scale in ((ax.xaxis, ax.get_xscale()), (ax.yaxis, ax.get_yscale())):
+            if scale == "linear":
+                axis.set_major_formatter(linear)
 
 def plot_evt_panel(
     train: PolicyDataset,
@@ -176,13 +185,13 @@ def plot_evt_panel(
 
     ax = axes[0, 1]
     ax.plot(hill["thresholds"], hill["hill_estimates"], color=BLUE, lw=1.6, label=f"Hill, k de {MIN_EXCESSES} à {n_above}")
-    ax.axhline(0.5, color=MUTED, lw=0.8, ls="--", label="Seuil variance infinie (xi = 0,5)")
-    ax.set_ylabel("Indice de queue xi (Hill)", fontsize=9)
+    ax.axhline(0.5, color=MUTED, lw=0.8, ls="--", label="Seuil de variance infinie (ξ = 0,5)")
+    ax.set_ylabel("Indice de queue ξ (Hill)", fontsize=9)
     ax.set_title("(b) Estimateur de Hill", fontsize=10, loc="left")
 
     for ax, col, lo, hi, label, title in (
-        (axes[1, 0], "xi", "xi_bas", "xi_haut", "Indice de queue xi (maximum de vraisemblance)", "(c) Stabilité de xi (GPD)"),
-        (axes[1, 1], "sigma_modifiee", "sigma_mod_bas", "sigma_mod_haut", "Échelle modifiée sigma - xi * u (€)", "(d) Stabilité de l'échelle modifiée (GPD)"),
+        (axes[1, 0], "xi", "xi_bas", "xi_haut", "Indice de queue ξ", "(c) Stabilité de ξ (GPD)"),
+        (axes[1, 1], "sigma_modifiee", "sigma_mod_bas", "sigma_mod_haut", "Échelle modifiée σ − ξu (€)", "(d) Stabilité de l'échelle modifiée (GPD)"),
     ):
         ax.fill_between(table["seuil"], table[lo], table[hi], color=BLUE, alpha=0.18, label="IC 95 % asymptotique")
         ax.plot(table["seuil"], table[col], color=BLUE, lw=2, marker="o", ms=2.5, label="Maximum de vraisemblance")
@@ -194,6 +203,7 @@ def plot_evt_panel(
         _mark_thresholds(ax, primary_u, primary_label, sensitivity_u)
         ax.set_xlim(grid.min() * 0.95, grid.max() * 1.05)
         ax.legend(fontsize=7.5, frameon=False, loc="upper right" if ax is axes[0, 1] else "upper left")
+    _french_axes(fig)
 
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
@@ -216,7 +226,7 @@ def plot_gpd_qq(severities: np.ndarray, u: float, path: str) -> None:
     ax.plot(lims, lims, color=ORANGE, lw=1.2, label="Accord parfait")
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set_xlabel(f"Quantiles de la loi ajustée (xi = {xi:.2f} ; sigma = " + f"{sigma:,.0f} €)".replace(",", " "), fontsize=9)
+    ax.set_xlabel(f"Quantiles de la loi ajustée (ξ = {xi:.2f}".replace(".", ",") + f" ; σ = {sigma:,.0f} €)".replace(",", " "), fontsize=9)
     ax.set_ylabel("Excédents observés (€)", fontsize=9)
     ax.legend(fontsize=8, frameon=False, loc="upper left")
     _style(ax)

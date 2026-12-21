@@ -283,6 +283,9 @@ class GammaGLMSeverityModel(SeverityModel):
         df_resid = max(float(self._n_obs) - edf, 1.0)
         t_stat = beta / se
         p_val = 2.0 * scipy.stats.t.sf(np.abs(t_stat), df=df_resid)
+        robust = self._fit_result.robust_covariance
+        se_rob = np.sqrt(np.maximum(np.diag(robust), 1e-16)) if robust is not None else np.full(beta.size, np.nan)
+        z_rob = beta / se_rob
         return pd.DataFrame(
             {
                 "term": list(self._design.column_names),
@@ -290,6 +293,9 @@ class GammaGLMSeverityModel(SeverityModel):
                 "std_error": se,
                 "t_value": t_stat,
                 "p_value": p_val,
+                "std_error_robust": se_rob,
+                "z_robust": z_rob,
+                "p_robust": 2.0 * scipy.stats.norm.sf(np.abs(z_rob)),
                 "relativity": np.exp(np.clip(beta, -20.0, 20.0)),
             }
         )

@@ -48,8 +48,8 @@ from _common import (  # noqa: E402
     write_game_severity_predictions,
 )
 
-# Régularisation douce par péril (plus forte en BI avec n = 229 sinistres)
-DEFAULT_ALPHA: dict[str, float] = {"md": 1e-4, "bi": 5e-3}
+# Aucune pénalité : les modèles retenus comptent au plus cinq coefficients
+DEFAULT_ALPHA: dict[str, float] = {"md": 0.0, "bi": 0.0}
 MIN_CLAIMS_LEVEL: dict[str, float] = {"md": 15.0, "bi": 10.0}
 INCLUDE_RISK_YEAR_BY_PERIL: dict[str, bool] = {"md": True, "bi": False}
 
@@ -260,12 +260,12 @@ def plot_calibration(tag: str, cal: pd.DataFrame, outdir: Path) -> None:
     sub = cal[cal["bin"].astype(str) != "Total"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 3.8))
     x = np.arange(1, len(sub) + 1)
-    ax1.plot(x, sub["observed_severity"], "o-", color=BLUE, lw=1.8, label="Observé (OOF)")
-    ax1.plot(x, sub["expected_severity"], "s--", color=ORANGE, lw=1.6, label="Prédit GLM (OOF)")
+    ax1.plot(x, sub["observed_severity"], "o-", color=BLUE, lw=1.8, label="Observé")
+    ax1.plot(x, sub["expected_severity"], "s--", color=ORANGE, lw=1.6, label="Prédit hors pli (GLM)")
     ax1.set_xticks(x)
     ax1.set_xlabel("Tranche de sévérité prédite hors pli")
     ax1.set_ylabel("Coût moyen par sinistre (€)")
-    ax1.set_title("(a) Observé vs Prédit par classe", loc="left", fontsize=10)
+    ax1.set_title("(a) Observé et prédit par classe", loc="left", fontsize=10)
     ax1.legend(frameon=False, fontsize=8.5)
 
     ax2.bar(x, sub["oe_ratio"], color=BLUE, width=0.6)

@@ -17,6 +17,7 @@ from actuarial_pricing.analytics import GroupedClaimsTable, one_way_claims_table
 from actuarial_pricing.analytics.exposure import DEFAULT_EXPOSURE_BAND_EDGES
 
 from _eda_style import (
+    age_band_label,
     MICRO_CLAIM_EUR,
     PALETTE,
     RARE_LEVEL_MIN_EXPOSURE,
@@ -160,9 +161,9 @@ def plot_fig6_spatial_postcode2(
     e_grid = np.linspace(max(float(tab.exposure.min()), 1.0), float(tab.exposure.max()) * 1.05, 300)
     band_p1 = 1.96 * np.sqrt(lam / e_grid)
     band_qp = 1.96 * np.sqrt(max(phi_p, 1.0) * lam / e_grid)
-    ax_f.plot(e_grid, 100 * (lam + band_p1), ":", color=PALETTE["grey"], lw=1.2, label="Poisson (phi=1) : ±1,96 sqrt(lambda/E)")
+    ax_f.plot(e_grid, 100 * (lam + band_p1), ":", color=PALETTE["grey"], lw=1.2, label="Poisson (φ = 1), 95 %")
     ax_f.plot(e_grid, 100 * np.maximum(lam - band_p1, 0.0), ":", color=PALETTE["grey"], lw=1.2)
-    ax_f.plot(e_grid, 100 * (lam + band_qp), "--", color=PALETTE["green"], lw=1.4, label=f"Quasi-Poisson (phi_P={phi_p:.2f}) : ±1,96 sqrt(phi_P*lambda/E)")
+    ax_f.plot(e_grid, 100 * (lam + band_qp), "--", color=PALETTE["green"], lw=1.4, label=f"Quasi-Poisson (φ = {phi_p:.2f}), 95 %")
     ax_f.plot(e_grid, 100 * np.maximum(lam - band_qp, 0.0), "--", color=PALETTE["green"], lw=1.4)
 
     z_qp = (tab.frequency - lam) / np.sqrt(max(phi_p, 1.0) * lam / tab.exposure)
@@ -187,12 +188,12 @@ def plot_fig6_spatial_postcode2(
             bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75),
         )
 
-    ax_f.axhline(100 * lam, color=PALETTE["black"], lw=1.2, label=f"lambda = {100 * lam:.2f} %")
+    ax_f.axhline(100 * lam, color=PALETTE["black"], lw=1.2, label=f"Moyenne : {100 * lam:.2f} %")
     ax_f.axvline(RARE_LEVEL_MIN_EXPOSURE, color=PALETTE["purple"], lw=1.0, ls="-.", label=f"Seuil regroupement ({RARE_LEVEL_MIN_EXPOSURE:.0f} AP)")
     ax_f.set_xlim(left=0.0)
     ax_f.set_xlabel("Exposition de la zone (AP)")
     ax_f.set_ylabel("Fréquence annualisée (%)")
-    ax_f.set_title("A. Entonnoir spatial : phi=1 vs Quasi-Poisson (phi_P observé)\n[orange : |z_QP| > 1,96]")
+    ax_f.set_title("A. Fréquence et enveloppes par zone\n(orange : hors enveloppe quasi-Poisson)")
     ax_f.legend(fontsize=7.8, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2)
     sns.despine(ax=ax_f)
 
@@ -257,20 +258,20 @@ def plot_fig7_exposure_proportionality(
     ax_freq.set_xticks(x)
     ax_freq.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
     ax_freq.set_xlabel("Tranche d'exposition (largeurs inégales)")
-    ax_freq.set_ylabel("Fréquence sum N / sum e (%, log)")
-    ax_freq.set_title(f"A. Fréquence par tranche (points sans ligne)\n[b(log(e))={audit.beta_log_exposure:.3f} ± {1.96 * audit.se_beta_log_exposure:.3f}]")
+    ax_freq.set_ylabel("Fréquence annualisée (%, échelle log)")
+    ax_freq.set_title(f"A. Fréquence par tranche\n(exposant de e : {audit.beta_log_exposure:.3f} ± {1.96 * audit.se_beta_log_exposure:.3f})")
     ax_freq.legend(fontsize=8)
     sns.despine(ax=ax_freq)
 
     share_pol = tab.n_policies / tab.n_policies.sum()
     w = 0.38
-    ax_x2.bar(x - w / 2, 100 * audit.pearson_share, width=w, color=PALETTE["orange"], label="Part de X2 (homogène)")
-    ax_x2.bar(x + w / 2, 100 * share_pol, width=w, color=PALETTE["sky"], label="Part des polices (phi=1)")
+    ax_x2.bar(x - w / 2, 100 * audit.pearson_share, width=w, color=PALETTE["orange"], label="Part du χ² de Pearson")
+    ax_x2.bar(x + w / 2, 100 * share_pol, width=w, color=PALETTE["sky"], label="Part des polices")
     ax_x2.set_xticks(x)
     ax_x2.set_xticklabels(tab.labels, rotation=40, ha="right", fontsize=8)
     ax_x2.set_xlabel("Tranche d'exposition e_i")
     ax_x2.set_ylabel("%")
-    ax_x2.set_title(f"B. Origine de la surdispersion phi_P = {audit.phi_pearson:.3f}")
+    ax_x2.set_title(f"B. Origine de la surdispersion (φ = {audit.phi_pearson:.3f})")
     ax_x2.legend(fontsize=8)
     sns.despine(ax=ax_x2)
 
@@ -279,7 +280,7 @@ def plot_fig7_exposure_proportionality(
     ax_sev.errorbar(
         x, sev, yerr=[np.minimum(1.96 * se, sev), 1.96 * se],
         fmt="o", color=PALETTE["purple"], ecolor=PALETTE["grey"], capsize=3, ms=5.5,
-        label="Sévérité moyenne (±1,96 SE)",
+        label="Sévérité moyenne (±1,96 erreur-type)",
     )
     ax_sev.plot(x, tab_sev.severity_median, "s", color=PALETTE["green"], ms=5.0, label="Sévérité médiane")
     ax_sev.set_ylim(bottom=0.0)
@@ -315,7 +316,7 @@ def plot_fig8_univariate_frequency(
 
     groups = [
         ("fig08a_eda_frequence_univariee_continues.png", cont_tabs, "Fréquence univariée — Variables continues & ordinales (IC Garwood 95 %)"),
-        ("fig08b_eda_frequence_univariee_nominales.png", nom_tabs, "Fréquence univariée — Variables nominales & indicatrices (sans ligne)"),
+        ("fig08b_eda_frequence_univariee_nominales.png", nom_tabs, "Fréquence univariée — Variables nominales & indicatrices (IC Garwood 95 %)"),
     ]
     paths: list[Path] = []
     for fname, sub_tabs, suptitle in groups:
@@ -343,12 +344,16 @@ def plot_fig8_univariate_frequency(
             ax.errorbar(
                 x, np.minimum(f_pct, y_cap - 0.25),
                 yerr=[np.maximum(0.0, np.minimum(f_pct, y_cap - 0.25) - lo_pct), np.maximum(0.0, hi_clip - np.minimum(f_pct, y_cap - 0.25))],
-                fmt="-o" if use_line else "o",
+                fmt="o",
                 color=PALETTE["blue"], ecolor=PALETTE["grey"], capsize=2.5, ms=4.5, lw=1.4, zorder=3,
             )
+            if use_line:
+                joined = np.array([str(l) != "Missing" for l in tab.labels])
+                ax.plot(x[joined], np.minimum(f_pct, y_cap - 0.25)[joined], "-", color=PALETTE["blue"], lw=1.4, zorder=3)
             for xi, hi_v in enumerate(hi_pct):
                 if hi_v > y_cap:
-                    ax.annotate(f"↑{hi_v:.1f}%", (xi, y_cap * 0.96), ha="center", va="top", fontsize=7.0, fontweight="bold", color=PALETTE["orange"])
+                    drop = 0.06 * y_cap if xi > 0 and hi_pct[xi - 1] > y_cap else 0.0
+                    ax.annotate(f"↑{hi_v:.0f}%", (xi, y_cap * 0.97 - drop), xytext=(-3 if xi else 3, 0), textcoords="offset points", ha="right" if xi else "left", va="top", bbox=dict(fc="white", ec="none", pad=0.6), zorder=7, fontsize=7.0, fontweight="bold", color=PALETTE["orange"])
             ax.axhline(100 * lambda_hat, color=PALETTE["orange"], lw=1.1, ls="--")
             ax.set_ylim(0.0, y_cap)
             ax.set_zorder(ax2.get_zorder() + 1)
@@ -399,8 +404,8 @@ def plot_fig8b_severity_one_way(
 
     tag = f"indexée {REFERENCE_YEAR}" if indexed else "nominale"
     groups = [
-        ("fig09a_eda_severite_one_way_continues.png", cont_tabs, f"Sévérité univariée ({tag}) — Continues & ordinales [fond = nb sinistres]"),
-        ("fig09b_eda_severite_one_way_nominales.png", nom_tabs, f"Sévérité univariée ({tag}) — Nominales & indicatrices [fond = nb sinistres]"),
+        ("fig09a_eda_severite_one_way_continues.png", cont_tabs, f"Sévérité univariée ({tag}) — Continues & ordinales (fond : nombre de sinistres)"),
+        ("fig09b_eda_severite_one_way_nominales.png", nom_tabs, f"Sévérité univariée ({tag}) — Nominales & indicatrices (fond : nombre de sinistres)"),
     ]
     paths: list[Path] = []
     for fname, sub_tabs, suptitle in groups:
@@ -431,13 +436,16 @@ def plot_fig8b_severity_one_way(
             ax.errorbar(
                 x, means_c,
                 yerr=[np.maximum(0.0, means_c - lo), np.maximum(0.0, hi_c - means_c)],
-                fmt="-o" if use_line else "o",
+                fmt="o",
                 color=PALETTE["green"], ecolor=PALETTE["grey"], capsize=2.5, ms=4.5, lw=1.4, zorder=3,
             )
+            if use_line:
+                joined = np.array([str(l) != "Missing" for l in tab.labels])
+                ax.plot(x[joined], means_c[joined], "-", color=PALETTE["green"], lw=1.4, zorder=3)
             ax.plot(x, np.minimum(tab.severity_median, y_cap * 0.97), "D", color=PALETTE["black"], ms=3.5, zorder=4)
             for xi, (mv, hv) in enumerate(zip(means, hi)):
                 if hv > y_cap:
-                    ax.annotate(f"↑{euro_tick_fmt(hv)}", (xi, y_cap * 0.96), ha="center", va="top", fontsize=6.8, fontweight="bold", color=PALETTE["orange"])
+                    ax.annotate(f"↑{euro_tick_fmt(hv)}", (xi, y_cap * 0.97), xytext=(-3, 0), textcoords="offset points", ha="right", va="top", fontsize=6.8, fontweight="bold", color=PALETTE["orange"])
 
             ax.axhline(mean_severity, color=PALETTE["orange"], lw=1.1, ls="--")
             ax.set_ylim(0.0, y_cap)
@@ -456,8 +464,8 @@ def plot_fig8b_severity_one_way(
             axes[idx // ncol, idx % ncol].set_visible(False)
 
         handles = [
-            Patch(facecolor=PALETTE["sky"], alpha=0.32, label="Nombre de sinistres w_i (fond)"),
-            Line2D([0], [0], color=PALETTE["green"], marker="o", lw=1.4, label="Moyenne ± 1,96 SE"),
+            Patch(facecolor=PALETTE["sky"], alpha=0.32, label="Nombre de sinistres (fond)"),
+            Line2D([0], [0], color=PALETTE["green"], marker="o", lw=1.4, label="Moyenne ± 1,96 erreur-type"),
             Line2D([0], [0], color=PALETTE["black"], marker="D", ls="None", ms=4.5, label="Médiane"),
             Line2D([0], [0], color=PALETTE["orange"], lw=1.2, ls="--", label=f"Moyenne ({mean_severity:,.0f} €)"),
         ]
@@ -483,7 +491,7 @@ def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str
 
     specs = [
         ("year_x_flg_missing_ycf", "flg_missing_ycf (0 = observé, 1 = NA)", {"0": PALETTE["blue"], "1": PALETTE["orange"]}),
-        ("year_x_driv_y_add_flg", "driv_y_add_flg (0, 1, Missing)", {"0": PALETTE["blue"], "1": PALETTE["green"], "Missing": PALETTE["orange"]}),
+        ("year_x_driv_y_add_flg", "driv_y_add_flg (0, 1, manquant)", {"0": PALETTE["blue"], "1": PALETTE["green"], "Missing": PALETTE["orange"]}),
     ]
     for col_idx, (key, title_grp, pal) in enumerate(specs):
         tab = results_dict[key]
@@ -502,8 +510,10 @@ def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str
         for lvl in levels:
             sub = recs[recs["level"] == lvl].set_index("year").reindex(years)
             vals = sub["exp_share"].fillna(0.0).to_numpy()
-            ax_top.bar(x, vals, bottom=bottom, color=pal.get(lvl, PALETTE["grey"]), edgecolor="#222222", lw=0.6, label=f"{lvl}")
+            ax_top.bar(x, vals, bottom=bottom, color=pal.get(lvl, PALETTE["grey"]), edgecolor="#222222", lw=0.6, label="manquant" if lvl == "Missing" else f"{lvl}")
             bottom += vals
+        ax_top.set_ylim(0.0, 116.0)
+        ax_top.set_yticks(np.arange(0, 101, 20))
         ax_top.set_ylabel("Part de l'exposition (%)")
         ax_top.set_title(f"Structure de collecte : {title_grp}")
         ax_top.legend(loc="upper right", fontsize=8.0, ncol=len(levels))
@@ -519,7 +529,7 @@ def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str
             ax_bot.errorbar(
                 x + shift, f, yerr=[np.maximum(0.0, f - lo), np.maximum(0.0, hi - f)],
                 fmt=f"-{markers[m_idx % len(markers)]}", color=pal.get(lvl, PALETTE["grey"]),
-                capsize=3, ms=5.5, lw=1.6, label=f"Modalité {lvl}",
+                capsize=3, ms=5.5, lw=1.6, label="Manquant" if lvl == "Missing" else f"Modalité {lvl}",
             )
         ax_bot.set_ylim(bottom=0.0)
         ax_bot.set_xticks(x)
@@ -533,6 +543,10 @@ def plot_fig11_missing_confounding(results_dict: dict[str, object], out_dir: str
     out_p = Path(out_dir) / "fig11_eda_confusion_temporelle_manquants.png"
     save_figure(fig, str(out_p))
     return out_p
+
+def _short_region(lbl: str) -> str:
+    """Raccourcit le nom officiel d'une région belge."""
+    return {"Région flamande": "Flandre", "Région wallonne": "Wallonie", "Région de Bruxelles-Capitale": "Bruxelles"}.get(lbl, lbl)
 
 def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str | Path) -> Path:
     """Trace la fréquence univariée en responsabilité civile corporelle par variable explicative.
@@ -548,7 +562,7 @@ def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str | Pat
     ncol = 3
     nrow = int(np.ceil(n / ncol))
     fig, axes = plt.subplots(nrow, ncol, figsize=(5.2 * ncol, 4.1 * nrow), squeeze=False)
-    plt.subplots_adjust(hspace=0.68, wspace=0.30, top=0.88)
+    plt.subplots_adjust(hspace=0.48, wspace=0.30, top=0.88)
     claims_tot = float(tables[0].claims.sum())
     lam = claims_tot / float(tables[0].exposure.sum())
     for idx, tab in enumerate(tables):
@@ -560,19 +574,18 @@ def plot_fig10_bi_frequency(tables: list[GroupedClaimsTable], out_dir: str | Pat
             x, f, yerr=[np.maximum(0.0, f - 100.0 * t_use.freq_ci_low), np.maximum(0.0, 100.0 * t_use.freq_ci_high - f)],
             fmt="o", color=PALETTE["orange"], ecolor=PALETTE["grey"], capsize=3, ms=5.0,
         )
-        for xi, (fi, k) in enumerate(zip(f, t_use.claims)):
-            ax.annotate(f"{int(k)}", (xi, fi), xytext=(6, 0), textcoords="offset points", va="center", fontsize=8.2)
         ax.axhline(100.0 * lam, color=PALETTE["black"], lw=1.0, ls="--")
         ax.set_ylim(bottom=0.0)
         ax.set_xticks(x)
-        ax.set_xticklabels(t_use.labels, rotation=28, ha="right", fontsize=8.4)
+        ax.set_xticklabels([f"{_short_region(age_band_label(lbl))}\n(n={int(k)})" for lbl, k in zip(t_use.labels, t_use.claims)], fontsize=8.4)
+        ax.margins(x=0.12)
         ax.set_title(t_use.variable, fontsize=10.2)
         ax.set_ylabel("Fréq. BI (%)", fontsize=9.2)
         sns.despine(ax=ax)
     for idx in range(n, nrow * ncol):
         axes[idx // ncol, idx % ncol].set_visible(False)
     fig.suptitle(
-        f"Fréquence RC corporelle BI ({int(claims_tot)} sinistres ; moyenne = {100.0 * lam:.3f} % ; IC Garwood 95 %)",
+        f"Fréquence corporelle ({int(claims_tot)} sinistres ; moyenne = {100.0 * lam:.3f} % ; IC Garwood 95 %)",
         fontsize=11.5, fontweight="bold",
     )
     out_p = Path(out_dir) / "fig12_eda_frequence_corporelle.png"
@@ -639,7 +652,7 @@ def plot_fig10b_bi_severity(
         ax.plot(x, meds_c, "D", color=PALETTE["black"], ms=4.0, zorder=4)
         for xi, (mv, hv) in enumerate(zip(means, hi)):
             if hv > y_cap:
-                ax.annotate(f"↑{euro_tick_fmt(hv)}", (xi, y_cap * 0.95), ha="center", va="top", fontsize=7.2, fontweight="bold", color=PALETTE["orange"])
+                ax.annotate(f"↑{euro_tick_fmt(hv)}", (xi, y_cap * 0.97), xytext=(-5, 0), textcoords="offset points", ha="right", va="top", fontsize=7.2, fontweight="bold", color=PALETTE["orange"])
 
         ax.axhline(mean_bi, color=PALETTE["orange"], lw=1.2, ls="--")
         ax.set_ylim(0.0, y_cap)
@@ -647,7 +660,7 @@ def plot_fig10b_bi_severity(
         ax.set_zorder(ax2.get_zorder() + 1)
         ax.patch.set_visible(False)
         ax.set_xticks(x)
-        ax.set_xticklabels([f"{lbl}\n(n={int(k)})" for lbl, k in zip(t_use.labels, t_use.claims)], rotation=28, ha="right", fontsize=8.0)
+        ax.set_xticklabels([f"{_short_region(age_band_label(lbl))}\n(n={int(k)})" for lbl, k in zip(t_use.labels, t_use.claims)], fontsize=8.4)
         ax.set_title(t_use.variable, fontsize=10.2)
         if idx % ncol == 0:
             ax.set_ylabel("Sévérité BI (€)", fontsize=9.2)
@@ -658,13 +671,13 @@ def plot_fig10b_bi_severity(
 
     handles = [
         Patch(facecolor=PALETTE["sky"], alpha=0.32, label="Nombre de sinistres BI (fond)"),
-        Line2D([0], [0], color=PALETTE["green"], marker="o", lw=1.5, label="Moyenne ± 1,96 SE"),
+        Line2D([0], [0], color=PALETTE["green"], marker="o", lw=1.5, label="Moyenne ± 1,96 erreur-type"),
         Line2D([0], [0], color=PALETTE["black"], marker="D", ls="None", ms=4.5, label="Médiane"),
         Line2D([0], [0], color=PALETTE["orange"], lw=1.2, ls="--", label=f"Moyenne BI ({mean_bi:,.0f} €)"),
     ]
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.93), ncol=4, fontsize=8.8)
     fig.suptitle(
-        f"Sévérité univariée RC corporelle BI ({claims_tot} sinistres ; moyenne = {mean_bi:,.0f} € ; "
+        f"Sévérité corporelle ({claims_tot} sinistres ; moyenne = {mean_bi:,.0f} € ; "
         f"plafond {cap_val:,.0f} € : {n_at_cap} sin. = {share_cap:.1f} % de la charge)",
         fontsize=11.4, fontweight="bold", y=0.985,
     )

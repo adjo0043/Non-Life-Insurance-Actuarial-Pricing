@@ -488,6 +488,7 @@ class GammaFitResult:
     iterations: int
     effective_df: float = 0.0
     log_likelihood: float = math.nan
+    robust_covariance: np.ndarray | None = None
 
 def _soft_threshold(v: np.ndarray, thresh: np.ndarray) -> np.ndarray:
     """Applique l'opérateur de seuillage doux élément par élément."""
@@ -689,6 +690,9 @@ def fit_gamma_or_lognormal(
     cov = phi * inv_xtwx
     dev_final = float(w_sum * weighted_gamma_deviance(y_b, mu_final, w))
     phi_mle = profile_gamma_dispersion(y_b, mu_final, w)
+    # Covariance sandwich : reste valable si la variance n'est pas proportionnelle au carré de la moyenne
+    score = x * (w * (y_b - mu) / mu)[:, None]
+    robust = inv_xtwx @ (score.T @ score) @ inv_xtwx
     ll_final = severity_log_likelihood(y_b, mu_final, w, phi_mle, distribution="gamma")
     return GammaFitResult(
         beta=beta,
@@ -701,4 +705,5 @@ def fit_gamma_or_lognormal(
         iterations=it,
         effective_df=edf,
         log_likelihood=ll_final,
+        robust_covariance=robust,
     )

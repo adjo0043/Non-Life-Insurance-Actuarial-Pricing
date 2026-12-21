@@ -66,8 +66,8 @@ def plot_fig1_data_quality(
             extra = ""
             if col_name == "driv_y_age" and "driv_y_add_flg" in df.columns:
                 na_flg1 = df.loc[df["driv_y_add_flg"] == 1, col_name].isna().mean() * 100.0
-                extra = f" (si flg=1: {na_flg1:.1f}%)"
-            ax_miss.text(v + 1.4, i, f"{v:.1f}%{extra}", va="center", fontsize=8.6, fontweight="bold")
+                extra = f" ({na_flg1:.0f} % si flg = 1)"
+            ax_miss.text(v + 3.5 if v <= 60 else v, i if v <= 60 else i + 0.17, f"{v:.1f}%{extra}", ha="left" if v <= 60 else "right", va="center", fontsize=8.6, fontweight="bold")
         ax_miss.set_yticks(y_pos)
         ax_miss.set_yticklabels(miss_disp.index, fontsize=8.8)
         ax_miss.set_ylim(-0.5, len(miss_disp) - 0.3)
@@ -123,17 +123,19 @@ def plot_fig1_data_quality(
             if plot_s.min() < bounds[0]:
                 ax.axvspan(
                     plot_s.min(), bounds[0], facecolor="#E5E5E5", edgecolor="#666666",
-                    hatch="//", alpha=0.65, label=f"Écrêtement [{bounds[0]}, {bounds[1]}]",
+                    hatch="//", alpha=0.65, label=f"Écrêtement [{bounds[0]:,}, {bounds[1]:,}]",
                 )
                 ax.axvline(bounds[0], color="#444444", ls="--", lw=1.0)
                 labeled_clip = True
             if plot_s.max() > bounds[1]:
                 ax.axvspan(
                     bounds[1], plot_s.max(), facecolor="#E5E5E5", edgecolor="#666666",
-                    hatch="//", alpha=0.65, label=None if labeled_clip else f"Écrêtement [{bounds[0]}, {bounds[1]}]",
+                    hatch="//", alpha=0.65, label=None if labeled_clip else f"Écrêtement [{bounds[0]:,}, {bounds[1]:,}]",
                 )
                 ax.axvline(bounds[1], color="#444444", ls="--", lw=1.0)
 
+        if col == "veh_value":
+            ax.set_xticks([0, 50_000, 100_000, 150_000])
         ax.set_ylim(0, ax.get_ylim()[1] * 1.25)
         ax.set_title(title, fontsize=10.6)
         ax.set_xlabel(xlabel_full, fontsize=9.2)
@@ -174,7 +176,7 @@ def plot_fig2_categorical_and_temporal(
     b2 = ax.bar(x_yr + w / 2, exp_shares.values, width=w, color=PALETTE["green"], edgecolor="#222222", label="Part exposition (%)")
     for b in list(b1) + list(b2):
         h = b.get_height()
-        ax.text(b.get_x() + b.get_width() / 2, h + 0.4, f"{h:.1f}%", ha="center", fontsize=7.8, fontweight="bold")
+        ax.text(b.get_x() + b.get_width() / 2, h + 0.4, f"{h:.1f}%", ha="center", fontsize=6.4, fontweight="bold")
     ax.set_xticks(x_yr)
     ax.set_xticklabels(pol_shares.index.astype(str))
     ax.set_ylim(0, max(float(pol_shares.max()), float(exp_shares.max())) * 1.24)
@@ -274,7 +276,8 @@ def plot_fig2_categorical_and_temporal(
         for i, v in enumerate(reg_exp.values):
             ax.text(v + 0.6, i, f"{v:.1f} %", va="center", fontsize=8.2, fontweight="bold")
         ax.set_yticks(yr_pos)
-        ax.set_yticklabels(reg_exp.index.tolist(), fontsize=8.5)
+        short = {"Région flamande": "Flandre", "Région wallonne": "Wallonie", "Région de Bruxelles-Capitale": "Bruxelles"}
+        ax.set_yticklabels([short.get(str(r), str(r)) for r in reg_exp.index], fontsize=8.5)
         ax.set_xlim(0, float(reg_exp.max()) * 1.22)
         ax.set_xlabel("Part de l'exposition (%)")
         ax.set_title("F. Répartition régionale de l'exposition")
@@ -315,7 +318,7 @@ def plot_fig2b_temporal_drift(
     q75 = a["driv_m_age_q75"].to_numpy(dtype=np.float64)
     med = a["driv_m_age_median"].to_numpy(dtype=np.float64)
     wmean = a["driv_m_age_weighted_mean"].to_numpy(dtype=np.float64)
-    ax.fill_between(x, q25, q75, color=PALETTE["sky"], alpha=0.28, label="IQR [Q25 ; Q75]")
+    ax.fill_between(x, q25, q75, color=PALETTE["sky"], alpha=0.28, label="Intervalle interquartile")
     ax.plot(x, med, "-s", color=PALETTE["blue"], lw=1.8, ms=6, label="Médiane")
     ax.plot(x, wmean, "--o", color=PALETTE["orange"], lw=1.8, ms=6, label="Moyenne pondérée")
     for xi, (wm, n_lt, n_gt) in enumerate(zip(wmean, a["driv_m_age_below_min"], a["driv_m_age_above_max"])):
@@ -470,14 +473,14 @@ def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str | Path) -> Pa
     ax_freq.set_ylim(0.0, y_cap)
     if np.isfinite(max_ci_young) and max_ci_young > y_cap:
         ax_freq.annotate(
-            f"IC Garwood [18,21) tronqué (max = {max_ci_young:.1f} %)",
+            f"IC de Garwood [18,21) tronqué (max = {max_ci_young:.1f} %)",
             xy=(0.0, y_cap - 0.3), xytext=(0.9, y_cap - 2.1),
             fontsize=8.0, fontweight="bold", color=PALETTE["black"],
             arrowprops=dict(arrowstyle="->", color=PALETTE["grey"], lw=1.0),
             bbox=dict(boxstyle="round,pad=0.25", fc="#F8F9FA", ec="#CCCCCC"),
         )
     ax_freq.set_ylabel("Fréquence annualisée (%)")
-    ax_freq.set_title("A. Fréquence empirique par tranche d'âge et année (encodage redondant couleur/marqueur/trait)")
+    ax_freq.set_title("A. Fréquence empirique par tranche d'âge et année")
     ax_freq.legend(title="admi_risk_year", loc="upper right", ncol=len(years))
     plt.setp(ax_freq.get_xticklabels(), visible=False)
     sns.despine(ax=ax_freq)
@@ -486,7 +489,7 @@ def plot_fig3_actuarial_age_profile(df: pd.DataFrame, out_dir: str | Path) -> Pa
     ax_exp.set_xticklabels(age_labels)
     ax_exp.set_xlabel("Tranche d'âge du conducteur principal (driv_m_age, années)")
     ax_exp.set_ylabel("Exposition acquise (AP)")
-    ax_exp.set_title("B. Volume d'exposition au risque aligné par année")
+    ax_exp.set_title("B. Exposition par tranche d'âge et année")
     sns.despine(ax=ax_exp)
 
     out_p = Path(out_dir) / "fig03_eda_profil_age_exposition.png"
@@ -538,7 +541,7 @@ def plot_fig4_correlations(
         annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 8.4},
         cbar_kws={"label": "rho de Spearman", "shrink": 0.80}, ax=ax_spear,
     )
-    ax_spear.set_title("A. Spearman pondéré (clustering hiérarchique)\n[inclut admi_risk_exposure ; hors veh_years_claim_free : 71,2 % NA]", pad=12)
+    ax_spear.set_title("A. Corrélation de Spearman pondérée", pad=12)
     ax_spear.set_xticklabels(ax_spear.get_xticklabels(), rotation=35, ha="right")
     ax_spear.set_yticklabels(ax_spear.get_yticklabels(), rotation=0)
 
@@ -564,7 +567,7 @@ def plot_fig4_correlations(
         annot=True, fmt=".2f", square=True, linewidths=0.6, annot_kws={"size": 7.3},
         cbar_kws={"label": "V de Cramér pondéré", "shrink": 0.80}, ax=ax_cat,
     )
-    ax_cat.set_title("B. V de Cramér pondéré (regroupé par blocs de dépendance)\n[Catégorielles, année, indicatrices + 7 continues en 5 quantiles]", pad=12)
+    ax_cat.set_title("B. V de Cramér pondéré\n(variables continues en 5 quantiles)", pad=12)
     ax_cat.set_xticklabels(ax_cat.get_xticklabels(), rotation=35, ha="right")
     ax_cat.set_yticklabels(ax_cat.get_yticklabels(), rotation=0)
 
@@ -644,10 +647,10 @@ def plot_fig4b_pca_diagnostics(
     ax_circ.set_aspect("equal", adjustable="box")
     ax_circ.set_xlabel(f"PC1 ({evr[0]:.1f} % de variance)")
     ax_circ.set_ylabel(f"PC2 ({evr[1]:.1f} % de variance)")
-    ax_circ.set_title("B. Cercle des corrélations (PC1–PC2)\n[orange : bloc véhicule ; bleu : conducteur, contrat, âge véhicule]")
+    ax_circ.set_title("B. Cercle des corrélations (PC1–PC2)\n[orange : bloc véhicule]")
     sns.despine(ax=ax_circ)
 
-    fig.suptitle("ACP normée pondérée par l'exposition (6 covariables numériques explicatives écrêtées)", fontsize=12.5, fontweight="bold")
+    fig.suptitle("ACP normée pondérée par l'exposition (variables numériques écrêtées)", fontsize=12.5, fontweight="bold")
     out_p = Path(out_dir) / "fig04b_eda_acp_colinearite.png"
     save_figure(fig, str(out_p))
     return out_p

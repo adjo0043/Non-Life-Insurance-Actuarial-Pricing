@@ -276,7 +276,7 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
         glm = GammaGLMSeverityModel(
             PHASE,
             feats,
-            alpha=1e-4 if peril == "md" else 5e-3,
+            alpha=0.0,
             geo_granularity="region",
             include_risk_year=peril == "md",
         )
@@ -311,7 +311,7 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
     if chosen == "baseline":
         return BaselineMeanSeverityModel(PHASE), "Baseline"
     if chosen == "baseline_annuel":
-        alpha = float(dict(glm.hyperparameters).get("alpha", 1e-4 if peril == "md" else 5e-3))
+        alpha = float(dict(glm.hyperparameters).get("alpha", 0.0))
         return GammaGLMSeverityModel(PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True), "Baseline_Annuel"
     if chosen in ("composite_gpd", "composite") and peril == "md":
         return CompositeSplicedSeverityModel(glm, threshold_quantile=0.95), "Composite_GPD"
