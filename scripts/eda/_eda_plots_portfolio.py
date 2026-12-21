@@ -644,10 +644,10 @@ def plot_fig4b_pca_diagnostics(
     ax_circ.set_aspect("equal", adjustable="box")
     ax_circ.set_xlabel(f"PC1 ({evr[0]:.1f} % de variance)")
     ax_circ.set_ylabel(f"PC2 ({evr[1]:.1f} % de variance)")
-    ax_circ.set_title("B. Cercle des corrélations (PC1–PC2)\n[orange : bloc véhicule ; vert : exposition]")
+    ax_circ.set_title("B. Cercle des corrélations (PC1–PC2)\n[orange : bloc véhicule ; bleu : conducteur, contrat, âge véhicule]")
     sns.despine(ax=ax_circ)
 
-    fig.suptitle("ACP normée pondérée par l'exposition (variables numériques écrêtées)", fontsize=12.5, fontweight="bold")
+    fig.suptitle("ACP normée pondérée par l'exposition (6 covariables numériques explicatives écrêtées)", fontsize=12.5, fontweight="bold")
     out_p = Path(out_dir) / "fig04b_eda_acp_colinearite.png"
     save_figure(fig, str(out_p))
     return out_p

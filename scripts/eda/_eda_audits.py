@@ -891,7 +891,7 @@ def audit_data_dictionary(
     return {"data_dictionary": df_dict}
 
 def audit_pca_and_collinearity(clipped_ds: PolicyDataset) -> dict[str, object]:
-    """Exécute l'ACP normée pondérée par l'exposition sur les variables numériques du portefeuille.
+    """Exécute l'ACP normée pondérée par l'exposition sur les 6 covariables numériques explicatives.
 
     Args:
         clipped_ds: Jeu d'entraînement écrêté (`QuantileClipper`).
@@ -900,7 +900,7 @@ def audit_pca_and_collinearity(clipped_ds: PolicyDataset) -> dict[str, object]:
         Dictionnaire contenant le résultat brut ACP, les colonnes, la table de variance
         expliquée (`pca_variance`) et les saturations/cos² (`pca_loadings`).
     """
-    pca_cols: tuple[str, ...] = (*DEFAULT_PCA_FEATURES, "admi_risk_exposure")
+    pca_cols: tuple[str, ...] = DEFAULT_PCA_FEATURES
     pca_res = compute_pca_diagnostics(clipped_ds, columns=pca_cols, weights="exposure")
     eig = np.asarray(pca_res["eigenvalues"], dtype=np.float64)
     evr = np.asarray(pca_res["explained_variance_ratio"], dtype=np.float64) * 100.0

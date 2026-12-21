@@ -2,8 +2,8 @@
 
 Relit les sorties des scripts individuels (`glm_<péril>_spec.json`, `summary_*.csv`, cache OOF et
 `game_predictions_*.csv`), puis produit par péril les tableaux de synthèse, les importances par
-permutation et les cinq figures comparatives (`--fast` omet le réajustement sur le pli 1 et
-`--with-oot` ajoute la validation hors temps).
+permutation et les cinq figures comparatives (`--fast` omet le réajustement sur le pli 1 ;
+la validation hors temps OOT est activée par défaut et désactivable via `--no-with-oot` / `--skip-oot`).
 """
 
 from __future__ import annotations
@@ -799,6 +799,7 @@ def run_peril(data: PerilData, args: argparse.Namespace, outdir: Path) -> pd.Dat
             g = game_preds[name]
             row |= {"game_mean": float(np.mean(g)), "game_std": float(np.std(g)), "game_p99": float(np.quantile(g, 0.99))}
         if args.with_oot:
+            print(f"[{data.tag}] Validation hors temps (OOT) : {name}...", flush=True)
             oot_model = models[name][0]
             if name == "RF":
                 years = np.asarray(data.train.column_array("admi_risk_year"), dtype=np.int64)
@@ -859,7 +860,13 @@ def main(argv: list[str] | None = None, *, peril_data: dict[str, PerilData] | No
                         help="moteur du GBM (défaut : celui de summary_gbm.csv)")
     parser.add_argument("--perm-repeats", type=int, default=3, help="répétitions de la permutation par variable")
     parser.add_argument("--fast", action="store_true", help="génère les figures 1, 2, 3 et 5 depuis le cache sans réajuster les modèles")
-    parser.add_argument("--with-oot", action="store_true", help="ajoute la validation hors temps (out-of-time) pour tous les modèles")
+    parser.add_argument(
+        "--with-oot",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="active la validation hors temps (out-of-time) pour tous les modèles (activée par défaut)",
+    )
+    parser.add_argument("--skip-oot", dest="with_oot", action="store_false", help="désactive la validation hors temps (alias de --no-with-oot)")
     args = parser.parse_args(argv)
 
     outdir = Path(args.outdir)
