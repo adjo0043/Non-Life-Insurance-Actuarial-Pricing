@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,42 @@ from _common import _transformers, apply_transformers, outputs_root, save_table 
 PHASE = ModelingPhase.PHASE_3_GEOGRAPHIC
 N_SPLITS = 5
 CV_SEED = 42
+
+DEFAULT_FREQ_BY_PERIL: dict[str, str] = {"md": "gam", "bi": "glm"}
+DEFAULT_SEV_BY_PERIL: dict[str, str] = {"md": "glm", "bi": "baseline"}
+FREQ_CHOICES: tuple[str, ...] = ("auto", "glm", "gam", "boosted_glm", "gbm", "rf", "nn")
+SEV_CHOICES: tuple[str, ...] = ("auto", "glm", "gam", "composite_gpd", "glm_lognormal", "baseline", "baseline_annuel")
+
+def _resolve_peril_family(
+    peril: str,
+    peril_override: str | None,
+    global_override: str | None,
+    defaults: Mapping[str, str],
+) -> str:
+    """Résout la famille retenue selon la priorité : surcharge péril > surcharge globale > défaut."""
+    chosen = peril_override if peril_override is not None else global_override
+    return (chosen if chosen is not None else defaults[peril.lower()]).lower()
+
+def _frequency_label(model: FrequencyModel) -> str:
+    """Retourne le libellé court correspondant à la classe du modèle de fréquence."""
+    if isinstance(model, PoissonGAMFrequencyModel):
+        return "GAM"
+    if isinstance(model, BoostedGLMFrequencyModel):
+        return "GLM+GBM"
+    if isinstance(model, GBMFrequencyModel):
+        return "GBM"
+    if isinstance(model, PoissonRandomForestFrequencyModel):
+        return "RF"
+    if isinstance(model, PoissonNeuralNetworkFrequencyModel):
+        return "NN"
+    if isinstance(model, PoissonGLMFrequencyModel):
+        return "GLM"
+    return type(model).__name__
+
+def _frequency_cache_name(model: FrequencyModel) -> str:
+    """Retourne le nom de clé utilisé dans `.cache_oof/` pour `model`."""
+    label = _frequency_label(model)
+    return "BoostedGLM" if label == "GLM+GBM" else label
 
 def _default_freq_spec(peril: str) -> GLMSpec:
     """Retourne une spécification GLM de secours si `glm_<peril>_spec.json` n'existe pas encore."""
@@ -131,7 +168,7 @@ def _resolve_frequency_model(peril: str, root: Path, family: str) -> FrequencyMo
             criterion=_row_val(row, "criterion", str, "ubre"),
             gamma=_row_val(row, "gamma", float, 1.5),
             n_basis=_row_val(row, "n_basis", lambda v: int(float(v)), 12),
-            knots=_row_val(row, "knots", str, "hybrid"),
+            knots=_row_val(row, "knots", str, "uniform"),
             interaction_smooths=_row_val(row, "interaction_smooths", _as_bool, False),
         )
     if chosen == "boosted_glm":
@@ -395,11 +432,20 @@ def main() -> None:
     parser.add_argument("--outdir", "-o", default="outputs/tarif_game")
     parser.add_argument(
         "--freq-family",
-        choices=("auto", "glm", "gam", "boosted_glm", "gbm", "rf", "nn"),
-        default="glm",
-        help="Famille de fréquence assemblée",
+        choices=FREQ_CHOICES,
+        default=None,
+        help="Famille de fréquence appliquée aux deux périls (surcharge les défauts par péril : MD=gam, BI=glm)",
     )
-    parser.add_argument("--sev-family", choices=("auto", "glm", "gam", "composite_gpd", "glm_lognormal", "baseline", "baseline_annuel"), default="auto")
+    parser.add_argument("--freq-md", choices=FREQ_CHOICES, default=None, help="Famille de fréquence pour MD (défaut : gam)")
+    parser.add_argument("--freq-bi", choices=FREQ_CHOICES, default=None, help="Famille de fréquence pour BI (défaut : glm)")
+    parser.add_argument(
+        "--sev-family",
+        choices=SEV_CHOICES,
+        default=None,
+        help="Famille de sévérité appliquée aux deux périls (surcharge les défauts par péril : MD=glm, BI=baseline)",
+    )
+    parser.add_argument("--sev-md", choices=SEV_CHOICES, default=None, help="Famille de sévérité pour MD (défaut : glm)")
+    parser.add_argument("--sev-bi", choices=SEV_CHOICES, default=None, help="Famille de sévérité pour BI (défaut : baseline)")
     parser.add_argument(
         "--scope",
         choices=("total", "md"),
@@ -426,11 +472,23 @@ def main() -> None:
     loss_bi_obs = np.asarray(train_raw.column_array("claim_amount_bi"), dtype=np.float64)
     loss_tot_obs = loss_md_obs + loss_bi_obs
 
+    freq_families = {
+        p: _resolve_peril_family(p, getattr(args, f"freq_{p}"), args.freq_family, DEFAULT_FREQ_BY_PERIL)
+        for p in ("md", "bi")
+    }
+    sev_families = {
+        p: _resolve_peril_family(p, getattr(args, f"sev_{p}"), args.sev_family, DEFAULT_SEV_BY_PERIL)
+        for p in ("md", "bi")
+    }
+
     # Évaluation hors pli et calibration d'équilibre par péril (MD et BI séparés).
     peril_oof: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
     engines_fitted: dict[str, TechnicalTariffEngine] = {}
     full_cal_factors: dict[str, float] = {}
     full_balance: dict[str, float] = {}
+    full_raw_sums: dict[str, float] = {}
+    full_train_pp: dict[str, np.ndarray] = {}
+    peril_meta: dict[str, dict[str, Any]] = {}
     indep_rows: list[dict[str, float | int | str]] = []
     game_prepared_md: PolicyDataset | None = None
 
@@ -441,24 +499,50 @@ def main() -> None:
         if peril == "md":
             game_prepared_md = prep_ga
 
-        f_mod = _resolve_frequency_model(peril, root, args.freq_family)
-        s_mod, s_label = _resolve_severity_model(peril, root, args.sev_family)
-        print(f"[{peril.upper()}] Assemblage : Fréquence={type(f_mod).__name__}, Sévérité={s_label}", flush=True)
+        f_fam = freq_families[peril]
+        s_fam = sev_families[peril]
+        f_mod = _resolve_frequency_model(peril, root, f_fam)
+        s_mod, s_label = _resolve_severity_model(peril, root, s_fam)
+        f_label = _frequency_label(f_mod)
+        print(
+            f"[{peril.upper()}] Assemblage : Fréquence={f_label} ({type(f_mod).__name__}), "
+            f"Sévérité={s_label} ({type(s_mod).__name__})",
+            flush=True,
+        )
 
         oof_f, oof_s, oof_pp = _oof_pure_premium(f_mod, s_mod, folds_p, n_train)
         indep_rows.append(_freq_sev_independence_diagnostic(peril, ds_p, oof_f, oof_s))
-        oof_cal_factor = float(np.sum(obs_loss) / max(float(np.sum(oof_pp)), 1e-12))
+        oof_raw_sum = float(np.sum(oof_pp))
+        oof_cal_factor = float(np.sum(obs_loss) / max(oof_raw_sum, 1e-12))
         oof_pp_cal = oof_cal_factor * oof_pp
         peril_oof[peril] = (oof_f, oof_s, oof_pp_cal, oof_cal_factor)
 
         # Calibration exacte du moteur ajusté sur 100 % de train (distincte du facteur OOF de validation)
         uncal_engine = _fit_single_peril_engine(f_mod, s_mod, prep_tr, 1.0)
         raw_full_pp = uncal_engine.predict_technical_premium(prep_tr)
-        full_cal_factor = float(np.sum(obs_loss) / max(float(np.sum(raw_full_pp)), 1e-12))
+        full_raw_sum = float(np.sum(raw_full_pp))
+        full_cal_factor = float(np.sum(obs_loss) / max(full_raw_sum, 1e-12))
+        full_raw_sums[peril] = full_raw_sum
         full_cal_factors[peril] = full_cal_factor
         engines_fitted[peril] = uncal_engine.with_recalibrated_factor(full_cal_factor)
         full_pp = engines_fitted[peril].predict_technical_premium(prep_tr)
+        full_train_pp[peril] = full_pp
         full_balance[peril] = float(np.sum(obs_loss) / max(float(np.sum(full_pp)), 1e-12))
+
+        peril_meta[peril] = {
+            "freq_family": f_fam,
+            "freq_model": f_label,
+            "freq_class": type(f_mod).__name__,
+            "sev_family": s_fam,
+            "sev_model": s_label,
+            "sev_class": type(s_mod).__name__,
+            "obs_loss_eur": float(np.sum(obs_loss)),
+            "oof_pred_raw_eur": oof_raw_sum,
+            "oof_calibration_factor": oof_cal_factor,
+            "full_calibration_factor": full_cal_factor,
+            "equilibre_full": full_balance[peril],
+            "train_mean_period_eur": float(np.mean(full_pp)),
+        }
 
     save_table(outdir, "tariff_freq_sev_independence", pd.DataFrame(indep_rows), show=True)
 
@@ -468,8 +552,8 @@ def main() -> None:
     # Comparaison avec un modèle unique ajusté sur les périls MD et BI fusionnés.
     ds_pool = _pooled_perils_dataset(train_raw)
     folds_pool = prepare_cv_folds(ds_pool, n_splits=N_SPLITS, transformers=_transformers(), random_state=CV_SEED)
-    f_pool = _resolve_frequency_model("md", root, "glm")
-    s_pool, _ = _resolve_severity_model("md", root, "glm")
+    f_pool = _resolve_frequency_model("md", root, freq_families["md"])
+    s_pool, _ = _resolve_severity_model("md", root, sev_families["md"])
     _, _, oof_pp_pool = _oof_pure_premium(f_pool, s_pool, folds_pool, n_train)
     oof_pp_pool *= float(np.sum(loss_tot_obs) / max(float(np.sum(oof_pp_pool)), 1e-12))
 
@@ -555,6 +639,89 @@ def main() -> None:
         }
     )
     submission_df.to_csv(outdir / "game_submission_md_bi.csv", sep=";", index=False, encoding="utf-8")
+
+    exp_claims_by_peril = {"md": exp_claims_md, "bi": exp_claims_bi}
+    exp_sev_by_peril = {"md": exp_sev_md, "bi": exp_sev_bi}
+    summary_rows: list[dict[str, Any]] = []
+    for peril in ("md", "bi"):
+        prem_g = period_comp[peril]
+        row_info = {
+            "peril": peril,
+            "freq_family": peril_meta[peril]["freq_family"],
+            "freq_model": peril_meta[peril]["freq_model"],
+            "sev_family": peril_meta[peril]["sev_family"],
+            "sev_model": peril_meta[peril]["sev_model"],
+            "obs_loss_eur": peril_meta[peril]["obs_loss_eur"],
+            "oof_pred_raw_eur": peril_meta[peril]["oof_pred_raw_eur"],
+            "oof_calibration_factor": peril_meta[peril]["oof_calibration_factor"],
+            "full_calibration_factor": peril_meta[peril]["full_calibration_factor"],
+            "equilibre_full": peril_meta[peril]["equilibre_full"],
+            "train_mean_period_eur": peril_meta[peril]["train_mean_period_eur"],
+            "game_mean_period_eur": float(np.mean(prem_g)),
+            "game_std_period_eur": float(np.std(prem_g)),
+            "game_p50_period_eur": float(np.quantile(prem_g, 0.50)),
+            "game_p95_period_eur": float(np.quantile(prem_g, 0.95)),
+            "game_p99_period_eur": float(np.quantile(prem_g, 0.99)),
+            "game_mean_annual_eur": float(np.mean(annual_obs_comp[peril])),
+            "game_mean_annual_ref2024_eur": float(np.mean(annual_2024_comp[peril])),
+            "game_mean_expected_claims": float(np.mean(exp_claims_by_peril[peril])),
+            "game_mean_expected_severity_eur": float(np.mean(exp_sev_by_peril[peril])),
+        }
+        summary_rows.append(row_info)
+        peril_meta[peril].update(
+            {
+                "game_mean_period_eur": row_info["game_mean_period_eur"],
+                "game_std_period_eur": row_info["game_std_period_eur"],
+                "game_p50_period_eur": row_info["game_p50_period_eur"],
+                "game_p95_period_eur": row_info["game_p95_period_eur"],
+                "game_p99_period_eur": row_info["game_p99_period_eur"],
+                "game_mean_annual_eur": row_info["game_mean_annual_eur"],
+                "game_mean_annual_ref2024_eur": row_info["game_mean_annual_ref2024_eur"],
+                "game_mean_expected_claims": row_info["game_mean_expected_claims"],
+                "game_mean_expected_severity_eur": row_info["game_mean_expected_severity_eur"],
+            }
+        )
+
+    tot_loss_sum = float(np.sum(loss_tot_obs))
+    oof_raw_tot = peril_meta["md"]["oof_pred_raw_eur"] + peril_meta["bi"]["oof_pred_raw_eur"]
+    full_raw_tot = full_raw_sums["md"] + full_raw_sums["bi"]
+    full_train_tot = full_train_pp["md"] + full_train_pp["bi"]
+    prem_tot_g = period_comp["total"]
+    total_info = {
+        "peril": "total",
+        "freq_family": f"md:{freq_families['md']}|bi:{freq_families['bi']}",
+        "freq_model": f"{peril_meta['md']['freq_model']}+{peril_meta['bi']['freq_model']}",
+        "sev_family": f"md:{sev_families['md']}|bi:{sev_families['bi']}",
+        "sev_model": f"{peril_meta['md']['sev_model']}+{peril_meta['bi']['sev_model']}",
+        "obs_loss_eur": tot_loss_sum,
+        "oof_pred_raw_eur": oof_raw_tot,
+        "oof_calibration_factor": float(tot_loss_sum / max(oof_raw_tot, 1e-12)),
+        "full_calibration_factor": float(tot_loss_sum / max(full_raw_tot, 1e-12)),
+        "equilibre_full": float(tot_loss_sum / max(float(np.sum(full_train_tot)), 1e-12)),
+        "train_mean_period_eur": float(np.mean(full_train_tot)),
+        "game_mean_period_eur": float(np.mean(prem_tot_g)),
+        "game_std_period_eur": float(np.std(prem_tot_g)),
+        "game_p50_period_eur": float(np.quantile(prem_tot_g, 0.50)),
+        "game_p95_period_eur": float(np.quantile(prem_tot_g, 0.95)),
+        "game_p99_period_eur": float(np.quantile(prem_tot_g, 0.99)),
+        "game_mean_annual_eur": float(np.mean(annual_obs_comp["total"])),
+        "game_mean_annual_ref2024_eur": float(np.mean(annual_2024_comp["total"])),
+        "game_mean_expected_claims": float(np.mean(exp_claims_md + exp_claims_bi)),
+        "game_mean_expected_severity_eur": float("nan"),
+    }
+    summary_rows.append(total_info)
+    save_table(outdir, "tariff_summary", pd.DataFrame(summary_rows), show=True)
+
+    spec_payload = {
+        "scope": args.scope,
+        "n_train": int(n_train),
+        "n_game": int(len(submission_df)),
+        "n_splits": N_SPLITS,
+        "cv_seed": CV_SEED,
+        "perils": peril_meta,
+        "total": {k: v for k, v in total_info.items() if k != "peril" and (not isinstance(v, float) or np.isfinite(v))},
+    }
+    (outdir / "tariff_spec.json").write_text(json.dumps(spec_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(
         f"\n[TARIF GAME] {len(submission_df):,} polices prédites (périmètre actif={args.scope!r} : MD + BI par défaut) | "

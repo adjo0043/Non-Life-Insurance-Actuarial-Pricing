@@ -32,8 +32,18 @@ from actuarial_pricing.modeling.frequency.a_posteriori import (  # noqa: E402
     posterior_factor,
 )
 from actuarial_pricing.modeling.oof_cache import resolve_oof_cache_dir  # noqa: E402
-from _common import BLUE, GREY, ORANGE, cache_key, cross_validate, load_perils, outputs_root, save_table, selected_glm  # noqa: E402
-from run_game_tariff import _resolve_severity_model  # noqa: E402
+from _common import BLUE, GREY, ORANGE, cache_key, cross_validate, load_perils, outputs_root, save_table  # noqa: E402
+from run_game_tariff import (  # noqa: E402
+    DEFAULT_FREQ_BY_PERIL,
+    DEFAULT_SEV_BY_PERIL,
+    FREQ_CHOICES,
+    SEV_CHOICES,
+    _frequency_cache_name,
+    _frequency_label,
+    _resolve_frequency_model,
+    _resolve_peril_family,
+    _resolve_severity_model,
+)
 
 PERILS = ("md", "bi")
 EXPOSURE_BANDS = (5, 10, 20)
@@ -101,7 +111,7 @@ def _profile(claims: np.ndarray, mu: np.ndarray, grid: np.ndarray) -> np.ndarray
 def _plot_profiles(curves: dict[str, dict[str, np.ndarray]], grid: np.ndarray, path: Path) -> None:
     """Trace les profils de vraisemblance censurée hors pli par péril et sauvegarde la figure."""
     fig, axes = plt.subplots(1, len(curves), figsize=(10.5, 3.8), sharey=False)
-    for ax, (peril, by_label) in zip(np.atleast_1d(axes), curves.items()):
+    for ax, (title, by_label) in zip(np.atleast_1d(axes), curves.items()):
         for (label, values), color in zip(by_label.items(), (ORANGE, BLUE)):
             ax.plot(grid, values, color=color, lw=2, label=label)
         ax.axhline(0.0, color="#222222", lw=0.8)
@@ -110,7 +120,7 @@ def _plot_profiles(curves: dict[str, dict[str, np.ndarray]], grid: np.ndarray, p
         ax.set_xscale("log")
         ax.set_xlabel("a (échelle logarithmique)")
         ax.set_ylabel("2 [ℓ(a) − ℓ(Poisson)]")
-        ax.set_title(peril.upper(), loc="left", fontsize=10)
+        ax.set_title(title, loc="left", fontsize=10)
         top = max(float(v.max()) for v in by_label.values())
         ax.set_ylim(max(-25.0, float(min(v.min() for v in by_label.values()))), max(1.15 * top + 1.0, BOUNDARY_LR_CRIT_95 + 1.0))
         ax.spines[["top", "right"]].set_visible(False)
@@ -129,6 +139,12 @@ def main() -> None:
     parser.add_argument("--outdir", "-o", default="outputs/a_posteriori")
     parser.add_argument("--a-md", type=_parse_a, default="auto", help="a retenu en MD : auto (LRT 5 %% hors pli), point (estimation ponctuelle), inf ou réel")
     parser.add_argument("--a-bi", type=_parse_a, default="auto", help="a retenu en BI : auto (LRT 5 %% hors pli), point (estimation ponctuelle), inf ou réel")
+    parser.add_argument("--freq-family", choices=FREQ_CHOICES, default=None, help="Famille de fréquence appliquée aux deux périls (défaut : MD=gam, BI=glm)")
+    parser.add_argument("--freq-md", choices=FREQ_CHOICES, default=None, help="Famille de fréquence pour MD (défaut : gam)")
+    parser.add_argument("--freq-bi", choices=FREQ_CHOICES, default=None, help="Famille de fréquence pour BI (défaut : glm)")
+    parser.add_argument("--sev-family", choices=SEV_CHOICES, default=None, help="Famille de sévérité appliquée aux deux périls (défaut : MD=glm, BI=baseline)")
+    parser.add_argument("--sev-md", choices=SEV_CHOICES, default=None, help="Famille de sévérité pour MD (défaut : glm)")
+    parser.add_argument("--sev-bi", choices=SEV_CHOICES, default=None, help="Famille de sévérité pour BI (défaut : baseline)")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -137,6 +153,14 @@ def main() -> None:
     root = outputs_root(outdir)
     data = load_perils(args.input, PERILS)
     retained_arg = {"md": args.a_md, "bi": args.a_bi}
+    freq_families = {
+        p: _resolve_peril_family(p, getattr(args, f"freq_{p}"), args.freq_family, DEFAULT_FREQ_BY_PERIL)
+        for p in PERILS
+    }
+    sev_families = {
+        p: _resolve_peril_family(p, getattr(args, f"sev_{p}"), args.sev_family, DEFAULT_SEV_BY_PERIL)
+        for p in PERILS
+    }
 
     est_rows, curves, factors, summary = [], {}, [], []
     policies = pd.DataFrame({"id": data["md"].train.column_array("id")})
@@ -147,9 +171,22 @@ def main() -> None:
         d = data[peril]
         claims, exposure = d.claims, d.exposure
         is_binary = bool(np.max(claims) <= 1.0)
-        glm = selected_glm(peril, root).fit(d.prepared)
-        mu_in = np.asarray(glm.predict(d.prepared), dtype=np.float64)
-        _, oof, _ = cross_validate(selected_glm(peril, root), d, resolve_oof_cache_dir(outdir), cache_key("GLM", peril))
+        freq_template = _resolve_frequency_model(peril, root, freq_families[peril])
+        freq_label = _frequency_label(freq_template)
+        sev_model, sev_label = _resolve_severity_model(peril, root, sev_families[peril])
+        print(
+            f"[{peril.upper()}] Modèle a priori : Fréquence={freq_label} ({type(freq_template).__name__}), "
+            f"Sévérité={sev_label} ({type(sev_model).__name__})",
+            flush=True,
+        )
+        freq_fit = freq_template.fit(d.prepared)
+        mu_in = np.asarray(freq_fit.predict(d.prepared), dtype=np.float64)
+        _, oof, _ = cross_validate(
+            freq_template,
+            d,
+            resolve_oof_cache_dir(outdir),
+            cache_key(_frequency_cache_name(freq_template), peril),
+        )
         mu_oof = np.asarray(oof, dtype=np.float64)
 
         rows = (
@@ -180,8 +217,8 @@ def main() -> None:
             )
 
         mu_oof_corr = _oof_exposure_recalibration(claims, mu_oof, exposure, d.folds, DEFAULT_BANDS)
-        curves[peril] = {
-            "d·λ hors pli du GLM": _profile(claims, mu_oof, grid),
+        curves[f"{peril.upper()} ({freq_label})"] = {
+            "d·λ hors pli du modèle a priori": _profile(claims, mu_oof, grid),
             f"d·λ hors pli recalés ({DEFAULT_BANDS} tranches)": _profile(claims, mu_oof_corr, grid),
         }
 
@@ -203,7 +240,7 @@ def main() -> None:
         # en conservant la fréquence annuelle a priori (lambda) alignée avec le tarif technique annuel.
         recal_full = fit_exposure_recalibration(claims, mu_in, exposure, DEFAULT_BANDS)
         mu_applied = apply_exposure_recalibration(recal_full, mu_in, exposure)
-        lam_applied = np.asarray(glm.predict_annual_frequency(d.prepared), dtype=np.float64)
+        lam_applied = np.asarray(freq_fit.predict_annual_frequency(d.prepared), dtype=np.float64)
 
         q = np.quantile(mu_applied, (0.10, 0.50, 0.90))
         for a in sorted({*FACTOR_GRID, est_auto.a, a_ret, math.inf}):
@@ -219,7 +256,6 @@ def main() -> None:
                 })
 
         # Prime a posteriori alignée avec le calibrage global du moteur tarifaire (TechnicalTariffEngine).
-        sev_model, sev_label = _resolve_severity_model(peril, root, "auto")
         sev_raw = np.asarray(sev_model.fit(d.prepared).predict(d.prepared), dtype=np.float64)
         obs_loss = np.asarray(d.train.column_array("claim_amount"), dtype=np.float64)
         full_cal = float(np.sum(obs_loss) / max(float(np.sum(mu_in * sev_raw)), 1e-12))
@@ -252,6 +288,7 @@ def main() -> None:
             "lr_pvalue_bord": est_auto.lr_pvalue,
             "rejet_poisson_5pct": reject_5pct,
             "ic_bas_sature": est_auto.ci_low_at_bound,
+            "frequence": freq_label,
             "severite": sev_label,
             "calibration_full_tarif": full_cal,
             "polices": int(claims.size),

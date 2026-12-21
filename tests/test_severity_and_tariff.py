@@ -372,3 +372,42 @@ def test_severity_glm_profile_aicc_monotonicity_and_gam_from_glm(portfolio, stan
     assert float(cv_bi.mean_score) < 3.80
     fit_bi = gam_bi.fit(tr_bi)
     assert np.all(np.isfinite(fit_bi.predict(ga_bi))) and np.all(fit_bi.predict(ga_bi) > 0.0)
+
+def test_tariff_default_peril_specs_and_resolution(tmp_path):
+    """Vérifie les spécifications par défaut (MD : GAM×GLM, BI : GLM×Baseline) et la résolution des surcharges."""
+    import sys
+    from pathlib import Path
+
+    from actuarial_pricing.modeling.frequency.gam import PoissonGAMFrequencyModel
+
+    pricing_dir = str(Path(__file__).resolve().parents[1] / "scripts" / "pricing")
+    if pricing_dir not in sys.path:
+        sys.path.insert(0, pricing_dir)
+    from run_game_tariff import (
+        DEFAULT_FREQ_BY_PERIL,
+        DEFAULT_SEV_BY_PERIL,
+        _frequency_cache_name,
+        _frequency_label,
+        _resolve_frequency_model,
+        _resolve_peril_family,
+        _resolve_severity_model,
+    )
+
+    assert DEFAULT_FREQ_BY_PERIL == {"md": "gam", "bi": "glm"}
+    assert DEFAULT_SEV_BY_PERIL == {"md": "glm", "bi": "baseline"}
+
+    assert _resolve_peril_family("md", None, None, DEFAULT_FREQ_BY_PERIL) == "gam"
+    assert _resolve_peril_family("bi", None, None, DEFAULT_FREQ_BY_PERIL) == "glm"
+    assert _resolve_peril_family("md", None, "glm", DEFAULT_FREQ_BY_PERIL) == "glm"
+    assert _resolve_peril_family("md", "boosted_glm", "glm", DEFAULT_FREQ_BY_PERIL) == "boosted_glm"
+
+    f_md = _resolve_frequency_model("md", tmp_path, DEFAULT_FREQ_BY_PERIL["md"])
+    f_bi = _resolve_frequency_model("bi", tmp_path, DEFAULT_FREQ_BY_PERIL["bi"])
+    assert isinstance(f_md, PoissonGAMFrequencyModel) and _frequency_label(f_md) == "GAM"
+    assert isinstance(f_bi, PoissonGLMFrequencyModel) and _frequency_label(f_bi) == "GLM"
+    assert _frequency_cache_name(f_md) == "GAM" and _frequency_cache_name(f_bi) == "GLM"
+
+    s_md, s_md_label = _resolve_severity_model("md", tmp_path, DEFAULT_SEV_BY_PERIL["md"])
+    s_bi, s_bi_label = _resolve_severity_model("bi", tmp_path, DEFAULT_SEV_BY_PERIL["bi"])
+    assert isinstance(s_md, GammaGLMSeverityModel) and s_md_label == "GLM"
+    assert isinstance(s_bi, BaselineMeanSeverityModel) and s_bi_label == "Baseline"
