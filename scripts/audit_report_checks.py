@@ -108,7 +108,8 @@ def check_severity(path: str, outputs: Path) -> list[dict[str, object]]:
         if peril == "md":
             year = np.asarray(data.claiming.column_array("admi_risk_year"), dtype=np.int64)
             age = np.clip(np.asarray(data.claiming.column_array("driv_m_age"), dtype=np.float64), 18, 80)
-            base = np.column_stack([base, *(year == y for y in (2021, 2022, 2023)), np.log(age)]).astype(np.float64)
+            missing_ycf = np.asarray(data.claiming.column_array("flg_missing_ycf"), dtype=np.float64)
+            base = np.column_stack([base, year == 2021, np.log(age), missing_ycf]).astype(np.float64)
             for lo, hi in ((0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 0.999), (0.999, 2.0)):
                 m = (exposure >= lo) & (exposure < hi)
                 rows.append({"controle": f"O/E sévérité, durée [{lo} ; {hi})", "peril": peril, "coefficient": cost[m].sum() / oof[m].sum()})

@@ -279,6 +279,7 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
             alpha=0.0,
             geo_granularity="region",
             include_risk_year=peril == "md",
+            pooled_years=(2022, 2023) if peril == "md" else (),
         )
 
     chosen = family
@@ -291,20 +292,10 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
 
     if chosen in ("gam", "gam_md", "gam_bi"):
         row = _read_csv_peril_row(root / "severite_gam" / "summary_sev_gam.csv", peril)
-        sm_method = _row_val(row, "smoothing_method", str, "gcv")
-        gamma_gcv = _row_val(row, "gamma_gcv", float, 1.5)
-        lam = _row_val(row, "smoothing_lambda", float, 10.0)
+        span = _row_val(row, "span", float, 0.5)
         extra_smooth = () if any(f in NUMERIC_FEATURES for f in glm.features) else ("driv_m_age",)
         return (
-            GAMSeverityModel.from_glm(
-                glm,
-                n_splines=7 if peril == "md" else 5,
-                spline_order=3,
-                gamma_gcv=gamma_gcv,
-                smoothing_method=sm_method,  # type: ignore[arg-type]
-                smoothing_lambda=lam,
-                extra_smooth_features=extra_smooth,
-            ),
+            GAMSeverityModel.from_glm(glm, span=span, extra_smooth_features=extra_smooth),
             "GAM",
         )
     # Reprend les réglages de compare_severity_models.build_candidate_models pour la cohérence.
@@ -312,7 +303,8 @@ def _resolve_severity_model(peril: str, root: Path, family: str) -> tuple[Severi
         return BaselineMeanSeverityModel(PHASE), "Baseline"
     if chosen == "baseline_annuel":
         alpha = float(dict(glm.hyperparameters).get("alpha", 0.0))
-        return GammaGLMSeverityModel(PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True), "Baseline_Annuel"
+        pooled = tuple(dict(glm.hyperparameters).get("pooled_years", ()))
+        return GammaGLMSeverityModel(PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True, pooled_years=pooled), "Baseline_Annuel"
     if chosen in ("composite_gpd", "composite") and peril == "md":
         return CompositeSplicedSeverityModel(glm, threshold_quantile=0.95), "Composite_GPD"
     if chosen == "glm_lognormal":

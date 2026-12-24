@@ -1,9 +1,9 @@
 """Calibre et évalue le GAM Gamma de sévérité pour les périls matériel (MD) et corporel (BI).
 
 Reprend les variables retenues par le GLM de sévérité, complétées au besoin par `driv_m_age` et
-`veh_value` pour tester d'éventuelles non-linéarités. La pénalité de lissage `smoothing_lambda` est
-calibrée en validation croisée 5 plis selon la règle de parcimonie 1-ET vers plus de lissage, puis
-le GAM retenu est comparé au GLM Gamma.
+`veh_value` pour tester d'éventuelles non-linéarités. Chaque courbe est une régression polynomiale
+locale ; la fenêtre de lissage minimise la déviance de validation croisée à 5 plis, puis le GAM retenu
+est comparé au GLM Gamma.
 """
 
 from __future__ import annotations
@@ -28,13 +28,11 @@ for _path in (PROJECT_ROOT / "src", Path(__file__).resolve().parent):
 
 from actuarial_pricing.modeling.base import NUMERIC_FEATURES  # noqa: E402
 from actuarial_pricing.modeling.severity.gam import GAMSeverityModel  # noqa: E402
-from actuarial_pricing.modeling.validation import paired_fold_comparison  # noqa: E402
 from _common import (  # noqa: E402
     BLUE,
     GREY,
     GRID,
     PERILS,
-    PHASE,
     PerilSeverityData,
     assess_severity,
     cross_validate_severity,
@@ -46,8 +44,8 @@ from _common import (  # noqa: E402
     write_game_severity_predictions,
 )
 
-GAMMA_GCV_GRID: tuple[float, ...] = (1.0, 1.5, 2.0, 3.0)
-N_SPLINES_BY_PERIL: dict[str, int] = {"md": 7, "bi": 5}
+# Part des sinistres dans la fenêtre : 1 lisse le plus
+SPAN_GRID: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
 
 def _extra_smooth_features(glm_features: tuple[str, ...]) -> tuple[str, ...]:
     """Ajoute `driv_m_age` uniquement si le GLM retenu ne contient aucune variable numérique."""
@@ -70,7 +68,7 @@ def plot_gam_effects(fitted: GAMSeverityModel, data: PerilSeverityData, outdir: 
     fig, axes = plt.subplots(1, len(smooth_vars), figsize=(4.6 * len(smooth_vars), 3.8), squeeze=False)
     for j, var in enumerate(smooth_vars):
         ax = axes[0, j]
-        eff = fitted.smooth_effect(data.prepared, var)
+        eff = fitted.smooth_effect(var)
         ax.plot(eff["x"], eff["relativity"], color=BLUE, lw=2.0, label="GAM Gamma")
         ax.axhline(1.0, color=GREY, lw=0.8, ls="--")
         ax.set_title(f"{var}", loc="left", fontsize=10)
@@ -103,54 +101,28 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
 
     extra_smooth = _extra_smooth_features(glm.features)
 
-    grid_evals: list[tuple[float, GAMSeverityModel, Any, np.ndarray, np.ndarray]] = []
+    candidates: list[tuple[GAMSeverityModel, Any, np.ndarray, np.ndarray]] = []
     grid_rows: list[dict[str, Any]] = []
-    for gamma_gcv in GAMMA_GCV_GRID:
-        gam_cand = GAMSeverityModel.from_glm(
-            glm,
-            n_splines=N_SPLINES_BY_PERIL[peril],
-            spline_order=3,
-            gamma_gcv=gamma_gcv,
-            smoothing_method="gcv",
-            extra_smooth_features=extra_smooth,
-        )
-        cv_c, oof_c, _, tot_c = cross_validate_severity(gam_cand, data)
-        grid_evals.append((gamma_gcv, gam_cand, cv_c, oof_c, tot_c))
+    for span in SPAN_GRID:
+        candidate = GAMSeverityModel.from_glm(glm, span=span, extra_smooth_features=extra_smooth)
+        cv, oof, _, totals = cross_validate_severity(candidate, data)
+        candidates.append((candidate, cv, oof, totals))
         grid_rows.append(
             {
-                "gamma_gcv": gamma_gcv,
-                "dev_gamma_cv": cv_c.mean_score,
-                "dev_gamma_sd": cv_c.std_score,
-                "oof_total_deviance": float(tot_c.sum()),
+                "span": span,
+                "dev_gamma_cv": cv.mean_score,
+                "dev_gamma_sd": cv.std_score,
+                "oof_total_deviance": float(totals.sum()),
             }
         )
-
-    # Règle 1-ET vers un gamma_gcv plus grand (plus lisse et parcimonieux)
-    finite_evals = [(idx, e) for idx, e in enumerate(grid_evals) if bool(np.all(np.isfinite(e[4])))]
-    best_idx = min(finite_evals, key=lambda item: float(item[1][4].sum()))[0]
-    best_totals = grid_evals[best_idx][4]
-    best_sum = float(best_totals.sum())
-    eligible = []
-    for idx, (gm, m_c, cv_c, oof_c, tot_c) in enumerate(grid_evals):
-        is_finite = bool(np.all(np.isfinite(tot_c)))
-        if is_finite:
-            pair_b = paired_fold_comparison(tot_c, best_totals, min_tolerance=0.5, n_std_errors=1.0)
-            within = bool(pair_b.delta <= pair_b.tolerance and float(tot_c.sum()) <= 1.25 * best_sum)
-        else:
-            within = False
-        grid_rows[idx]["within_1se"] = within
-        if within:
-            eligible.append((gm, m_c, cv_c, oof_c, tot_c, idx))
-    chosen_gamma, chosen_gam, chosen_cv, chosen_oof, chosen_totals, chosen_idx = max(eligible, key=lambda t: t[0])
-    for idx in range(len(grid_rows)):
-        grid_rows[idx]["chosen_1se"] = idx == chosen_idx
-
+    best = min(range(len(candidates)), key=lambda i: grid_rows[i]["oof_total_deviance"])
+    for idx, grid_row in enumerate(grid_rows):
+        grid_row["retenu"] = idx == best
     save_table(outdir, f"sev_gam_{peril}_grid", pd.DataFrame(grid_rows), show=True)
 
+    chosen_gam, chosen_cv, chosen_oof, chosen_totals = candidates[best]
     fitted = chosen_gam.fit(data.prepared)
     diag = fitted.diagnostics_summary()
-    lams = diag.get("smoothing_lambdas", ())
-    eff_lam = float(np.mean(lams)) if lams else float(chosen_gam.hyperparameters["smoothing_lambda"])
     row, cal = assess_severity(
         f"GAM_{peril}",
         chosen_cv,
@@ -161,9 +133,7 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
         null_total_dev=float(null_totals.sum()),
     )
     row |= {
-        "smoothing_method": diag["smoothing_method"],
-        "gamma_gcv": chosen_gamma,
-        "smoothing_lambda": eff_lam,
+        "span": diag["span"],
         "train_gamma_deviance": float(diag["deviance"] / max(diag["total_claims"], 1e-12)),
         "edf_total": diag["edf_total"],
         "dispersion": diag["dispersion"],
@@ -174,7 +144,7 @@ def run_peril(data: PerilSeverityData, args: argparse.Namespace, outdir: Path) -
     write_game_severity_predictions(fitted, data, outdir, "gam")
     if not args.no_plots:
         plot_gam_effects(fitted, data, outdir)
-    print(f"[{tag}] GAM sévérité terminé en {time.time() - start:.1f} s (gamma_gcv={chosen_gamma:g}, edf={diag['edf_total']:.2f}).", flush=True)
+    print(f"[{tag}] GAM sévérité terminé en {time.time() - start:.1f} s (fenêtre={diag['span']:.0%}, edf={diag['edf_total']:.2f}).", flush=True)
     return row
 
 def main() -> None:

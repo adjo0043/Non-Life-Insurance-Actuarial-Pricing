@@ -69,6 +69,7 @@ class GammaGLMSeverityModel(SeverityModel):
         base_model: Optional[ActuarialModel] = None,
         model_value_ratio: bool = False,
         min_severity_floor: float = 0.0,
+        pooled_years: Sequence[int] = (),
     ) -> None:
         """Initialise un modèle GLM de sévérité non ajusté.
 
@@ -90,6 +91,7 @@ class GammaGLMSeverityModel(SeverityModel):
             base_model: Modèle d'une phase précédente utilisé en offset.
             model_value_ratio: Modélise le ratio `severite / veh_value` si True.
             min_severity_floor: Plancher minimal appliqué aux prédictions de sévérité.
+            pooled_years: Exercices regroupés avec l'exercice de référence (modalités fusionnées).
 
         Raises:
             ValueError: Si un hyperparamètre est invalide.
@@ -113,6 +115,7 @@ class GammaGLMSeverityModel(SeverityModel):
         self._continuous_forms = MappingProxyType(dict(continuous_forms or {}))
         self._winsorize_quantile = winsorize_quantile
         self._recalibrate_balance = recalibrate_balance
+        self._pooled_years = tuple(pooled_years)
 
         # Attributs renseignés uniquement via _fitted_copy pour préserver l'immuabilité
         self._design: Optional[SeverityDesign] = None
@@ -148,6 +151,7 @@ class GammaGLMSeverityModel(SeverityModel):
             "continuous_forms": dict(self._continuous_forms),
             "winsorize_quantile": self._winsorize_quantile,
             "recalibrate_balance": self._recalibrate_balance,
+            "pooled_years": self._pooled_years,
         }
 
     def _fit_impl(self, prepared_dataset: PolicyDataset) -> Self:
@@ -173,6 +177,7 @@ class GammaGLMSeverityModel(SeverityModel):
             continuous_forms=self._continuous_forms,
             geo_granularity=self._geo_granularity,
             min_level_claims=self._min_level_claims,
+            pooled_years=self._pooled_years,
         )
         x_mat = design.build_parametric(prepared_dataset, effective_years=eff_years)
 
@@ -379,6 +384,7 @@ class GammaGLMSeverityModel(SeverityModel):
             and forms_ok
             and wins_ok
             and isinstance(self._recalibrate_balance, bool)
+            and all(_is_int(v, 1900) for v in self._pooled_years)
         )
 
 def load_severity_glm(path: str | Path) -> GammaGLMSeverityModel:

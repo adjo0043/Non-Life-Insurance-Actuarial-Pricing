@@ -52,6 +52,8 @@ from _common import (  # noqa: E402
 DEFAULT_ALPHA: dict[str, float] = {"md": 0.0, "bi": 0.0}
 MIN_CLAIMS_LEVEL: dict[str, float] = {"md": 15.0, "bi": 10.0}
 INCLUDE_RISK_YEAR_BY_PERIL: dict[str, bool] = {"md": True, "bi": False}
+# 2022 et 2023 ne diffèrent pas significativement de 2024 : modalités fusionnées avec la référence
+POOLED_YEARS: dict[str, tuple[int, ...]] = {"md": (2022, 2023), "bi": ()}
 
 
 def _build_glm(
@@ -79,6 +81,7 @@ def _build_glm(
         include_risk_year=INCLUDE_RISK_YEAR_BY_PERIL[peril] if include_risk_year is None else include_risk_year,
         model_value_ratio=model_value_ratio,
         min_severity_floor=min_severity_floor,
+        pooled_years=POOLED_YEARS[peril],
     )
 
 
@@ -91,6 +94,7 @@ def select_phased_severity_glm(data: PerilSeverityData) -> tuple[GammaGLMSeverit
         ("admi_risk_year",),
         alpha=DEFAULT_ALPHA[peril],
         include_risk_year=inc_yr,
+        pooled_years=POOLED_YEARS[peril],
     )
     cur_cv, _, _, cur_totals = cross_validate_severity(base_model, data)
     selected_feats: list[str] = []
@@ -190,6 +194,7 @@ def _run_benchmarks(
     geo = str(hp.get("geo_granularity", "region"))
     min_clm = float(hp.get("min_level_claims", MIN_CLAIMS_LEVEL[peril]))
     alpha = float(hp.get("alpha", DEFAULT_ALPHA[peril]))
+    pooled = tuple(hp.get("pooled_years", ()))
 
     dist_rows = []
     for dist in ("gamma", "lognormal"):
@@ -197,6 +202,7 @@ def _run_benchmarks(
             PHASE, feats, alpha=alpha, distribution_family=dist,  # type: ignore[arg-type]
             geo_granularity=geo, min_level_claims=min_clm, continuous_forms=forms,  # type: ignore[arg-type]
             include_risk_year=base_glm.include_risk_year,
+            pooled_years=pooled,
         )
         cv, oof, _, tot = cross_validate_severity(m, data)
         oof_ll = 0.0
@@ -231,6 +237,7 @@ def _run_benchmarks(
             PHASE, feats_r, alpha=alpha, geo_granularity=geo,  # type: ignore[arg-type]
             min_level_claims=min_clm, continuous_forms={k: v for k, v in forms.items() if k in feats_r},
             include_risk_year=base_glm.include_risk_year,
+            pooled_years=pooled,
             model_value_ratio=use_ratio,
         )
         cv, oof, _, tot = cross_validate_severity(m, data)
@@ -246,6 +253,7 @@ def _run_benchmarks(
             PHASE, feats, alpha=alpha, geo_granularity=geo,  # type: ignore[arg-type]
             min_level_claims=min_clm, continuous_forms=forms,
             include_risk_year=base_glm.include_risk_year,
+            pooled_years=pooled,
             min_severity_floor=flr,
         )
         cv, oof, _, tot = cross_validate_severity(m, data)

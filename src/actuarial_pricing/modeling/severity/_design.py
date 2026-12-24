@@ -244,6 +244,7 @@ class SeverityDesign:
         continuous_forms: Mapping[str, str] = MappingProxyType({}),
         geo_granularity: str = "region",
         min_level_claims: float = 10.0,
+        pooled_years: Sequence[int] = (),
     ) -> "SeverityDesign":
         """Apprend les centres, échelles, bornes et modalités retenues sur l'échantillon sinistré.
 
@@ -258,6 +259,7 @@ class SeverityDesign:
             continuous_forms: Forme fonctionnelle (`"lin"`, `"log"` ou `"quad"`) par variable numérique.
             geo_granularity: Niveau d'agrégation géographique (`"region"`, `"province"` ou code brut).
             min_level_claims: Nombre minimal de sinistres requis pour conserver une modalité.
+            pooled_years: Exercices regroupés avec l'exercice de référence, sans coefficient propre.
 
         Returns:
             Instance figée de `SeverityDesign` prête à transformer de nouvelles données.
@@ -322,7 +324,8 @@ class SeverityDesign:
                 present = [str(n) for n in names.tolist()]
                 if col == YEAR_COLUMN:
                     ref = str(reference_year) if str(reference_year) in present else max(present, key=int)
-                    kept = tuple(n for n in present if n != ref)
+                    pooled = {str(int(v)) for v in pooled_years}
+                    kept = tuple(n for n in present if n != ref and n not in pooled)
                 else:
                     ref = str(names[int(np.argmax(claim_w))])
                     kept = tuple(

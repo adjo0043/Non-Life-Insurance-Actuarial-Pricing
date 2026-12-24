@@ -86,19 +86,15 @@ def _composite_size(model: CompositeSplicedSeverityModel) -> float:
     inner = attritional._fitted_inner
     return float(inner._fit_result.beta.size + propensity._beta.size + 2)
 
-def _read_gam_config(root: Path, peril: str) -> tuple[str, float, float]:
-    """Lit la configuration GAM retenue (`smoothing_method`, `gamma_gcv`, `smoothing_lambda`)."""
+def _read_gam_span(root: Path, peril: str) -> float:
+    """Lit la fenêtre de lissage retenue par `run_severity_gam.py`."""
     path = root / "severite_gam" / "summary_sev_gam.csv"
     if path.exists():
         df = pd.read_csv(path, sep=";", encoding="utf-8")
         sub = df[df["peril"].astype(str).str.lower() == peril.lower()]
         if not sub.empty:
-            row = sub.iloc[0]
-            method = str(row["smoothing_method"]) if "smoothing_method" in sub.columns and pd.notna(row["smoothing_method"]) else "gcv"
-            gamma_gcv = float(row["gamma_gcv"]) if "gamma_gcv" in sub.columns and pd.notna(row["gamma_gcv"]) else 1.5
-            lam = float(row["smoothing_lambda"]) if "smoothing_lambda" in sub.columns and pd.notna(row["smoothing_lambda"]) else 10.0
-            return method, gamma_gcv, lam
-    return "gcv", 1.5, 10.0
+            return float(sub.iloc[0]["span"])
+    return 0.5
 
 def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, SeverityModel]:
     """Construit le dictionnaire des modèles de sévérité candidats pour un péril.
@@ -119,12 +115,12 @@ def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, Sev
     forms = dict(hp.get("continuous_forms", {}))
 
     extra_smooth = () if any(f in NUMERIC_FEATURES for f in glm.features) else ("driv_m_age",)
-    sm_method, gamma_gcv, lam = _read_gam_config(root, peril)
+    pooled = tuple(hp.get("pooled_years", ()))
 
     models: dict[str, SeverityModel] = {
         "Baseline": BaselineMeanSeverityModel(PHASE),
         "Baseline_Annuel": GammaGLMSeverityModel(
-            PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True
+            PHASE, ("admi_risk_year",), alpha=alpha, include_risk_year=True, pooled_years=pooled
         ),
         "GLM": glm,
         "GLM_LogNormal": GammaGLMSeverityModel(
@@ -136,16 +132,9 @@ def build_candidate_models(data: PerilSeverityData, root: Path) -> dict[str, Sev
             min_level_claims=min_clm,
             continuous_forms=forms,
             include_risk_year=glm.include_risk_year,
+            pooled_years=pooled,
         ),
-        "GAM": GAMSeverityModel.from_glm(
-            glm,
-            n_splines=7 if peril == "md" else 5,
-            spline_order=3,
-            gamma_gcv=gamma_gcv,
-            smoothing_method=sm_method,  # type: ignore[arg-type]
-            smoothing_lambda=lam,
-            extra_smooth_features=extra_smooth,
-        ),
+        "GAM": GAMSeverityModel.from_glm(glm, span=_read_gam_span(root, peril), extra_smooth_features=extra_smooth),
     }
     if peril == "md":
         models["Composite_GPD"] = CompositeSplicedSeverityModel(glm, threshold_quantile=0.95)

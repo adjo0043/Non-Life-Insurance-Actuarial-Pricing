@@ -179,6 +179,7 @@ class ExceedancePropensityModel(ActuarialModel):
         alpha: float = 1e-2,
         geo_granularity: Literal["region", "province", "postcode"] = "region",
         min_level_claims: float = 20.0,
+        pooled_years: Sequence[int] = (),
         include_risk_year: bool = True,
         reference_prediction_year: int = 2024,
     ) -> None:
@@ -191,6 +192,7 @@ class ExceedancePropensityModel(ActuarialModel):
             alpha: Intensité de la pénalisation L2 de la régression logistique.
             geo_granularity: Granularité géographique (`'region'`, `'province'` ou `'postcode'`).
             min_level_claims: Nombre minimal de sinistres pour conserver une modalité.
+            pooled_years: Exercices regroupés avec l'exercice de référence.
             include_risk_year: Si `True`, inclut l'année de risque comme variable de contrôle.
             reference_prediction_year: Année de référence utilisée en prédiction.
 
@@ -207,6 +209,7 @@ class ExceedancePropensityModel(ActuarialModel):
         self._alpha = float(alpha) if isinstance(alpha, int) and not isinstance(alpha, bool) else alpha
         self._geo_granularity = geo_granularity
         self._min_level_claims = float(min_level_claims) if isinstance(min_level_claims, int) and not isinstance(min_level_claims, bool) else min_level_claims
+        self._pooled_years = tuple(pooled_years)
         self._design: Optional[SeverityDesign] = None
         self._beta: Optional[np.ndarray] = None
         if not self._rep_ok():
@@ -245,6 +248,7 @@ class ExceedancePropensityModel(ActuarialModel):
             weights=counts,
             geo_granularity=self._geo_granularity,
             min_level_claims=self._min_level_claims,
+            pooled_years=self._pooled_years,
         )
         x = design.build_parametric(prepared_dataset, effective_years=eff_years)
         p_cols = x.shape[1]
@@ -550,6 +554,7 @@ class CompositeSplicedSeverityModel(SeverityModel):
             alpha=self._propensity_alpha,
             geo_granularity=base_geo,  # type: ignore[arg-type]
             min_level_claims=base_min_clm,
+            pooled_years=tuple(self._base_template.hyperparameters.get("pooled_years", ())),
             include_risk_year=self.include_risk_year,
             reference_prediction_year=self.reference_prediction_year,
         ).fit(prepared_dataset)
