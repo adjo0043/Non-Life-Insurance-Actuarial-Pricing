@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "actuarial-pricing"
 version = "0.1.0"
-description = "Pipeline de tarification actuarielle en assurance automobile non-vie (fréquence, sévérité et prime pure)."
+description = "Pipeline de tarification actuarielle en assurance automobile non-vie (fréquence, sévérité, tarification a posteriori et prime pure MD/BI)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,14 +16,21 @@ dependencies = [
     "scikit-learn>=1.5.0",
     "lightgbm>=4.3.0",
     "joblib>=1.4.0",
+    "threadpoolctl>=3.1.0",
     "matplotlib>=3.9.0",
     "seaborn>=0.13.0",
 ]
 
 [project.optional-dependencies]
+nn = [
+    "torch>=2.2.0",
+]
 dev = [
     "pytest>=8.0.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/adjo0043/Non-Life-Insurance-Actuarial-Pricing"
 
 [tool.setuptools.packages.find]
 where = ["src"]

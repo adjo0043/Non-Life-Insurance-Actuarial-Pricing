@@ -11,7 +11,7 @@ L'objectif du projet est de prédire la **fréquence** (nombre attendu de sinist
 Le pipeline prend en charge :
 - le chargement et le nettoyage automatique du CSV : détection automatique du séparateur (`;` ou `,`), réparation des nombres corrompus (`to_num`, `no_dots`, `reduce_to`), réparation des montants de sinistres à 12 décimales (`parse_amount`), normalisation des codes postaux sur 2 chiffres (`6000 -> 60`) et protection du jeu d'évaluation (`outcome = None` et `outcome_bi = None` sur `purpose == "game"`) ;
 - le prétraitement sans fuite de données (`DriverAgeCapper`, `UpperBoundCapper`, `QuantileClipper`, `CategoryHarmonizer`, `MissingValueImputer`) avec conservation des indicateurs de plafonnement et de valeurs manquantes (`flg_driv_m_age`, `flg_driv_y_age`, `flg_veh_age`, `flg_missing_ycf`), ainsi que l'analyse exploratoire (corrélations de Pearson et Spearman, V de Cramér, ACP pondérée par l'exposition, audit d'âge par année, proportionnalité à l'exposition, excès moyen, indice de Hill, ajustement GPD et seuils de grands sinistres) ;
-- l'ensemble des modèles de fréquence **MD** et **BI** (`BaselineExposureFrequencyModel`, `PoissonGLMFrequencyModel`, `PoissonGAMFrequencyModel`, `BoostedGLMFrequencyModel`, `PoissonRandomForestFrequencyModel`, `GBMFrequencyModel`, `PoissonNeuralNetworkFrequencyModel`) ainsi que la mise à jour a posteriori Poisson-Gamma (`modeling/frequency/a_posteriori.py`), les modèles de sévérité (`BaselineMeanSeverityModel`, `GammaGLMSeverityModel`, `GAMSeverityModel`, `CompositeSplicedSeverityModel`), la validation croisée (`modeling/validation.py`), le cache disque hors pli (`modeling/oof_cache.py`, `.cache_oof/`) et les moteurs de tarification (`TechnicalTariffEngine`, `MultiPerilTariffEngine`).
+- l'ensemble des modèles de fréquence **MD** et **BI** (`BaselineExposureFrequencyModel`, `PoissonGLMFrequencyModel`, `PoissonGAMFrequencyModel`, `BoostedGLMFrequencyModel`, `PoissonRandomForestFrequencyModel`, `GBMFrequencyModel`, `PoissonNeuralNetworkFrequencyModel`) ainsi que la mise à jour a posteriori Poisson-Gamma (`modeling/frequency/a_posteriori.py`), les modèles de sévérité (`BaselineMeanSeverityModel`, `GammaGLMSeverityModel`, `GAMSeverityModel`, `CompositeSplicedSeverityModel`, `RandomForestSeverityModel`, `GBMSeverityModel`, `NeuralNetSeverityModel`), la validation croisée et hors temps (`modeling/validation.py`), le cache disque hors pli (`modeling/oof_cache.py`, `.cache_oof/`) et les moteurs de tarification (`TechnicalTariffEngine`, `MultiPerilTariffEngine`).
 
 ---
 
@@ -22,18 +22,23 @@ Le pipeline prend en charge :
 ├── Data/
 │   └── sample_auto_ulb.csv          # Base de données (170 318 contrats : 127 745 train, 42 573 game)
 ├── docs/
-│   └── Architecture.md              # Documentation technique détaillée du pipeline
+│   ├── Architecture.md                        # Documentation technique détaillée du pipeline
+│   └── annexe_sensibilite_exposition_002.md   # Annexe de sensibilité au seuil d'exposition e < 0,02
+├── notebook/
+│   ├── *.ipynb                                # Notebooks d'exploration (EDA), fréquence et vérifications
+│   └── update_project_zip.py                  # Reconstruit project.zip et le synchronise vers Google Drive / Colab
 ├── outputs/                         # Sorties générées (tableaux CSV, figures par étape et cache .cache_oof/)
 ├── scripts/
 │   ├── eda/
-│   │   ├── generate_eda_figures.py  # Point d'entrée CLI EDA (10 figures, 13 tableaux CSV)
+│   │   ├── generate_eda_figures.py  # Point d'entrée CLI EDA (19 figures harmonisées, 19 tableaux CSV)
 │   │   ├── _eda_style.py            # Charte graphique Okabe-Ito et export CSV/PNG
 │   │   ├── _eda_audits.py           # Chargement via PolicyDataset, audits train/game et tables
-│   │   ├── _eda_plots_portfolio.py  # Figures 1 à 4 (qualité, structure, âge, corrélations/ACP)
-│   │   ├── _eda_plots_claims.py     # Figures 5 à 8b et 10 (sévérité, spatial, exposition, one-way, BI)
+│   │   ├── _eda_plots_portfolio.py  # Figures 1 à 4b (qualité, dérive temporelle, âge, corrélations et ACP)
+│   │   ├── _eda_plots_claims.py     # Figures 5 à 11 (sévérité, spatial, exposition, one-way, BI, manquants)
 │   │   └── inspect_target_claims.py # Audit comparatif des 4 variables cibles (MD vs BI)
 │   ├── frequency/
 │   │   ├── _common.py                       # Constantes, transformateurs, plis préparés et synthèse appariée au GLM
+│   │   ├── _plot_labels.py                  # Libellés français des variables continues pour les figures d'effets
 │   │   ├── run_all_frequency.py             # Exécute séquentiellement tous les scripts de fréquence (MD & BI)
 │   │   ├── run_frequency_glm.py             # Sélection GLM par phases (blocs parent-enfant, réentrée, interactions 1 ddl)
 │   │   ├── run_frequency_gam.py             # GAM emboîtant le GLM (UBRE, nœuds hybrides, interactions ti sous règle 1-ET)
@@ -41,18 +46,21 @@ Le pipeline prend en charge :
 │   │   ├── run_frequency_rf.py              # Grille hors sac (mtry = 1 compris), CV top-5, feuilles x 0,8 en CV, règle 1-ET
 │   │   ├── run_frequency_gbm.py             # Trajectoire 5-CV, règle 1-ET et effets du GBM
 │   │   ├── run_frequency_nn.py              # Grille CV (checkpoints d'époques) et effets du réseau de neurones
-│   │   └── compare_frequency_models.py      # Comparaison uniformisée (GLM, GAM, GLM+GBM, RF, GBM, NN) par péril
+│   │   ├── compare_frequency_models.py      # Comparaison uniformisée (GLM, GAM, GLM+GBM, RF, GBM, NN) et OOT par péril
+│   │   └── sensitivity_cutoff_002_annexe.py # Analyse de sensibilité autonome au seuil e < 0,02 (offset fixé) et annexe
 │   ├── pricing/
 │   │   ├── run_game_tariff.py               # Assemblage multi-périls MD + BI, calibration OOF et export game
 │   │   └── run_a_posteriori.py              # Tarification a posteriori Poisson-Gamma (estimation de a et facteurs)
 │   ├── severity/
 │   │   ├── _common.py                       # Constantes, plis partagés et évaluation hors pli de la sévérité
-│   │   ├── run_all_severity.py              # Exécute séquentiellement tous les scripts de sévérité (MD & BI)
-│   │   ├── run_severity_threshold.py        # Seuil d'excédent TPL_MD par loi de Pareto généralisée (GPD)
+│   │   ├── run_all_severity.py              # Exécute séquentiellement les étapes EVT, GLM, GAM et comparaison (MD & BI)
+│   │   ├── run_severity_threshold.py        # Seuil d'excédent MD par loi GPD et diagnostic d'écrêtement BI
 │   │   ├── run_severity_glm.py              # Sélection GLM Gamma / LogNormal de sévérité (MD & BI)
-│   │   ├── run_severity_gam.py              # GAM Gamma de sévérité et effets lissés (MD & BI)
+│   │   ├── run_severity_gam.py              # GAM Gamma par régression polynomiale locale et effets lissés (MD & BI)
+│   │   ├── run_severity_gbm_rf_nn.py        # Évaluation 5-CV de GBM, Random Forest et Neural Net sur la sévérité (MD & BI)
 │   │   └── compare_severity_models.py       # Comparaison 5-CV (Baseline, GLM, GLM LogNormal, GAM, Composite GPD)
-│   └── verify_architecture.py               # Script de vérification rapide de bout en bout
+│   ├── audit_report_checks.py       # Recalcul des contrôles du rapport (exposition, durée en sévérité, fuite géo)
+│   └── verify_architecture.py       # Script de vérification rapide de bout en bout
 ├── src/
 │   └── actuarial_pricing/
 │       ├── domain/                  # Lecture CSV, nettoyage (_parsing.py) et objets métier
@@ -63,11 +71,11 @@ Le pipeline prend en charge :
 │       │   ├── validation.py        # Validation croisée étanche, OOF, comparaison appariée, OOT et équilibre d'exposition
 │       │   ├── oof_cache.py         # Cache disque SHA-256 des scores CV et prédictions hors pli
 │       │   ├── frequency/           # Dossier Étudiant 1 (modèles de fréquence + tarification a posteriori Poisson-Gamma)
-│       │   ├── severity/            # Dossier Étudiant 2 (modèles de sévérité : Baseline, GLM, GAM, Composite GPD)
+│       │   ├── severity/            # Dossier Étudiant 2 (sévérité : Baseline, GLM, GAM, Composite GPD, RF, GBM, NN)
 │       │   └── families.py          # Façade ré-exportant les familles de modèles
 │       └── pricing/
 │           └── tariff.py            # Assemblage final (TechnicalTariffEngine et MultiPerilTariffEngine)
-├── tests/                           # Suite de tests unitaires pytest (8 modules, 56 tests)
+├── tests/                           # Suite de tests unitaires pytest (8 modules, 83 tests)
 ├── pyproject.toml                   # Définition du package Python et configuration pytest
 └── requirements.txt                 # Dépendances Python du projet
 ```
@@ -90,12 +98,14 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-### Étape 2 : Installer les dépendances
+### Étape 2 : Installer les dépendances (Python >= 3.11)
 
 ```bash
 pip install -r requirements.txt
 pip install -e .
 ```
+
+> **Note :** `torch` (importé de manière paresseuse) est uniquement nécessaire si vous exécutez le réseau de neurones de sévérité (`NeuralNetSeverityModel` / `run_severity_gbm_rf_nn.py`), installable via `pip install -e ".[nn]"`.
 
 ### Étape 3 : Placer les données
 
@@ -108,29 +118,29 @@ Assurez-vous que le fichier CSV du portefeuille est bien présent dans le dossie
 Le dossier `src/actuarial_pricing/modeling/` est séparé en deux sous-dossiers indépendants pour permettre à chaque membre du binôme de coder ses modèles sur sa propre branche sans jamais modifier les mêmes fichiers :
 
 ### Étudiant 1 - Modélisation de la Fréquence (`src/actuarial_pricing/modeling/frequency/`)
-Tous les modèles héritent de `FrequencyModel` (ajustement sur toutes les polices d'entraînement avec `offset = log(exposition)` et compatibilité multi-péril MD/BI via `for_peril()`, appuyés par `_tree_features.py`) :
+Tous les modèles héritent de `FrequencyModel` (ajustement sur toutes les polices d'entraînement avec `offset = log(exposition)` et compatibilité multi-péril MD/BI via `for_peril()`, appuyés par `glm_design.py` et `_tree_features.py`) :
 - `baseline.py` : `BaselineExposureFrequencyModel` *(fonctionnel)*
 - `glm.py` : `PoissonGLMFrequencyModel`, `GLMSpec`, `GLMTerm`, `PhasedGLMSelection` (inférence sandwich HC0, fusion apprise par pli via `fuse_level`) *(fonctionnel)*
 - `gam.py` : `PoissonGAMFrequencyModel` / `GAMFrequencyModel` *(fonctionnel)*
 - `boosted_glm.py` : `BoostedGLMFrequencyModel` (GLM réestimé à chaque ajustement, en offset d'un GBM) *(fonctionnel)*
 - `random_forest.py` : `PoissonRandomForestFrequencyModel` / `RandomForestFrequencyModel` *(fonctionnel)*
 - `gbm.py` : `GBMFrequencyModel` *(fonctionnel)*
-- `neural_network.py` : `PoissonNeuralNetworkFrequencyModel` / `NeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel` *(fonctionnel)*
+- `neural_network.py` : `PoissonNeuralNetworkFrequencyModel` / `NeuralNetFrequencyModel` *(fonctionnel)*
 - `a_posteriori.py` : tarification a posteriori Poisson-Gamma (`estimate_a`, `exposure_recalibration`, `loglik_a`, `posterior_factor`) *(fonctionnel)*
 
 ### Étudiant 2 - Modélisation de la Sévérité (`src/actuarial_pricing/modeling/severity/`)
-Tous les modèles héritent de `SeverityModel` (filtrage automatique sur les polices sinistrées `claim_number >= 1` et pondération par `claim_number`, appuyés par `_design.py`) :
+Tous les modèles héritent de `SeverityModel` (filtrage automatique sur les polices sinistrées `claim_number >= 1` et pondération par `claim_number`, appuyés par `_design.py` et `_tree_features.py`) :
 - `baseline.py` : `BaselineMeanSeverityModel` *(fonctionnel)*
-- `glm.py` : `GammaGLMSeverityModel` (Gamma / LogNormal, ElasticNet, ratio `S / veh_value`, winsorisation) *(fonctionnel)*
-- `gam.py` : `GAMSeverityModel` *(fonctionnel)*
+- `glm.py` : `GammaGLMSeverityModel` (Gamma / LogNormal, inférence sandwich HC0, ElasticNet, ratio `S / veh_value`, winsorisation) *(fonctionnel)*
+- `gam.py` : `GAMSeverityModel` (GAM Gamma par régression polynomiale locale) *(fonctionnel)*
 - `composite.py` : `CompositeSplicedSeverityModel` (attritionnel + propension logistique + queue GPD) *(fonctionnel)*
-- `random_forest.py` : `RandomForestSeverityModel` *(squelette)*
-- `gbm.py` : `GBMSeverityModel` *(squelette)*
-- `neural_net.py` : `NeuralNetSeverityModel` *(squelette)*
+- `random_forest.py` : `RandomForestSeverityModel` (forêt aléatoire sur log-sévérité avec calibration et *smearing*) *(fonctionnel)*
+- `gbm.py` : `GBMSeverityModel` (LightGBM Gamma / LogNormal avec calibration et *smearing*) *(fonctionnel)*
+- `neural_net.py` : `NeuralNetSeverityModel` (MLP PyTorch Gamma / LogNormal à import paresseux, multi-départs et calibration) *(fonctionnel)*
 
-### Comment implémenter un modèle ?
+### Comment ajouter un nouveau modèle ?
 La validation des données, le filtrage des colonnes dégénérées, le filtrage `claim_number >= 1` pour la sévérité et la vérification des hyperparamètres sont déjà gérés par les classes mères.
-Pour coder un modèle, il suffit d'ouvrir le fichier correspondant et de remplacer les `NotImplementedError` dans les deux méthodes :
+Pour ajouter un modèle personnalisé, il suffit de sous-classer `FrequencyModel` ou `SeverityModel` et d'implémenter deux méthodes :
 1. `_fit_impl(self, prepared_dataset: PolicyDataset)` : ajuste le modèle sur `prepared_dataset` et renvoie une instance marquée comme entraînée via `self._fitted_copy(prepared_dataset, ...)`.
 2. `_predict_impl(self, dataset: PolicyDataset)` : calcule et renvoie le tableau NumPy 1D des prédictions strictement positives pour chaque contrat de `dataset`.
 
@@ -138,14 +148,15 @@ Pour coder un modèle, il suffit d'ouvrir le fichier correspondant et de remplac
 
 ## 5. Commandes Utiles et Documentation
 
-Lancer l'ensemble des tests unitaires (56 tests) :
+Lancer l'ensemble des tests unitaires (83 tests) :
 ```bash
 pytest -v
 ```
 
-Exécuter le script de vérification de bout en bout du pipeline :
+Exécuter le script de vérification de bout en bout du pipeline et les contrôles complémentaires du rapport :
 ```bash
 python scripts/verify_architecture.py
+python scripts/audit_report_checks.py -i Data/sample_auto_ulb.csv -o outputs
 ```
 
 Générer les figures d'analyse exploratoire, auditer les cibles MD/BI et analyser le seuil de sévérité GPD :
@@ -171,11 +182,18 @@ python scripts/frequency/run_frequency_nn.py -i Data/sample_auto_ulb.csv -o outp
 python scripts/frequency/compare_frequency_models.py -i Data/sample_auto_ulb.csv -o outputs/frequence_comparaison
 ```
 
-Exécuter les scripts de sévérité, d'assemblage tarifaire `game` et de tarification a posteriori :
+Exécuter les scripts de sévérité, l'évaluation ML complémentaire, l'analyse de sensibilité `e < 0,02`, l'assemblage tarifaire `game` et la tarification a posteriori :
 ```bash
 python scripts/severity/run_all_severity.py -i Data/sample_auto_ulb.csv -o outputs
+python scripts/severity/run_severity_gbm_rf_nn.py -i Data/sample_auto_ulb.csv -o outputs
+python scripts/frequency/sensitivity_cutoff_002_annexe.py -i Data/sample_auto_ulb.csv -o outputs/annexe_sensibilite_002
 python scripts/pricing/run_game_tariff.py -i Data/sample_auto_ulb.csv -o outputs/tarif_game
 python scripts/pricing/run_a_posteriori.py -i Data/sample_auto_ulb.csv -o outputs/a_posteriori
 ```
 
-Pour tous les détails sur les classes du projet, le nettoyage CSV, les phases de variables (`ModelingPhase`), le cache hors pli (`oof_cache.py`) et le moteur de tarification (`TechnicalTariffEngine`), consultez la documentation technique dans [`docs/Architecture.md`](docs/Architecture.md).
+Reconstruire `project.zip` pour les notebooks Colab et le synchroniser vers Google Drive (option `--no-drive` pour générer uniquement l'archive locale) :
+```bash
+python notebook/update_project_zip.py
+```
+
+Pour tous les détails sur les classes du projet, le nettoyage CSV, les phases de variables (`ModelingPhase`), le cache hors pli (`oof_cache.py`) et le moteur de tarification (`TechnicalTariffEngine`), consultez la documentation technique dans [`docs/Architecture.md`](docs/Architecture.md) ainsi que l'analyse de sensibilité aux micro-expositions dans [`docs/annexe_sensibilite_exposition_002.md`](docs/annexe_sensibilite_exposition_002.md).
