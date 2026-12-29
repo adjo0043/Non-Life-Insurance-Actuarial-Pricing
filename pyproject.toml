@@ -23,7 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 nn = [
-    "torch>=2.2.0",
+    "torch>=2.3.0",
 ]
 dev = [
     "pytest>=8.0.0",

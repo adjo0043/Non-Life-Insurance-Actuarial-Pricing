@@ -106,7 +106,7 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-> **Note :** `torch` (importé de manière paresseuse) est uniquement nécessaire si vous exécutez le réseau de neurones de sévérité (`NeuralNetSeverityModel` / `run_severity_gbm_rf_nn.py`), installable via `pip install -e ".[nn]"`.
+> **Note :** `torch>=2.3.0` est inclus dans `requirements.txt` (et déclaré comme extra optionnel `pip install -e ".[nn]"` dans `pyproject.toml`), mais reste importé de manière paresseuse uniquement lors de l'utilisation de `NeuralNetSeverityModel` (`run_severity_gbm_rf_nn.py`).
 
 ### Étape 3 : Placer les données
 
