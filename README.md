@@ -23,7 +23,8 @@ Le pipeline prend en charge :
 │   └── sample_auto_ulb.csv          # Base de données (170 318 contrats : 127 745 train, 42 573 game)
 ├── docs/
 │   ├── Architecture.md                        # Documentation technique détaillée du pipeline
-│   └── annexe_sensibilite_exposition_002.md   # Annexe de sensibilité au seuil d'exposition e < 0,02
+│   ├── annexe_sensibilite_exposition_002.md   # Annexe de sensibilité au seuil d'exposition e < 0,02
+│   └── fig_annexe_frequence_002.png           # Figure d'annexe versionnée pour l'aperçu Markdown / GitHub
 ├── notebook/
 │   ├── *.ipynb                                # Notebooks d'exploration (EDA), fréquence et vérifications
 │   └── update_project_zip.py                  # Reconstruit project.zip et le synchronise vers Google Drive / Colab
