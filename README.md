@@ -183,12 +183,41 @@ python scripts/frequency/run_frequency_nn.py -i Data/sample_auto_ulb.csv -o outp
 python scripts/frequency/compare_frequency_models.py -i Data/sample_auto_ulb.csv -o outputs/frequence_comparaison
 ```
 
-Exécuter les scripts de sévérité, l'évaluation ML complémentaire, l'analyse de sensibilité `e < 0,02`, l'assemblage tarifaire `game` et la tarification a posteriori :
+### Mettre à jour les prédictions `game`
+
+**A. Chemin rapide (modèles retenus uniquement : MD = GAM × GLM, BI = GLM × Baseline)**
+
+Si les spécifications sont déjà à jour, lancer uniquement `run_game_tariff.py` suffit. Sinon, exécuter dans l'ordre :
+1. `run_frequency_glm.py` (spécifications GLM de fréquence)
+2. `run_frequency_gam.py` (GAM de fréquence MD)
+3. `run_severity_glm.py` (GLM Gamma de sévérité MD)
+4. `run_game_tariff.py` (assemblage final MD + BI et soumission `game`)
+
 ```bash
+python scripts/frequency/run_frequency_glm.py -i Data/sample_auto_ulb.csv -o outputs/frequence_glm
+python scripts/frequency/run_frequency_gam.py -i Data/sample_auto_ulb.csv -o outputs/frequence_gam
+python scripts/severity/run_severity_glm.py -i Data/sample_auto_ulb.csv -o outputs/severite_glm
+python scripts/pricing/run_game_tariff.py -i Data/sample_auto_ulb.csv -o outputs/tarif_game
+```
+
+**B. Chemin complet (tous les modèles, comparaisons et tarif final)**
+
+Pour tout régénérer dans l'ordre (prédictions par modèle, comparaisons et soumission finale `game`) :
+1. `run_all_frequency.py` (GLM, GAM, GLM boosté, RF, GBM, NN et comparaison)
+2. `run_all_severity.py` (seuil GPD, GLM, GAM, Composite GPD et comparaison)
+3. `run_severity_gbm_rf_nn.py` (optionnel : GBM, RF et NN en sévérité)
+4. `run_game_tariff.py` (assemblage final MD + BI et soumission `game`)
+
+```bash
+python scripts/frequency/run_all_frequency.py -i Data/sample_auto_ulb.csv -o outputs --jobs 2
 python scripts/severity/run_all_severity.py -i Data/sample_auto_ulb.csv -o outputs
 python scripts/severity/run_severity_gbm_rf_nn.py -i Data/sample_auto_ulb.csv -o outputs
-python scripts/frequency/sensitivity_cutoff_002_annexe.py -i Data/sample_auto_ulb.csv -o outputs/annexe_sensibilite_002
 python scripts/pricing/run_game_tariff.py -i Data/sample_auto_ulb.csv -o outputs/tarif_game
+```
+
+Exécuter l'analyse de sensibilité `e < 0,02` et la tarification a posteriori :
+```bash
+python scripts/frequency/sensitivity_cutoff_002_annexe.py -i Data/sample_auto_ulb.csv -o outputs/annexe_sensibilite_002
 python scripts/pricing/run_a_posteriori.py -i Data/sample_auto_ulb.csv -o outputs/a_posteriori
 ```
 
