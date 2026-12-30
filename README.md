@@ -221,9 +221,4 @@ python scripts/frequency/sensitivity_cutoff_002_annexe.py -i Data/sample_auto_ul
 python scripts/pricing/run_a_posteriori.py -i Data/sample_auto_ulb.csv -o outputs/a_posteriori
 ```
 
-Reconstruire `project.zip` pour les notebooks Colab et le synchroniser vers Google Drive (option `--no-drive` pour générer uniquement l'archive locale) :
-```bash
-python notebook/update_project_zip.py
-```
-
 Pour tous les détails sur les classes du projet, le nettoyage CSV, les phases de variables (`ModelingPhase`), le cache hors pli (`oof_cache.py`) et le moteur de tarification (`TechnicalTariffEngine`), consultez la documentation technique dans [`docs/Architecture.md`](docs/Architecture.md) ainsi que l'analyse de sensibilité aux micro-expositions dans [`docs/annexe_sensibilite_exposition_002.md`](docs/annexe_sensibilite_exposition_002.md).
